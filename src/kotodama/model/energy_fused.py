@@ -243,7 +243,11 @@ if AVAILABLE:
         dx = a_s[:, None] * dh + rho_s[:, None] * (dl_s[:, None] * q[None, :] + wdp) - co_s[:, None] * xf
         tl.store(dx_base + t[:, None].to(tl.int64) * D + d[None, :], dx.to(dx_base.dtype.element_ty))
         dw = tl.dot(tl.trans(x), (dP * rho_s[:, None]).to(tl.bfloat16), dw)
-        dq += tl.sum(xf * (rho_s * dl_s)[:, None], axis=0)
+        # dq's partial through the tensor cores: column 0 of the 16-wide right-hand side is ρ dℓ, the rest zero (an
+        # axis-0 reduction per source and tile costs more than the whole dot)
+        c16 = tl.arange(0, 16)
+        v = tl.where(c16[None, :] == 0, (rho_s * dl_s)[:, None], 0.0).to(tl.bfloat16)
+        dq = tl.dot(tl.trans(x), v, dq)
         return dw, dq
 
 
@@ -252,7 +256,8 @@ if AVAILABLE:
                    dcommitted_ptr, dpartial_ptr, dw_part_ptr, dq_part_ptr, BT, T_CHUNK, N_COMMITTED,
                    D: tl.constexpr, R_: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):
         """B-2: program (token chunk, D chunk): dx_s = α_s dh + ρ_s (dℓ_s q + W dP_s) − coef_s x_s for every source,
-        and this chunk's partials of dW = Σ ρ x ⊗ dP (BLOCK_D, R) and dq = Σ ρ dℓ x (BLOCK_D)."""
+        and this chunk's partials of dW = Σ ρ x ⊗ dP (BLOCK_D, R) and dq = Σ ρ dℓ x (BLOCK_D; accumulated as column 0
+        of a (BLOCK_D, 16) dot)."""
         pid_c = tl.program_id(0)
         pid_d = tl.program_id(1)
         d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
@@ -260,7 +265,7 @@ if AVAILABLE:
         W = tl.load(w_ptr + d[:, None] * R_ + rr[None, :])                       # (BLOCK_D, R) bf16
         q = tl.load(q_ptr + d).to(tl.float32)
         dw = tl.zeros((BLOCK_D, R_), dtype=tl.float32)
-        dq = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        dq = tl.zeros((BLOCK_D, 16), dtype=tl.float32)
         for t0 in range(pid_c * T_CHUNK, pid_c * T_CHUNK + T_CHUNK, BLOCK_T):
             t = t0 + tl.arange(0, BLOCK_T)
             dh = tl.load(dh_ptr + t[:, None].to(tl.int64) * D + d[None, :]).to(tl.float32)
@@ -271,7 +276,8 @@ if AVAILABLE:
             dw, dq = _dx_one(partial_ptr, dpartial_ptr, N_COMMITTED, dh, t, d, rr, W, q, a_ptr, dl_ptr, dp_ptr, coef_ptr,
                              rho_ptr, dw, dq, BT, D, R_)
         tl.store(dw_part_ptr + (pid_c * D + d[:, None]) * R_ + rr[None, :], dw)
-        tl.store(dq_part_ptr + pid_c * D + d, dq)
+        c16 = tl.arange(0, 16)
+        tl.store(dq_part_ptr + pid_c * D + d, tl.sum(tl.where(c16[None, :] == 0, dq, 0.0), axis=1))
 
 
 
