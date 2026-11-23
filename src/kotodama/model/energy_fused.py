@@ -281,8 +281,8 @@ if AVAILABLE:
 
 
 
-# _dx_kernel launch: token chunks, tile sizes, warps, pipeline stages (best at C n=8 and 1B n=7 in the kernel sweep).
-DX_CFG = {"n_chunks": 128, "BLOCK_T": 32, "BLOCK_D": 256, "num_warps": 4, "num_stages": 3}
+# _dx_kernel launch: token chunks, tile sizes, warps, pipeline stages (best or tied at C n=5 / n=8 and 1B n=7 in the sweep).
+DX_CFG = {"n_chunks": 128, "BLOCK_T": 32, "BLOCK_D": 128, "num_warps": 4, "num_stages": 3}
 MAX_STEPS = 3
 
 
