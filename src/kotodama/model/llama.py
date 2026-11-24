@@ -1539,13 +1539,22 @@ class KotodamaModel(nn.Module):
         intermediate_alphas: list[tuple[int, str, torch.Tensor]] = []
 
         links = strand is not None and not self.strand_cut
+        strand_masks: dict[int, Any] = {}   # partner offset -> flex BlockMask, built once per forward
 
         def strand_write(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
             # The link after layer i reads the residual state (committed blocks + the running partial) and adds its
             # write to the partial, so later routing sees it as part of this block's output.
+            from kotodama.model import strands as st
+            k, off = self.config.strand_k, self._strand_offsets[i]
+            ticks, valid = strand
+            bm = None
+            if ticks.is_cuda:
+                if off not in strand_masks:
+                    strand_masks[off] = st.flex_block_mask(ticks, st.roll_strands(ticks, k, off),
+                                                           st.roll_strands(valid, k, off))
+                bm = strand_masks[off]
             state = part if stack is None else stack.sum(0) + part
-            return part + self.strand_links[str(i)](state, strand[0], strand[1], self.config.strand_k,
-                                                    self._strand_offsets[i])
+            return part + self.strand_links[str(i)](state, ticks, valid, k, off, block_mask=bm)
 
         prev_bnd_p1_out: Optional[torch.Tensor] = None
         prev_bnd_p1_lse: Optional[torch.Tensor] = None

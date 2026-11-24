@@ -78,6 +78,30 @@ def allowed_mask(tick_q: torch.Tensor, tick_kv: torch.Tensor, valid_kv: torch.Te
     return ((tk < tq) | ((tk == tq) & (pk <= pq))) & valid_kv[:, None, :]
 
 
+def roll_strands(t: torch.Tensor, k: int, offset: int) -> torch.Tensor:
+    """Row b*K + j  <-  row b*K + (j + offset) % K: each strand's partner at this offset."""
+    n = t.shape[0]
+    return t.reshape(n // k, k, *t.shape[1:]).roll(-offset, dims=1).reshape(n, *t.shape[1:])
+
+
+def flex_block_mask(ticks: torch.Tensor, pt: torch.Tensor, pv: torch.Tensor) -> object:
+    """The flex BlockMask of ``allowed_mask`` plus the null slot (key index T, always allowed): (n, T) query ticks,
+    (n, T) partner ticks and validity. Depends only on the batch and the partner offset, so one forward builds one per
+    offset and every link at that offset reuses it."""
+    _, create_block_mask = _flex()
+    n, T = ticks.shape
+    tq = ticks.to(torch.int32)
+    tk = torch.cat([pt, pt.new_full((n, 1), -2)], dim=1).to(torch.int32)
+    vk = torch.cat([pv, pv.new_ones((n, 1))], dim=1)
+
+    def mask_mod(b, h, qi, ki):
+        t, u = tq[b, qi], tk[b, ki]
+        return (ki == T) | (vk[b, ki] & ((u < t) | ((u == t) & (ki <= qi))))
+
+    kw = {"_compile": True} if ticks.is_cuda else {}
+    return create_block_mask(mask_mod, n, None, T, T + 1, device=ticks.device, **kw)
+
+
 class StrandLink(nn.Module):
     """One link point: every strand reads one partner strand (see the module docstring)."""
 
@@ -117,7 +141,7 @@ class StrandLink(nn.Module):
         return torch.clamp(a, min=self.floor) if self.floor > 0 else a
 
     def forward(self, state: torch.Tensor, ticks: torch.Tensor, valid: torch.Tensor, k: int, offset: int,
-                impl: str = "auto") -> torch.Tensor:
+                impl: str = "auto", block_mask: Optional[object] = None) -> torch.Tensor:
         """``state`` (B*K, T, D): the reader's residual state (also the partner's, rolled); ``ticks`` (B*K, T) long;
         ``valid`` (B*K, T) bool (False = padding). Returns the write (B*K, T, D) to add to the residual stream."""
         n, T, D = state.shape
@@ -125,19 +149,15 @@ class StrandLink(nn.Module):
             raise ValueError(f"{n} rows is not a multiple of K={k}")
         b = n // k
         x = state.float()
-        if self.training and valid.any():
-            with torch.no_grad():
-                r = x.pow(2).mean(-1).sqrt()[valid].mean()
-                if self.r_ema.item() < 0:
-                    self.r_ema.copy_(r)
-                else:
-                    self.r_ema.mul_(self.ema_momentum).add_(r * (1 - self.ema_momentum))
+        if self.training:
+            with torch.no_grad():   # no host sync: a masked mean, and the first measurement replaces the -1 marker
+                vf = valid.float()
+                r = (x.pow(2).mean(-1).sqrt() * vf).sum() / vf.sum().clamp_min(1.0)
+                ema = self.r_ema * self.ema_momentum + r * (1 - self.ema_momentum)
+                self.r_ema.copy_(torch.where(self.r_ema < 0, r, ema))
         r_ema = self.r_ema.clamp_min(0.0)
 
-        def roll(t: torch.Tensor) -> torch.Tensor:   # row b*K + j  <-  row b*K + (j + offset) % K
-            return t.reshape(b, k, *t.shape[1:]).roll(-offset, dims=1).reshape(n, *t.shape[1:])
-
-        px, pt, pv = roll(x), roll(ticks), roll(valid)
+        px, pt, pv = roll_strands(x, k, offset), roll_strands(ticks, k, offset), roll_strands(valid, k, offset)
         H, Dh = self.n_heads, self.head_dim
         q = self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2)            # (n, H, T, Dh)
         hk = self._rms(px, self.kv_norm)
@@ -150,7 +170,7 @@ class StrandLink(nn.Module):
         if impl == "auto":
             impl = "flex" if state.is_cuda else "sdpa"
         if impl == "flex":
-            out = self._attend_flex(q, kk, vv, ticks, pt, pv)
+            out = self._attend_flex(q, kk, vv, ticks, pt, pv, block_mask)
         elif impl == "sdpa":
             allow = allowed_mask(ticks, pt, pv)                                             # (n, T, T)
             bucket = gap_bucket(ticks[:, :, None], pt[:, None, :])                          # (n, T, T)
@@ -165,19 +185,13 @@ class StrandLink(nn.Module):
         return w.to(state.dtype)
 
     def _attend_flex(self, q: torch.Tensor, kk: torch.Tensor, vv: torch.Tensor, ticks: torch.Tensor,
-                     pt: torch.Tensor, pv: torch.Tensor) -> torch.Tensor:
+                     pt: torch.Tensor, pv: torch.Tensor, block_mask: Optional[object] = None) -> torch.Tensor:
         """The same attention as the sdpa path, with the gap bias computed per score (no (n, H, T, T) tensor)."""
-        flex_attention, create_block_mask = _flex()
+        flex_attention, _ = _flex()
         n, H, T, Dh = q.shape
-        S = T + 1                                                     # partner tokens + the null slot
         tq = ticks.to(torch.int32)
         tk = torch.cat([pt, pt.new_full((n, 1), -2)], dim=1).to(torch.int32)
-        vk = torch.cat([pv, pv.new_ones((n, 1))], dim=1)
         gb = self.gap_bias.float()
-
-        def mask_mod(b, h, qi, ki):
-            t, u = tq[b, qi], tk[b, ki]
-            return (ki == T) | (vk[b, ki] & ((u < t) | ((u == t) & (ki <= qi))))
 
         def score_mod(score, b, h, qi, ki):
             t, u = tq[b, qi], tk[b, ki]
@@ -188,7 +202,7 @@ class StrandLink(nn.Module):
             bk = torch.where(u < 0, TRUNK_BUCKET, bk)
             return torch.where(ki == T, score, score + gb[h, bk])
 
-        bm = create_block_mask(mask_mod, n, None, T, S, device=q.device)
+        bm = block_mask if block_mask is not None else flex_block_mask(ticks, pt, pv)
         dt = torch.bfloat16 if q.is_cuda else q.dtype
         out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), score_mod=score_mod, block_mask=bm,
                              kernel_options=_FLEX_KERNEL_OPTIONS if q.is_cuda else None)
