@@ -131,6 +131,27 @@ def test_link_gradients_and_zero_write_start() -> None:
     assert model.strand_embed.grad is not None
 
 
+def test_link_reads_partner_timing() -> None:
+    """The link's output depends on the partner's ticks beyond the mask: re-timing one strand's branch posts (same
+    order, larger gaps, so the same tokens stay visible) changes what the other strands read."""
+    torch.manual_seed(4)
+    link = st.StrandLink(64, 2, 32)
+    link.r_ema.fill_(1.0)
+    _, ticks = _episode(b=1)
+    state = torch.randn(K, T, 64)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    stretched = ticks.clone()
+    # strand 1's ticks k + K*j become k + K*j*... only for ranks it owns; keep the order relative to others by scaling
+    # every branch tick by 2 in every strand (the visibility relation t' < t is unchanged)
+    stretched = torch.where(stretched >= 0, stretched * 2, stretched)
+    with torch.no_grad():
+        ref = link(state, ticks, valid, K, 1, impl="sdpa")
+        got = link(state, stretched, valid, K, 1, impl="sdpa")
+        assert torch.equal(st.allowed_mask(ticks, st.roll_strands(ticks, K, 1), valid),
+                           st.allowed_mask(stretched, st.roll_strands(stretched, K, 1), valid))
+    assert not torch.allclose(got, ref, atol=1e-6)
+
+
 def test_partner_offsets_rotate() -> None:
     assert st.partner_offsets(6, 4) == [1, 2, 3, 1, 2, 3]
     assert st.partner_offsets(3, 2) == [1, 1, 1]
@@ -145,7 +166,7 @@ def test_flex_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
     link = st.StrandLink(64, 2, 32)
     link.r_ema.fill_(1.0)
     with torch.no_grad():
-        link.gap_bias.normal_(0, 1.0)
+        link.trunk_k.normal_(0, 1.0)
         link.null_k.normal_(0, 1.0)
     _, ticks = _episode(b=2)
     valid = torch.ones_like(ticks, dtype=torch.bool)

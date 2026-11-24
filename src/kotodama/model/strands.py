@@ -11,8 +11,9 @@ thread, or the token offset since the fork). A **link** after a chosen layer let
 - both sides are RMS-normalised; the partner's values are scaled by a per-token gate sigmoid(w . rms(h) + b), b = 2
   at init;
 - one null slot per head (a learned key, a zero value) lets a query read nothing;
-- each head learns a bias per tick-gap bucket (0, 1, 2-3, 4-7, 8-15, 16-31, 32-63, 64+) plus one for the partner's
-  trunk;
+- time enters through rotary embeddings on the link's queries and keys at the token's tick (trunk ticks at 0, branch
+  tick t at t + 1), so a head can learn sensitivity to the tick gap through its projections, and a learned vector is
+  added to the partner's normalised trunk states before the key projection (the partner's trunk is told apart);
 - the write added to the reader's residual stream is ``max(tanh(alpha), floor) * r_ema * O(attn)``, where ``r_ema``
   is a running mean of the reader state's per-token RMS (a buffer, updated in training) and ``floor`` a trainer-set
   minimum that keeps a young link from closing. alpha = 0 writes exactly zero.
@@ -30,10 +31,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-N_GAP_BUCKETS = 8                    # tick gaps 0, 1, 2-3, 4-7, 8-15, 16-31, 32-63, 64+
-TRUNK_BUCKET = N_GAP_BUCKETS         # partner token in its trunk (tick < 0)
-N_BUCKETS = N_GAP_BUCKETS + 1
-_GAP_EDGES = (1, 2, 4, 8, 16, 32, 64)
+ROPE_THETA = 10000.0
 
 _FLEX = None
 # Smaller tiles than flex's defaults: at head_dim 128 the default backward kernel needs more shared memory (~265 KB)
@@ -58,14 +56,16 @@ def partner_offsets(n_links: int, k: int) -> list[int]:
     return [1 + (n % (k - 1)) for n in range(n_links)]
 
 
-def gap_bucket(tick_q: torch.Tensor, tick_kv: torch.Tensor) -> torch.Tensor:
-    """Bucket index of each (query, key) pair: ``tick_q`` (..., T, 1), ``tick_kv`` (..., 1, S) -> (..., T, S) long.
-    Keys in the trunk (tick < 0) get TRUNK_BUCKET; otherwise the log2 bucket of the (non-negative) gap."""
-    gap = (tick_q - tick_kv).clamp_min(0)
-    b = torch.zeros_like(gap)
-    for e in _GAP_EDGES:
-        b = b + (gap >= e).long()
-    return torch.where(tick_kv < 0, torch.full_like(b, TRUNK_BUCKET), b)
+def tick_rope(x: torch.Tensor, ticks: torch.Tensor) -> torch.Tensor:
+    """Rotary embedding of ``x`` (n, H, T, Dh) at positions from ``ticks`` (n, T): trunk (tick < 0) at 0, branch tick
+    t at t + 1 (half-split rotation, fp32 angles)."""
+    dh = x.shape[-1]
+    inv = 1.0 / (ROPE_THETA ** (torch.arange(0, dh, 2, device=x.device, dtype=torch.float32) / dh))
+    pos = (ticks.clamp(min=-1) + 1).to(torch.float32)
+    ang = pos[:, None, :, None] * inv                                       # (n, 1, T, Dh/2)
+    cos, sin = ang.cos(), ang.sin()
+    x1, x2 = x[..., : dh // 2].float(), x[..., dh // 2:].float()
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(x.dtype)
 
 
 def allowed_mask(tick_q: torch.Tensor, tick_kv: torch.Tensor, valid_kv: torch.Tensor) -> torch.Tensor:
@@ -120,7 +120,7 @@ class StrandLink(nn.Module):
         self.o = nn.Linear(inner, hidden_size, bias=False)
         self.gate = nn.Linear(hidden_size, 1)
         self.null_k = nn.Parameter(torch.zeros(n_heads, head_dim))
-        self.gap_bias = nn.Parameter(torch.zeros(n_heads, N_BUCKETS))
+        self.trunk_k = nn.Parameter(torch.zeros(hidden_size))     # added to the partner's normalised trunk states
         self.alpha = nn.Parameter(torch.tensor(math.atanh(write_init)))
         self.register_buffer("r_ema", torch.tensor(-1.0))   # < 0: not yet measured (the first training call sets it)
         self.floor = 0.0                                      # trainer-set minimum write size (python float)
@@ -159,9 +159,9 @@ class StrandLink(nn.Module):
 
         px, pt, pv = roll_strands(x, k, offset), roll_strands(ticks, k, offset), roll_strands(valid, k, offset)
         H, Dh = self.n_heads, self.head_dim
-        q = self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2)            # (n, H, T, Dh)
+        q = tick_rope(self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2), ticks)   # (n, H, T, Dh)
         hk = self._rms(px, self.kv_norm)
-        kk = self.k(hk).view(n, T, H, Dh).transpose(1, 2)
+        kk = tick_rope(self.k(hk + self.trunk_k * (pt < 0)[..., None]).view(n, T, H, Dh).transpose(1, 2), pt)
         g = torch.sigmoid(self.gate(self._rms(px)))                                         # (n, T, 1)
         vv = (self.v(hk) * g).view(n, T, H, Dh).transpose(1, 2)
         # null slot appended at index T: learned key, zero value, always allowed, bias 0
@@ -173,11 +173,8 @@ class StrandLink(nn.Module):
             out = self._attend_flex(q, kk, vv, ticks, pt, pv, block_mask)
         elif impl == "sdpa":
             allow = allowed_mask(ticks, pt, pv)                                             # (n, T, T)
-            bucket = gap_bucket(ticks[:, :, None], pt[:, None, :])                          # (n, T, T)
-            bias = self.gap_bias[:, bucket].permute(1, 0, 2, 3)                             # (n, H, T, T)
-            bias = bias.masked_fill(~allow[:, None], float("-inf"))
-            bias = torch.cat([bias, bias.new_zeros(n, H, T, 1)], dim=-1)                   # null column
-            out = F.scaled_dot_product_attention(q, kk, vv, attn_mask=bias)                # (n, H, T, Dh)
+            allow = torch.cat([allow, allow.new_ones(n, T, 1)], dim=-1)[:, None]          # null column
+            out = F.scaled_dot_product_attention(q, kk, vv, attn_mask=allow)              # (n, H, T, Dh)
         else:
             raise ValueError(f"impl={impl!r}; expected auto, flex or sdpa")
         out = self.o(out.transpose(1, 2).reshape(n, T, H * Dh))
@@ -186,24 +183,11 @@ class StrandLink(nn.Module):
 
     def _attend_flex(self, q: torch.Tensor, kk: torch.Tensor, vv: torch.Tensor, ticks: torch.Tensor,
                      pt: torch.Tensor, pv: torch.Tensor, block_mask: Optional[object] = None) -> torch.Tensor:
-        """The same attention as the sdpa path, with the gap bias computed per score (no (n, H, T, T) tensor)."""
+        """The same attention as the sdpa path through flex with a block mask (no score_mod: nothing learned inside
+        the kernel, so its backward is a plain attention backward)."""
         flex_attention, _ = _flex()
-        n, H, T, Dh = q.shape
-        tq = ticks.to(torch.int32)
-        tk = torch.cat([pt, pt.new_full((n, 1), -2)], dim=1).to(torch.int32)
-        gb = self.gap_bias.float()
-
-        def score_mod(score, b, h, qi, ki):
-            t, u = tq[b, qi], tk[b, ki]
-            gap = torch.clamp(t - u, min=0)
-            bk = (gap >= 1).to(torch.int32) + (gap >= 2).to(torch.int32) + (gap >= 4).to(torch.int32) \
-                + (gap >= 8).to(torch.int32) + (gap >= 16).to(torch.int32) + (gap >= 32).to(torch.int32) \
-                + (gap >= 64).to(torch.int32)
-            bk = torch.where(u < 0, TRUNK_BUCKET, bk)
-            return torch.where(ki == T, score, score + gb[h, bk])
-
         bm = block_mask if block_mask is not None else flex_block_mask(ticks, pt, pv)
         dt = torch.bfloat16 if q.is_cuda else q.dtype
-        out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), score_mod=score_mod, block_mask=bm,
+        out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), block_mask=bm,
                              kernel_options=_FLEX_KERNEL_OPTIONS if q.is_cuda else None)
         return out.float()
