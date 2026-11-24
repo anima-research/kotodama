@@ -102,6 +102,14 @@ def flex_block_mask(ticks: torch.Tensor, pt: torch.Tensor, pv: torch.Tensor) -> 
     return create_block_mask(mask_mod, n, None, T, T + 1, device=ticks.device, **kw)
 
 
+def link_write(link: "StrandLink", stack: Optional[torch.Tensor], part: torch.Tensor, ticks: torch.Tensor,
+               valid: torch.Tensor, k: int, offset: int, block_mask: Optional[object] = None) -> torch.Tensor:
+    """``part`` plus the link's write, reading the residual state (the committed blocks' sum + ``part``): the whole
+    link step as one function, so a compiled copy fuses the state sum, the link's elementwise work and the add."""
+    state = part if stack is None else stack.sum(0) + part
+    return part + link(state, ticks, valid, k, offset, block_mask=block_mask)
+
+
 class StrandLink(nn.Module):
     """One link point: every strand reads one partner strand (see the module docstring)."""
 
@@ -162,7 +170,8 @@ class StrandLink(nn.Module):
         q = tick_rope(self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2), ticks)   # (n, H, T, Dh)
         hk = self._rms(px, self.kv_norm)
         kk = tick_rope(self.k(hk + self.trunk_k * (pt < 0)[..., None]).view(n, T, H, Dh).transpose(1, 2), pt)
-        g = torch.sigmoid(self.gate(self._rms(px)))                                         # (n, T, 1)
+        # the gate as a dot along D (a Linear(D, 1) runs as a K = 1 GEMM in its backward, the slowest kernel of the link)
+        g = torch.sigmoid((self._rms(px) * self.gate.weight[0]).sum(-1, keepdim=True) + self.gate.bias)   # (n, T, 1)
         vv = (self.v(hk) * g).view(n, T, H, Dh).transpose(1, 2)
         # null slot appended at index T: learned key, zero value, always allowed, bias 0
         kk = torch.cat([kk, self.null_k[None, :, None, :].expand(n, H, 1, Dh)], dim=2)

@@ -1255,6 +1255,7 @@ class KotodamaModel(nn.Module):
         each (committed-block count, boundary) pair gets its own compiled copy of the function (a separate code
         object, hence its own dynamo cache): at most 2 x n_blocks graphs, whatever the depth. Not with the batched
         Phase 1 or the stack-gradient chain (those keep the per-sublayer routing).
+        With strands, each link step between layers is compiled too (kotodama.model.strands.link_write).
         Same math as whole-model compile up to fusion boundaries. Train mode only: in eval mode the layers run
         eagerly, as eval forwards on the unwrapped module do under whole-model compile (in-loop evals, monitors).
         AttnRes path only (the non-AttnRes path calls TransformerBlock.forward)."""
@@ -1279,6 +1280,10 @@ class KotodamaModel(nn.Module):
                 return compiled[key]
 
             self._layer_region = layer_region
+            if self.config.strand_k:
+                # the strand links run between layers: one compiled link step (state sum, link, add; flex inside)
+                from kotodama.model import strands as st
+                self._strand_link_fn = torch.compile(st.link_write, **compile_kwargs)
             return
         eager_attn, eager_mlp = TransformerBlock.attn_sublayer, TransformerBlock.mlp_sublayer
         compiled_attn = torch.compile(eager_attn, **compile_kwargs)
@@ -1565,8 +1570,8 @@ class KotodamaModel(nn.Module):
                     strand_masks[off] = st.flex_block_mask(ticks, st.roll_strands(ticks, k, off),
                                                            st.roll_strands(valid, k, off))
                 bm = strand_masks[off]
-            state = part if stack is None else stack.sum(0) + part
-            return part + self.strand_links[str(i)](state, ticks, valid, k, off, block_mask=bm)
+            fn = getattr(self, "_strand_link_fn", None) if self.training else None
+            return (fn or st.link_write)(self.strand_links[str(i)], stack, part, ticks, valid, k, off, bm)
 
         prev_bnd_p1_out: Optional[torch.Tensor] = None
         prev_bnd_p1_lse: Optional[torch.Tensor] = None
