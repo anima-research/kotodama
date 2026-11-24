@@ -1,0 +1,36 @@
+# strand-250m base: the single-strand trunk that multi-strand runs start from.
+# d768 x 32 (~246M), AttnRes with the proxy's DD-v1 cuts scaled to 32 layers, energy routing (2 steps, rank 32),
+# the tsumugi recipe (Muon 0.04, 2M-token batch) and data (train.bin + rdlg2 at its natural share), 5B tokens at a
+# constant LR (WSD: the trunk never decays; strand runs fork from its final full checkpoint and decay inside their own
+# window).
+#
+# Launch (8 GPUs; pass --global_batch_tokens on the CLI too so the scheduler telemetry derives the tokens axis):
+#   tools/run_train.sh --config configs/strand-250m.yaml --global_batch_tokens 2097152 \
+#     --data_path <train.bin> --mix_data_path <rdlg2.bin> --checkpoint_dir <dir> [--seed N]
+
+extends: ladder-a0.yaml
+
+model_size: strand-250m
+attn_res_boundaries: "0,3,8,14,24,29"
+attn_res_energy_steps: 2
+attn_res_energy_rank: 32
+attn_res_energy_impl: fused
+
+micro_batch_size: 32
+global_batch_tokens: 2097152
+muon_lr: 0.04
+total_tokens: 5_000_000_000
+warmup_steps: 200
+decay_start_pct: 1.0
+
+mix_fraction: 0.0067
+seed: 17
+data_seed: 42
+inloop_evals: riders,induction
+varlen_dynamic: true
+
+save_schedule: "250M:1B,500M:end"
+anchor_tokens: ""
+save_every: 500
+keep_checkpoints: 2
+checkpoint_shm_dir: /dev/shm/kotodama-strand-250m
