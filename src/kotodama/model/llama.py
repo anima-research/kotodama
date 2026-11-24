@@ -216,6 +216,12 @@ class KotodamaModelConfig:
     # with every site's committed terms computed once per block (energy_fused.energy_block_terms) in training
     # forwards on CUDA outside a whole-model compile; other forwards run as "fused".
     attn_res_energy_impl: str = "torch"
+    # Strands (kotodama.model.strands): batches of K instances of this model side by side, each with its own token
+    # stream and tick array, reading one partner strand through a link after each of these layers (partners rotate
+    # across link points). 0 = off. A strand batch also adds a learned per-strand embedding to the input.
+    strand_k: int = 0
+    strand_link_layers: Optional[list[int]] = None
+    strand_write_init: float = 0.1
 
     def __post_init__(self) -> None:
         if self.liger_rmsnorm_tuned_scope not in LIGER_RMSNORM_TUNED_SCOPES:
@@ -233,6 +239,12 @@ class KotodamaModelConfig:
             raise ValueError(f"attn_res_energy_impl={self.attn_res_energy_impl!r}; expected one of {ENERGY_IMPLS}")
         if self.attn_res_energy_steps > 0 and not self.attn_res:
             raise ValueError("attn_res_energy_steps > 0 needs attn_res")
+        if self.strand_k:
+            if self.strand_k < 2 or not self.attn_res or not self.strand_link_layers:
+                raise ValueError(f"strand_k={self.strand_k} needs K >= 2, attn_res and strand_link_layers")
+            if any(not 0 <= i < self.num_layers for i in self.strand_link_layers) or \
+                    len(set(self.strand_link_layers)) != len(self.strand_link_layers):
+                raise ValueError(f"strand_link_layers={self.strand_link_layers}: distinct layers in [0, {self.num_layers})")
         if self.loop_start is not None:
             end = self.loop_start + self.loop_len * self.loop_times
             if self.loop_start < 0 or self.loop_len < 1 or self.loop_times < 2 or end > self.num_layers:
@@ -1178,6 +1190,21 @@ class KotodamaModel(nn.Module):
         if config.attn_res and config.attn_res_query_norm:
             self._parametrize_routing_queries()
 
+        # Strands: built after the init above (which would overwrite their own init) and from their own RNG stream,
+        # so every other weight is the same as without strands.
+        self.strand_cut = False   # True: the links write nothing (the eval-time cut)
+        if config.strand_k:
+            from kotodama.model import strands as st
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(20261123)
+                self.strand_links = nn.ModuleDict({
+                    str(i): st.StrandLink(config.hidden_size, config.num_attention_heads, config.head_dim,
+                                          eps=config.norm_eps, write_init=config.strand_write_init)
+                    for i in sorted(config.strand_link_layers)})
+                self.strand_embed = nn.Parameter(torch.randn(config.strand_k, config.hidden_size) * 0.02)
+            layers = sorted(config.strand_link_layers)
+            self._strand_offsets = dict(zip(layers, st.partner_offsets(len(layers), config.strand_k)))
+
     def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
         super()._apply(fn, recurse)
         if getattr(self.config, "rope_fp32", False) and self.rope_cos.dtype != torch.float32:
@@ -1472,6 +1499,7 @@ class KotodamaModel(nn.Module):
         cu_seqlens: Optional[torch.Tensor] = None,
         max_seqlen: Optional[int] = None,
         block_mask=None,
+        strand: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Forward pass with Block Attention Residuals using Phase 1 + Phase 2.
 
@@ -1509,6 +1537,15 @@ class KotodamaModel(nn.Module):
         eps = self.config.norm_eps
         capture_routing = not self.training
         intermediate_alphas: list[tuple[int, str, torch.Tensor]] = []
+
+        links = strand is not None and not self.strand_cut
+
+        def strand_write(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
+            # The link after layer i reads the residual state (committed blocks + the running partial) and adds its
+            # write to the partial, so later routing sees it as part of this block's output.
+            state = part if stack is None else stack.sum(0) + part
+            return part + self.strand_links[str(i)](state, strand[0], strand[1], self.config.strand_k,
+                                                    self._strand_offsets[i])
 
         prev_bnd_p1_out: Optional[torch.Tensor] = None
         prev_bnd_p1_lse: Optional[torch.Tensor] = None
@@ -1576,6 +1613,8 @@ class KotodamaModel(nn.Module):
             layer_region = getattr(self, "_layer_region", None) if self.training else None
             for i in range(block_start, block_end):
                 lyr = self.layers[i]
+                if links and i != block_start and (i - 1) in self._strand_offsets:
+                    partial = strand_write(i - 1, committed_stack, partial)
 
                 if layer_region is not None:
                     # compile_regions(scope="layer"): the layer and both of its routes in one compiled region.
@@ -1643,6 +1682,9 @@ class KotodamaModel(nn.Module):
                         use_reentrant=False, preserve_rng_state=False)
                 else:
                     partial = lyr.mlp_sublayer(h_mlp, partial)
+
+            if links and (block_end - 1) in self._strand_offsets:
+                partial = strand_write(block_end - 1, committed_stack, partial)
 
             # ── Carry Phase 1 output for next boundary's pre-attn ────
             if batch_p1:
@@ -1736,10 +1778,28 @@ class KotodamaModel(nn.Module):
         max_seqlen: Optional[int] = None,
         block_mask=None,
         return_hidden: bool = False,
+        strand_ticks: Optional[torch.Tensor] = None,
+        strand_valid: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         """``return_hidden``: return ``{"hidden": norm(h)}`` (B, S, D) and skip the LM head and loss — for callers
-        that apply the head to a subset of positions (post-training log-probs at completion tokens only)."""
+        that apply the head to a subset of positions (post-training log-probs at completion tokens only).
+
+        ``strand_ticks`` (B*K, S) long: a strand batch (kotodama.model.strands; rows b*K + k), with ``strand_valid``
+        (B*K, S) bool marking real tokens (default all). Without it the model runs as one plain strand."""
         x = self.embed_tokens(input_ids)
+        strand = None
+        if strand_ticks is not None:
+            k = self.config.strand_k
+            if not k:
+                raise ValueError("strand_ticks given but the model has no strands (strand_k=0)")
+            if use_cache or cu_seqlens is not None or not self.config.attn_res:
+                raise ValueError("a strand batch runs the uncached AttnRes forward without varlen packing")
+            if x.shape[0] % k:
+                raise ValueError(f"strand batch of {x.shape[0]} rows is not a multiple of K={k}")
+            if strand_valid is None:
+                strand_valid = torch.ones_like(strand_ticks, dtype=torch.bool)
+            x = x + self.strand_embed.to(x.dtype).repeat(x.shape[0] // k, 1)[:, None, :]
+            strand = (strand_ticks, strand_valid)
         new_kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         # SDPA fallback: build block-causal mask when cu_seqlens is provided but
@@ -1755,7 +1815,7 @@ class KotodamaModel(nn.Module):
             if use_cache:
                 x, new_kv_list = self._forward_attn_res_cached(x, mask, past_kv, position_ids)
             else:
-                x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask)
+                x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask, strand=strand)
         else:
             rope_cos = self.rope_cos
             rope_sin = self.rope_sin

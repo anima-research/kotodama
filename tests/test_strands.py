@@ -1,0 +1,166 @@
+"""Strands (kotodama.model.strands): link-off parity with the plain model, causality in ticks and positions (the
+teacher-forced pass equals producing the episode tick by tick), gradients, and the flex path against the reference."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from kotodama.model import strands as st
+from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+
+K = 3
+T = 24
+TINY = dict(hidden_size=64, num_layers=6, num_attention_heads=2, num_kv_heads=1, head_dim=32, intermediate_size=128,
+            vocab_size=97, max_position_embeddings=64, attn_impl="sdpa", use_liger=False, attn_res=True,
+            attn_res_boundaries=[0, 2, 4])
+
+
+def _models(seed: int = 0, links: tuple[int, ...] = (1, 3, 5)) -> tuple[KotodamaModel, KotodamaModel]:
+    torch.manual_seed(seed)
+    plain = KotodamaModel(KotodamaModelConfig(**TINY)).eval()
+    torch.manual_seed(seed)
+    strands = KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=list(links))).eval()
+    return plain, strands
+
+
+def _episode(b: int = 2, seed: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+    """b episodes of K strands: a shared 6-token trunk (tick -1), then branches with post-like ticks."""
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, TINY["vocab_size"], (b * K, T), generator=g)
+    ticks = torch.empty(b * K, T, dtype=torch.long)
+    for e in range(b):
+        trunk = torch.randint(0, TINY["vocab_size"], (6,), generator=g)
+        for k in range(K):
+            r = e * K + k
+            ids[r, :6] = trunk
+            ticks[r, :6] = -1
+            # posts of 3 tokens each, rank interleaved across strands (strand k owns ranks k, k+K, ...)
+            for j in range(6, T):
+                ticks[r, j] = k + K * ((j - 6) // 3)
+    return ids, ticks
+
+
+def _arm(model: KotodamaModel, write: float = 0.3) -> None:
+    """Give every link a non-zero write (as after some training): r_ema measured, alpha set."""
+    for link in model.strand_links.values():
+        link.r_ema.fill_(1.0)
+        with torch.no_grad():
+            link.alpha.fill_(torch.atanh(torch.tensor(write)).item())
+
+
+def test_shared_weights_identical_and_plain_call_matches() -> None:
+    plain, strands = _models()
+    sp = dict(strands.named_parameters())
+    for name, p in plain.named_parameters():
+        assert torch.equal(p, sp[name]), name
+    ids, _ = _episode()
+    assert torch.equal(plain(ids)["logits"], strands(ids)["logits"])
+
+
+def test_unmeasured_or_cut_link_is_the_plain_model_plus_strand_embedding() -> None:
+    plain, strands = _models()
+    with torch.no_grad():
+        strands.strand_embed.zero_()
+    ids, ticks = _episode()
+    ref = plain(ids)["logits"]
+    assert torch.equal(strands(ids, strand_ticks=ticks)["logits"], ref)   # r_ema unmeasured: writes are 0
+    _arm(strands)
+    strands.strand_cut = True
+    assert torch.equal(strands(ids, strand_ticks=ticks)["logits"], ref)
+    strands.strand_cut = False
+    assert not torch.allclose(strands(ids, strand_ticks=ticks)["logits"], ref)
+
+
+def _logits(model: KotodamaModel, ids: torch.Tensor, ticks: torch.Tensor) -> torch.Tensor:
+    return model(ids, strand_ticks=ticks)["logits"]
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_causal_in_ticks_and_positions(seed: int) -> None:
+    """Changing a token must not change any logit that, under the tick rule, cannot see it; and does change some
+    logits that can (so the link is live)."""
+    _, model = _models(seed)
+    _arm(model)
+    ids, ticks = _episode(b=1, seed=seed + 5)
+    base = _logits(model, ids, ticks)
+    g = torch.Generator().manual_seed(seed)
+    checked_live = False
+    for _ in range(12):
+        r = int(torch.randint(0, K, (1,), generator=g))
+        p = int(torch.randint(0, T, (1,), generator=g))
+        ids2 = ids.clone()
+        ids2[r, p] = (ids2[r, p] + 1) % TINY["vocab_size"]
+        out = _logits(model, ids2, ticks)
+        t_src = ticks[r, p]
+        for k in range(K):
+            for q in range(T):
+                if k == r:
+                    sees = q >= p                                   # own stream: ordinary causality
+                else:
+                    t_q = ticks[k, q]
+                    sees = bool(t_src < t_q or (t_src == t_q and p <= q))
+                changed = not torch.allclose(out[k, q], base[k, q], atol=1e-6, rtol=0)
+                if not sees:
+                    assert not changed, f"strand {k} pos {q} (tick {int(ticks[k, q])}) saw strand {r} pos {p} " \
+                                        f"(tick {int(t_src)})"
+                elif k != r and changed:
+                    checked_live = True
+    assert checked_live, "no cross-strand influence at all: the link is not live"
+
+
+def test_link_gradients_and_zero_write_start() -> None:
+    _, model = _models()
+    model.train()
+    ids, ticks = _episode()
+    for link in model.strand_links.values():
+        with torch.no_grad():
+            link.alpha.zero_()
+    out = model(ids, labels=ids, strand_ticks=ticks)
+    out["loss"].backward()
+    link = model.strand_links["3"]
+    assert link.r_ema.item() > 0                                     # measured on the first training call
+    assert link.alpha.grad is not None and link.alpha.grad.abs().item() > 0
+    for name in ("q", "k", "v", "o"):                                # alpha = 0: the write is exactly zero
+        assert getattr(link, name).weight.grad.abs().max().item() == 0.0
+    model.zero_grad()
+    for link in model.strand_links.values():
+        link.floor = 0.05                                            # the floor lifts a closed link
+    model(ids, labels=ids, strand_ticks=ticks)["loss"].backward()
+    assert model.strand_links["3"].o.weight.grad.abs().max().item() > 0
+    assert model.strand_embed.grad is not None
+
+
+def test_partner_offsets_rotate() -> None:
+    assert st.partner_offsets(6, 4) == [1, 2, 3, 1, 2, 3]
+    assert st.partner_offsets(3, 2) == [1, 1, 1]
+    with pytest.raises(ValueError):
+        st.partner_offsets(2, 1)
+
+
+def test_flex_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    monkeypatch.setattr(st, "_FLEX", (flex_attention, create_block_mask))   # eager flex on CPU
+    torch.manual_seed(3)
+    link = st.StrandLink(64, 2, 32)
+    link.r_ema.fill_(1.0)
+    with torch.no_grad():
+        link.gap_bias.normal_(0, 1.0)
+        link.null_k.normal_(0, 1.0)
+    _, ticks = _episode(b=2)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    valid[1, -3:] = False
+    state = torch.randn(2 * K, T, 64)
+    with torch.no_grad():                                                   # flex has no CPU backward
+        ref = link(state, ticks, valid, K, 2, impl="sdpa")
+        got = link(state, ticks, valid, K, 2, impl="flex")
+    torch.testing.assert_close(got, ref, atol=2e-5, rtol=2e-4)
+
+
+def test_config_validation() -> None:
+    with pytest.raises(ValueError):
+        KotodamaModelConfig(**TINY, strand_k=1, strand_link_layers=[1])
+    with pytest.raises(ValueError):
+        KotodamaModelConfig(**TINY, strand_k=3, strand_link_layers=[9])
+    with pytest.raises(ValueError):
+        KotodamaModelConfig(**{**TINY, "attn_res": False}, strand_k=3, strand_link_layers=[1])
