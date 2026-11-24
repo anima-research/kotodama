@@ -222,6 +222,11 @@ class KotodamaModelConfig:
     strand_k: int = 0
     strand_link_layers: Optional[list[int]] = None
     strand_write_init: float = 0.1
+    # Latent feedback (the feedback Transformer form): position t's input adds W rms(top_{t-1}), the previous
+    # position's final AttnRes output (before the final norm). Trained with sampled passes (forward(feedback_passes=)):
+    # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
+    # model without feedback loads into this one unchanged. No feedback crosses a document start (position_ids == 0).
+    latent_feedback: bool = False
 
     def __post_init__(self) -> None:
         if self.liger_rmsnorm_tuned_scope not in LIGER_RMSNORM_TUNED_SCOPES:
@@ -239,6 +244,8 @@ class KotodamaModelConfig:
             raise ValueError(f"attn_res_energy_impl={self.attn_res_energy_impl!r}; expected one of {ENERGY_IMPLS}")
         if self.attn_res_energy_steps > 0 and not self.attn_res:
             raise ValueError("attn_res_energy_steps > 0 needs attn_res")
+        if self.latent_feedback and not self.attn_res:
+            raise ValueError("latent_feedback needs attn_res")
         if self.strand_k:
             if self.strand_k < 2 or not self.attn_res or not self.strand_link_layers:
                 raise ValueError(f"strand_k={self.strand_k} needs K >= 2, attn_res and strand_link_layers")
@@ -1204,6 +1211,9 @@ class KotodamaModel(nn.Module):
                 self.strand_embed = nn.Parameter(torch.randn(config.strand_k, config.hidden_size) * 0.02)
             layers = sorted(config.strand_link_layers)
             self._strand_offsets = dict(zip(layers, st.partner_offsets(len(layers), config.strand_k)))
+        if config.latent_feedback:
+            self.feedback_fusion = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            nn.init.zeros_(self.feedback_fusion.weight)   # built after the init above: every other weight unchanged
 
     def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
         super()._apply(fn, recurse)
@@ -1500,8 +1510,10 @@ class KotodamaModel(nn.Module):
         max_seqlen: Optional[int] = None,
         block_mask=None,
         strand: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        pre_norm: bool = False,
     ) -> torch.Tensor:
-        """Forward pass with Block Attention Residuals using Phase 1 + Phase 2.
+        """Forward pass with Block Attention Residuals using Phase 1 + Phase 2. ``pre_norm``: return the final AttnRes
+        output before the final norm (latent feedback reads it).
 
         When Triton is available, Phase 1 calls are batched per block — all
         queries sharing the same committed_stack are processed in one kernel
@@ -1722,7 +1734,31 @@ class KotodamaModel(nn.Module):
                               (*self._energy_for(self, "final")[:3], self.final_res_norm.weight)),
             )
 
-        return self.norm(h_final)
+        return h_final if pre_norm else self.norm(h_final)
+
+    def _forward_feedback(self, embed: torch.Tensor, passes: int, mask: Optional[torch.Tensor],
+                          position_ids: Optional[torch.Tensor], cu_seqlens: Optional[torch.Tensor],
+                          max_seqlen: Optional[int], block_mask, strand) -> torch.Tensor:
+        """Latent feedback over ``passes`` passes: pass 1 reads no feedback; pass p reads pass p-1's top states
+        (detached) as embed_t + W rms(top_{t-1}), except at document starts. Only the last pass keeps gradients."""
+        keep = None
+        if position_ids is not None:
+            keep = (position_ids[:, 1:] != 0).unsqueeze(-1)           # no feedback into a document's first token
+        x = embed
+        top: Optional[torch.Tensor] = None
+        for p in range(passes):
+            last = p == passes - 1
+            if top is not None:
+                t = top.detach()
+                fed = self.feedback_fusion(F.rms_norm(t, (t.shape[-1],), eps=self.config.norm_eps))
+                fed = fed[:, :-1].to(embed.dtype)
+                if keep is not None:
+                    fed = fed * keep
+                x = torch.cat([embed[:, :1], embed[:, 1:] + fed], dim=1)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and last):
+                top = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask,
+                                             strand=strand, pre_norm=True)
+        return self.norm(top)
 
     def _forward_attn_res_cached(
         self,
@@ -1789,12 +1825,16 @@ class KotodamaModel(nn.Module):
         return_hidden: bool = False,
         strand_ticks: Optional[torch.Tensor] = None,
         strand_valid: Optional[torch.Tensor] = None,
+        feedback_passes: int = 1,
     ) -> dict[str, torch.Tensor]:
         """``return_hidden``: return ``{"hidden": norm(h)}`` (B, S, D) and skip the LM head and loss — for callers
         that apply the head to a subset of positions (post-training log-probs at completion tokens only).
 
         ``strand_ticks`` (B*K, S) long: a strand batch (kotodama.model.strands; rows b*K + k), with ``strand_valid``
-        (B*K, S) bool marking real tokens (default all). Without it the model runs as one plain strand."""
+        (B*K, S) bool marking real tokens (default all). Without it the model runs as one plain strand.
+
+        ``feedback_passes``: with ``latent_feedback``, the number of passes (1 = no feedback); earlier passes run
+        without gradients."""
         x = self.embed_tokens(input_ids)
         strand = None
         if strand_ticks is not None:
@@ -1824,7 +1864,13 @@ class KotodamaModel(nn.Module):
             if use_cache:
                 x, new_kv_list = self._forward_attn_res_cached(x, mask, past_kv, position_ids)
             else:
-                x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask, strand=strand)
+                if feedback_passes < 1 or (feedback_passes > 1 and not self.config.latent_feedback):
+                    raise ValueError(f"feedback_passes={feedback_passes} needs >= 1, and latent_feedback for > 1")
+                if feedback_passes == 1:
+                    x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask, strand=strand)
+                else:
+                    x = self._forward_feedback(x, feedback_passes, mask, position_ids, cu_seqlens, max_seqlen,
+                                               block_mask, strand)
         else:
             rope_cos = self.rope_cos
             rope_sin = self.rope_sin
