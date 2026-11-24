@@ -36,6 +36,10 @@ N_BUCKETS = N_GAP_BUCKETS + 1
 _GAP_EDGES = (1, 2, 4, 8, 16, 32, 64)
 
 _FLEX = None
+# Smaller tiles than flex's defaults: at head_dim 128 the default backward kernel needs more shared memory (~265 KB)
+# than a B200 SM has (227 KB).
+_FLEX_KERNEL_OPTIONS = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32,
+                        "num_stages": 1}
 
 
 def _flex():
@@ -186,5 +190,6 @@ class StrandLink(nn.Module):
 
         bm = create_block_mask(mask_mod, n, None, T, S, device=q.device)
         dt = torch.bfloat16 if q.is_cuda else q.dtype
-        out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), score_mod=score_mod, block_mask=bm)
+        out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), score_mod=score_mod, block_mask=bm,
+                             kernel_options=_FLEX_KERNEL_OPTIONS if q.is_cuda else None)
         return out.float()
