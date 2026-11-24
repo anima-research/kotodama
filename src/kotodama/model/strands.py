@@ -107,7 +107,9 @@ def link_write(link: "StrandLink", stack: Optional[torch.Tensor], part: torch.Te
     """``part`` plus the link's write, reading the residual state (the committed blocks' sum + ``part``): the whole
     link step as one function, so a compiled copy fuses the state sum, the link's elementwise work and the add."""
     state = part if stack is None else stack.sum(0) + part
-    return part + link(state, ticks, valid, k, offset, block_mask=block_mask)
+    # the write in the residual stream's dtype: under autocast the state's sum is fp32, and an fp32 write would promote
+    # the partial (every later layer and route then runs in fp32, and the fused energy route falls back)
+    return part + link(state, ticks, valid, k, offset, block_mask=block_mask).to(part.dtype)
 
 
 class StrandLink(nn.Module):

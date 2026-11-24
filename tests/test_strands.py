@@ -185,3 +185,35 @@ def test_config_validation() -> None:
         KotodamaModelConfig(**TINY, strand_k=3, strand_link_layers=[9])
     with pytest.raises(ValueError):
         KotodamaModelConfig(**{**TINY, "attn_res": False}, strand_k=3, strand_link_layers=[1])
+
+
+
+def _link_inputs(dev: str = "cpu"):
+    from kotodama.model import strands as st
+
+    torch.manual_seed(0)
+    link = st.StrandLink(64, 2, 16).to(device=dev, dtype=torch.bfloat16)
+    n, T = 4, 8
+    part = torch.randn(n, T, 64, device=dev).to(torch.bfloat16)
+    ticks = torch.arange(T, device=dev).repeat(n, 1)
+    valid = torch.ones(n, T, dtype=torch.bool, device=dev)
+    return st, link, part, ticks, valid
+
+
+def test_link_write_keeps_the_residual_dtype():
+    """The write comes back in the partial's dtype even when the state it reads is fp32 (CUDA autocast runs the
+    committed blocks' sum in fp32): an fp32 write would promote the partial, and every later layer and route with it."""
+    st, link, part, ticks, valid = _link_inputs()
+    stack = torch.randn(3, *part.shape)                       # fp32, as autocast's sum leaves the state
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = st.link_write(link, stack, part, ticks, valid, 2, 1)
+    assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (CPU autocast keeps sum in bf16)")
+def test_link_write_keeps_the_residual_dtype_under_cuda_autocast():
+    st, link, part, ticks, valid = _link_inputs("cuda")
+    stack = torch.randn(3, *part.shape, device="cuda").to(torch.bfloat16)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = st.link_write(link, stack, part, ticks, valid, 2, 1, block_mask=None)
+    assert out.dtype == torch.bfloat16
