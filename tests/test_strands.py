@@ -342,6 +342,13 @@ def test_strand_delta_muon_joint_equals_per_strand_when_strands_agree() -> None:
         jd = float((j2[1] - j2[0]).norm() / j2[0].norm())
         sd = float((s2[1] - s2[0]).norm() / s2[0].norm())
         assert jd > 10 * sd, (jd, sd)
+        # step size per strand is the per-strand one in both modes (Frobenius √r)
+        assert torch.allclose(j2.flatten(1).norm(dim=1), s2.flatten(1).norm(dim=1), rtol=1e-3)
+    # mutually orthogonal strands: joint and per-strand agree
+    q = torch.linalg.qr(torch.randn(64, 32))[0].T                   # 32 orthonormal rows
+    orth = q.view(K + 1, 8, 64)[:K].clone()                          # K strands, rows orthogonal across strands
+    opt = StrandDeltaMuon([torch.nn.Parameter(torch.zeros_like(orth))], joint=True)
+    assert torch.allclose(opt.orthogonalize(orth, True, 5), opt.orthogonalize(orth, False, 5), atol=2e-2)
 
 
 def test_strand_delta_muon_step_moves_master_and_param() -> None:

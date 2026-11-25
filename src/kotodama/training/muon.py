@@ -987,10 +987,12 @@ class StrandDeltaMuon(Optimizer):
 
     ``joint=False``: one orthogonalised step per strand (batched Newton-Schulz over the K matrices).
     ``joint=True``: the K strands' momenta are stacked along the rank axis into one (K·r × d) or (d × K·r) matrix and
-    orthogonalised together, then scaled by √K. When every strand's momentum is the same, the stack is 1_K ⊗ G with
-    msign (1_K / √K) ⊗ msign(G), so both modes take the same step. Directions where strands differ have small singular
-    values in the stack, and the orthogonalisation raises them to full size: shared learning is counted once, private
-    learning a full unit per strand.
+    orthogonalised together. In both modes each strand's step is then rescaled to Frobenius norm √r (an exact rank-r
+    orthogonal matrix; Newton-Schulz lands near it), so the modes differ in direction only. When every strand's momentum is the same, the stack is
+    1_K ⊗ G with msign (1_K / √K) ⊗ msign(G), and after the rescale both modes take the same step.
+    When the strands' momenta are mutually orthogonal, each block is already unit size and both modes again agree. In
+    between, directions where strands differ have small singular values in the stack, and the joint orthogonalisation
+    raises them to full size within each strand's step.
 
     The scale is Muon's max(1, √(rows / cols)) of one strand's matrix in both modes. Parameters keep an fp32 master and
     fp32 momentum.
@@ -1034,10 +1036,12 @@ class StrandDeltaMuon(Optimizer):
 
     def orthogonalize(self, u: torch.Tensor, joint: bool, ns_iterations: int) -> torch.Tensor:
         """(K, a, b) update -> its orthogonalised form (before the learning rate and the shape scale)."""
-        if joint:
-            k = u.shape[0]
-            return self._unstack(self._ns_fp32(self._stack(u), ns_iterations), u.shape) * k ** 0.5
-        return self._ns_fp32(u, ns_iterations)
+        o = (self._unstack(self._ns_fp32(self._stack(u), ns_iterations), u.shape) if joint
+             else self._ns_fp32(u, ns_iterations))
+        # every strand's step at the Frobenius norm √r of an exact rank-r orthogonal matrix, in both modes
+        r = min(u.shape[1], u.shape[2])
+        norms = o.flatten(1).norm(dim=1)[:, None, None]
+        return torch.where(norms > 1e-12, o * (r ** 0.5 / norms.clamp_min(1e-12)), torch.zeros_like(o))
 
     @torch.no_grad()
     def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:
