@@ -202,3 +202,34 @@ class StrandLink(nn.Module):
         out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), block_mask=bm,
                              kernel_options=_FLEX_KERNEL_OPTIONS if q.is_cuda else None)
         return out.float()
+
+
+class StrandMerge(nn.Module):
+    """The top choke point: one hidden state per position from the K strands' final (normalised) states, as a learned
+    per-position softmax over strands (ParScale's dynamic weighted sum, arXiv 2505.10475). The weights come from a
+    small MLP over the RMS-normalised concatenation of the K states; label smoothing keeps every strand's weight at
+    least ``smooth / K``. The output projection starts at zero, so at init the merge is the plain mean of the strands.
+    """
+
+    def __init__(self, hidden_size: int, k: int, mlp_size: int = 256, smooth: float = 0.1, eps: float = 1e-6):
+        super().__init__()
+        if not 0.0 <= smooth < 1.0:
+            raise ValueError(f"smooth={smooth} must be in [0, 1)")
+        self.k, self.smooth, self.eps = k, smooth, eps
+        self.up = nn.Linear(k * hidden_size, mlp_size, bias=False)
+        self.down = nn.Linear(mlp_size, k, bias=False)
+        nn.init.normal_(self.up.weight, std=(k * hidden_size) ** -0.5)
+        nn.init.zeros_(self.down.weight)
+
+    def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """h (B*K, S, D) strand-major rows -> merged (B, S, D) and the weights (B, S, K), float32."""
+        bk, s, d = h.shape
+        if bk % self.k:
+            raise ValueError(f"{bk} rows is not a multiple of K={self.k}")
+        hk = h.view(bk // self.k, self.k, s, d)
+        z = hk.permute(0, 2, 1, 3).reshape(bk // self.k, s, self.k * d)
+        z = F.rms_norm(z.float(), (self.k * d,), eps=self.eps).to(h.dtype)
+        w = torch.softmax(self.down(F.silu(self.up(z))).float(), dim=-1)
+        w = (1.0 - self.smooth) * w + self.smooth / self.k
+        merged = torch.einsum("bsk,bksd->bsd", w.to(h.dtype), hk)
+        return merged, w

@@ -222,6 +222,11 @@ class KotodamaModelConfig:
     strand_k: int = 0
     strand_link_layers: Optional[list[int]] = None
     strand_write_init: float = 0.1
+    # strand_role_bias: a learned per-strand vector added to the residual stream at every link point (also with the
+    # links cut), so strands can differ in role on identical input. strand_team: a StrandMerge (the top choke point)
+    # that combines the K strands' final states into one prediction, for a loss on the group (the trainer's).
+    strand_role_bias: bool = False
+    strand_team: bool = False
     # Latent feedback (the feedback Transformer form): position t's input adds W rms(top_{t-1}), the previous
     # position's final AttnRes output (before the final norm). Trained with sampled passes (forward(feedback_passes=)):
     # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
@@ -1209,8 +1214,14 @@ class KotodamaModel(nn.Module):
                                           eps=config.norm_eps, write_init=config.strand_write_init)
                     for i in sorted(config.strand_link_layers)})
                 self.strand_embed = nn.Parameter(torch.randn(config.strand_k, config.hidden_size) * 0.02)
+                if config.strand_role_bias:
+                    self.strand_role = nn.Parameter(
+                        torch.randn(len(config.strand_link_layers), config.strand_k, config.hidden_size) * 0.02)
+                if config.strand_team:
+                    self.strand_merge = st.StrandMerge(config.hidden_size, config.strand_k, eps=config.norm_eps)
             layers = sorted(config.strand_link_layers)
             self._strand_offsets = dict(zip(layers, st.partner_offsets(len(layers), config.strand_k)))
+            self._strand_site_index = {layer: n for n, layer in enumerate(layers)}
         if config.latent_feedback:
             self.feedback_fusion = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
             nn.init.zeros_(self.feedback_fusion.weight)   # built after the init above: every other weight unchanged
@@ -1556,6 +1567,7 @@ class KotodamaModel(nn.Module):
         intermediate_alphas: list[tuple[int, str, torch.Tensor]] = []
 
         links = strand is not None and not self.strand_cut
+        roles = strand is not None and self.config.strand_role_bias
         strand_masks: dict[int, Any] = {}   # partner offset -> flex BlockMask, built once per forward
 
         def strand_write(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
@@ -1572,6 +1584,13 @@ class KotodamaModel(nn.Module):
                 bm = strand_masks[off]
             fn = getattr(self, "_strand_link_fn", None) if self.training else None
             return (fn or st.link_write)(self.strand_links[str(i)], stack, part, ticks, valid, k, off, bm)
+
+        def strand_site(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
+            # After layer i (a link layer): the strand's role vector, then the link's write.
+            if roles:
+                role = self.strand_role[self._strand_site_index[i]].to(part.dtype)
+                part = part + role.repeat(part.shape[0] // self.config.strand_k, 1)[:, None, :]
+            return strand_write(i, stack, part) if links else part
 
         prev_bnd_p1_out: Optional[torch.Tensor] = None
         prev_bnd_p1_lse: Optional[torch.Tensor] = None
@@ -1639,8 +1658,8 @@ class KotodamaModel(nn.Module):
             layer_region = getattr(self, "_layer_region", None) if self.training else None
             for i in range(block_start, block_end):
                 lyr = self.layers[i]
-                if links and i != block_start and (i - 1) in self._strand_offsets:
-                    partial = strand_write(i - 1, committed_stack, partial)
+                if (links or roles) and i != block_start and (i - 1) in self._strand_offsets:
+                    partial = strand_site(i - 1, committed_stack, partial)
 
                 if layer_region is not None:
                     # compile_regions(scope="layer"): the layer and both of its routes in one compiled region.
@@ -1709,8 +1728,8 @@ class KotodamaModel(nn.Module):
                 else:
                     partial = lyr.mlp_sublayer(h_mlp, partial)
 
-            if links and (block_end - 1) in self._strand_offsets:
-                partial = strand_write(block_end - 1, committed_stack, partial)
+            if (links or roles) and (block_end - 1) in self._strand_offsets:
+                partial = strand_site(block_end - 1, committed_stack, partial)
 
             # ── Carry Phase 1 output for next boundary's pre-attn ────
             if batch_p1:

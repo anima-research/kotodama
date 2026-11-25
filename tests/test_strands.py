@@ -217,3 +217,66 @@ def test_link_write_keeps_the_residual_dtype_under_cuda_autocast():
     with torch.autocast("cuda", dtype=torch.bfloat16):
         out = st.link_write(link, stack, part, ticks, valid, 2, 1, block_mask=None)
     assert out.dtype == torch.bfloat16
+
+
+def _role_team_model(seed: int = 0, role: bool = True, team: bool = True) -> KotodamaModel:
+    torch.manual_seed(seed)
+    return KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],
+                                             strand_role_bias=role, strand_team=team)).eval()
+
+
+def test_role_bias_and_merge_leave_other_weights_unchanged() -> None:
+    _, base = _models()
+    rt = _role_team_model()
+    rp = dict(rt.named_parameters())
+    for name, p in base.named_parameters():
+        assert torch.equal(p, rp[name]), name
+    assert rt.strand_role.shape == (3, K, TINY["hidden_size"])
+
+
+def test_role_bias_zero_is_a_no_op_and_acts_with_links_cut() -> None:
+    _, base = _models()
+    rt = _role_team_model(team=False)
+    ids, ticks = _episode()
+    base.strand_cut = rt.strand_cut = True
+    with torch.no_grad():
+        rt.strand_role.zero_()
+    assert torch.equal(base(ids, strand_ticks=ticks)["logits"], rt(ids, strand_ticks=ticks)["logits"])
+    with torch.no_grad():
+        rt.strand_role.normal_(std=0.5)
+    out = rt(ids, strand_ticks=ticks)["logits"]
+    assert not torch.allclose(out, base(ids, strand_ticks=ticks)["logits"])
+    # identical input in every strand: with the links cut, only the embedding and the role tell strands apart
+    same = ids.view(2, K, T)[:, :1].expand(2, K, T).reshape(2 * K, T)
+    o = rt(same, strand_ticks=ticks)["logits"].view(2, K, T, -1)
+    assert not torch.allclose(o[:, 0], o[:, 1])
+
+
+def test_merge_is_the_mean_at_init_and_a_convex_combination() -> None:
+    m = st.StrandMerge(16, K)
+    h = torch.randn(2 * K, 5, 16)
+    merged, w = m(h)
+    assert merged.shape == (2, 5, 16) and w.shape == (2, 5, K)
+    assert torch.allclose(merged, h.view(2, K, 5, 16).mean(1), atol=1e-6)
+    with torch.no_grad():
+        m.down.weight.normal_(std=5.0)
+    merged, w = m(h)
+    assert torch.allclose(w.sum(-1), torch.ones(2, 5))
+    assert float(w.min()) >= 0.1 / K - 1e-6                       # label smoothing floor
+    same = h.view(2, K, 5, 16)[:, :1].expand(2, K, 5, 16).reshape(2 * K, 5, 16)
+    assert torch.allclose(m(same)[0], same.view(2, K, 5, 16)[:, 0], atol=1e-5)
+
+
+def test_team_loss_gradients_reach_roles_merge_and_links() -> None:
+    rt = _role_team_model().train()
+    _arm(rt)
+    ids, ticks = _episode()
+    h = rt(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+    merged, _ = rt.strand_merge(h)
+    logits = torch.nn.functional.linear(merged, rt.get_lm_head_weight())
+    loss = torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]),
+                                             ids.view(2, K, T)[:, 0, 1:].reshape(-1))
+    loss.backward()
+    assert rt.strand_role.grad is not None and float(rt.strand_role.grad.abs().sum()) > 0
+    assert rt.strand_merge.down.weight.grad is not None and float(rt.strand_merge.down.weight.grad.abs().sum()) > 0
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in rt.strand_links.parameters())
