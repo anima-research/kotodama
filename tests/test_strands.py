@@ -297,6 +297,8 @@ def test_strand_deltas_at_zero_change_nothing_and_leave_names() -> None:
     extra = sorted(n for n in dp if n not in dict(base.named_parameters()))
     assert extra and all(".strand_delta." in n for n in extra)
     assert len(extra) == 2 * 4 * TINY["num_layers"]                 # A and B on o, gate, up, down per layer
+    for lin in dm._strand_delta_linears:                             # A starts the same in every strand
+        assert torch.equal(lin.strand_delta.A[0], lin.strand_delta.A[1])
     ids, ticks = _episode()
     base.strand_cut = dm.strand_cut = True
     assert torch.equal(base(ids, strand_ticks=ticks)["logits"], dm(ids, strand_ticks=ticks)["logits"])

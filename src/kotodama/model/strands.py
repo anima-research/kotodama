@@ -236,13 +236,14 @@ class StrandMerge(nn.Module):
 
 
 class StrandDelta(nn.Module):
-    """A private low-rank delta per strand on one linear map: strand k's map is W + B_k A_k. A (K, r, in) starts
-    random, B (K, out, r) at zero, so at init every strand's map is W exactly."""
+    """A private low-rank delta per strand on one linear map: strand k's map is W + B_k A_k. B (K, out, r) starts at
+    zero, so at init every strand's map is W exactly. A (K, r, in) starts random and the same in every strand, so the
+    strands' deltas are symmetric at init: what tells them apart is the strand embedding (and the optimizer)."""
 
     def __init__(self, in_features: int, out_features: int, k: int, rank: int):
         super().__init__()
         self.k = k
-        self.A = nn.Parameter(torch.randn(k, rank, in_features) * in_features ** -0.5)
+        self.A = nn.Parameter((torch.randn(1, rank, in_features) * in_features ** -0.5).repeat(k, 1, 1))
         self.B = nn.Parameter(torch.zeros(k, out_features, rank))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
