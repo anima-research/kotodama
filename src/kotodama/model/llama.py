@@ -227,6 +227,10 @@ class KotodamaModelConfig:
     # that combines the K strands' final states into one prediction, for a loss on the group (the trainer's).
     strand_role_bias: bool = False
     strand_team: bool = False
+    # strand_delta_rank > 0: a private low-rank delta per strand (B_k A_k, B at zero) on each layer's maps named in
+    # strand_delta_targets (of o, gate, up, down), active in strand batches only; the plain path is the shared weights.
+    strand_delta_rank: int = 0
+    strand_delta_targets: str = "o,gate,up,down"
     # Latent feedback (the feedback Transformer form): position t's input adds W rms(top_{t-1}), the previous
     # position's final AttnRes output (before the final norm). Trained with sampled passes (forward(feedback_passes=)):
     # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
@@ -1219,6 +1223,10 @@ class KotodamaModel(nn.Module):
                         torch.randn(len(config.strand_link_layers), config.strand_k, config.hidden_size) * 0.02)
                 if config.strand_team:
                     self.strand_merge = st.StrandMerge(config.hidden_size, config.strand_k, eps=config.norm_eps)
+                self._strand_delta_linears = (
+                    st.attach_strand_deltas(self.layers, config.strand_k, config.strand_delta_rank,
+                                            [t for t in config.strand_delta_targets.split(",") if t])
+                    if config.strand_delta_rank else [])
             layers = sorted(config.strand_link_layers)
             self._strand_offsets = dict(zip(layers, st.partner_offsets(len(layers), config.strand_k)))
             self._strand_site_index = {layer: n for n, layer in enumerate(layers)}
@@ -1873,6 +1881,9 @@ class KotodamaModel(nn.Module):
                 strand_valid = torch.ones_like(strand_ticks, dtype=torch.bool)
             x = x + self.strand_embed.to(x.dtype).repeat(x.shape[0] // k, 1)[:, None, :]
             strand = (strand_ticks, strand_valid)
+        deltas = getattr(self, "_strand_delta_linears", [])
+        for lin in deltas:
+            lin.strand_active = strand is not None
         new_kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         # SDPA fallback: build block-causal mask when cu_seqlens is provided but

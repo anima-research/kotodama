@@ -280,3 +280,74 @@ def test_team_loss_gradients_reach_roles_merge_and_links() -> None:
     assert rt.strand_role.grad is not None and float(rt.strand_role.grad.abs().sum()) > 0
     assert rt.strand_merge.down.weight.grad is not None and float(rt.strand_merge.down.weight.grad.abs().sum()) > 0
     assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in rt.strand_links.parameters())
+
+
+def _delta_model(rank: int = 4, seed: int = 0) -> KotodamaModel:
+    torch.manual_seed(seed)
+    return KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],
+                                             strand_delta_rank=rank)).eval()
+
+
+def test_strand_deltas_at_zero_change_nothing_and_leave_names() -> None:
+    _, base = _models()
+    dm = _delta_model()
+    dp = dict(dm.named_parameters())
+    for name, p in base.named_parameters():
+        assert torch.equal(p, dp[name]), name                       # same names, same init
+    extra = sorted(n for n in dp if n not in dict(base.named_parameters()))
+    assert extra and all(".strand_delta." in n for n in extra)
+    assert len(extra) == 2 * 4 * TINY["num_layers"]                 # A and B on o, gate, up, down per layer
+    ids, ticks = _episode()
+    base.strand_cut = dm.strand_cut = True
+    assert torch.equal(base(ids, strand_ticks=ticks)["logits"], dm(ids, strand_ticks=ticks)["logits"])
+    assert torch.equal(base(ids)["logits"], dm(ids)["logits"])
+
+
+def test_strand_deltas_act_per_strand_and_only_in_strand_batches() -> None:
+    _, base = _models()
+    dm = _delta_model()
+    with torch.no_grad():
+        for lin in dm._strand_delta_linears:
+            lin.strand_delta.B.normal_(std=0.2)
+    ids, ticks = _episode()
+    dm.strand_cut = True
+    same = ids.view(2, K, T)[:, :1].expand(2, K, T).reshape(2 * K, T)
+    o = dm(same, strand_ticks=ticks)["logits"].view(2, K, T, -1)
+    assert not torch.allclose(o[:, 0], o[:, 1])
+    assert torch.equal(dm(ids)["logits"], base(ids)["logits"])          # plain call: the shared weights only
+    # strand k's rows use delta k: zeroing delta 1 changes only strand 1's rows
+    with torch.no_grad():
+        for lin in dm._strand_delta_linears:
+            lin.strand_delta.B[1].zero_()
+    o2 = dm(same, strand_ticks=ticks)["logits"].view(2, K, T, -1)
+    assert torch.equal(o2[:, 0], o[:, 0]) and not torch.allclose(o2[:, 1], o[:, 1])
+
+
+def test_strand_delta_muon_joint_equals_per_strand_when_strands_agree() -> None:
+    from kotodama.training.muon import StrandDeltaMuon
+    torch.manual_seed(0)
+    g = torch.randn(1, 8, 64)
+    for shape_g in (g, g.transpose(1, 2)):                          # rank on rows (A) and on columns (B)
+        same = shape_g.expand(K, -1, -1).clone()
+        opt = StrandDeltaMuon([torch.nn.Parameter(torch.zeros_like(same))], joint=True)
+        j = opt.orthogonalize(same, True, 5)
+        s = opt.orthogonalize(same, False, 5)
+        assert torch.allclose(j, s, atol=1e-4), float((j - s).abs().max())
+        # a small difference between strands: the joint step gives it full size, the per-strand step does not
+        diff = same.clone()
+        diff[1] += 1e-3 * torch.randn_like(diff[1])
+        j2, s2 = opt.orthogonalize(diff, True, 5), opt.orthogonalize(diff, False, 5)
+        jd = float((j2[1] - j2[0]).norm() / j2[0].norm())
+        sd = float((s2[1] - s2[0]).norm() / s2[0].norm())
+        assert jd > 10 * sd, (jd, sd)
+
+
+def test_strand_delta_muon_step_moves_master_and_param() -> None:
+    from kotodama.training.muon import StrandDeltaMuon
+    torch.manual_seed(0)
+    p = torch.nn.Parameter(torch.zeros(K, 4, 32, dtype=torch.bfloat16))
+    p.grad = torch.randn_like(p)
+    opt = StrandDeltaMuon([p], lr=0.01, joint=True)
+    opt.step()
+    assert float(p.float().abs().sum()) > 0
+    assert opt.state[p]["master"].dtype == torch.float32

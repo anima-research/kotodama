@@ -979,3 +979,87 @@ class HybridScheduler:
             else 0.0
         )
         return {"muon_lr": muon_lr, "adamw_lr": adamw_lr}
+
+
+class StrandDeltaMuon(Optimizer):
+    """Muon for per-strand low-rank deltas (kotodama.model.strands.StrandDelta): parameters of shape (K, a, b), the
+    strand on dim 0 and the rank on the smaller of a, b.
+
+    ``joint=False``: one orthogonalised step per strand (batched Newton-Schulz over the K matrices).
+    ``joint=True``: the K strands' momenta are stacked along the rank axis into one (K·r × d) or (d × K·r) matrix and
+    orthogonalised together, then scaled by √K. When every strand's momentum is the same, the stack is 1_K ⊗ G with
+    msign (1_K / √K) ⊗ msign(G), so both modes take the same step. Directions where strands differ have small singular
+    values in the stack, and the orthogonalisation raises them to full size: shared learning is counted once, private
+    learning a full unit per strand.
+
+    The scale is Muon's max(1, √(rows / cols)) of one strand's matrix in both modes. Parameters keep an fp32 master and
+    fp32 momentum.
+    """
+
+    def __init__(self, params: Any, lr: float = 0.02, momentum: float = 0.95, nesterov: bool = True,
+                 weight_decay: float = 0.0, joint: bool = True, ns_iterations: int = 5,
+                 ns_coefficients: Optional[str] = None) -> None:
+        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, weight_decay=weight_decay, joint=joint,
+                        ns_iterations=ns_iterations)
+        super().__init__(params, defaults)
+        self._ns_coefficients = ns_coefficients
+        _resolve_ns_coefficients(ns_coefficients, ns_iterations)
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim != 3:
+                    raise ValueError(f"StrandDeltaMuon takes (K, a, b) parameters, got shape {tuple(p.shape)}")
+
+    @staticmethod
+    def _stack(u: torch.Tensor) -> torch.Tensor:
+        k, a, b = u.shape
+        return u.reshape(k * a, b) if a <= b else u.permute(1, 0, 2).reshape(a, k * b)
+
+    @staticmethod
+    def _unstack(m: torch.Tensor, shape: torch.Size) -> torch.Tensor:
+        k, a, b = shape
+        return m.reshape(k, a, b) if a <= b else m.reshape(a, k, b).permute(1, 0, 2)
+
+    def _ns_fp32(self, x: torch.Tensor, ns_iterations: int) -> torch.Tensor:
+        """Newton-Schulz in fp32 on (..., rows, cols): the stacks are small, and fp16 would round away (then amplify)
+        between-strand differences near its precision."""
+        x = x.float()
+        x = x / x.flatten(-2).norm(dim=-1).clamp_min(1e-30)[..., None, None]
+        tall = x.shape[-2] > x.shape[-1]
+        if tall:
+            x = x.transpose(-2, -1)
+        for a, b, c in _resolve_ns_coefficients(self._ns_coefficients, ns_iterations):
+            g = x @ x.transpose(-2, -1)
+            x = a * x + (b * g + c * g @ g) @ x
+        return x.transpose(-2, -1) if tall else x
+
+    def orthogonalize(self, u: torch.Tensor, joint: bool, ns_iterations: int) -> torch.Tensor:
+        """(K, a, b) update -> its orthogonalised form (before the learning rate and the shape scale)."""
+        if joint:
+            k = u.shape[0]
+            return self._unstack(self._ns_fp32(self._stack(u), ns_iterations), u.shape) * k ** 0.5
+        return self._ns_fp32(u, ns_iterations)
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr, mom, wd = group["lr"], group["momentum"], group["weight_decay"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                st = self.state[p]
+                if not st:
+                    st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["master"] = p.detach().clone().float()
+                g = p.grad.float()
+                buf = st["momentum_buffer"]
+                buf.mul_(mom).add_(g)
+                u = mom * buf + g if group["nesterov"] else buf.clone()
+                o = self.orthogonalize(u, group["joint"], group["ns_iterations"])
+                scale = max(1.0, (p.shape[1] / p.shape[2]) ** 0.5)
+                master = st["master"]
+                if wd > 0:
+                    master.mul_(1 - lr * wd)
+                master.add_(o, alpha=-lr * scale)
+                p.copy_(master.to(p.dtype))
+        return loss

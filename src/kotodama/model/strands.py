@@ -233,3 +233,61 @@ class StrandMerge(nn.Module):
         w = (1.0 - self.smooth) * w + self.smooth / self.k
         merged = torch.einsum("bsk,bksd->bsd", w.to(h.dtype), hk)
         return merged, w
+
+
+class StrandDelta(nn.Module):
+    """A private low-rank delta per strand on one linear map: strand k's map is W + B_k A_k. A (K, r, in) starts
+    random, B (K, out, r) at zero, so at init every strand's map is W exactly."""
+
+    def __init__(self, in_features: int, out_features: int, k: int, rank: int):
+        super().__init__()
+        self.k = k
+        self.A = nn.Parameter(torch.randn(k, rank, in_features) * in_features ** -0.5)
+        self.B = nn.Parameter(torch.zeros(k, out_features, rank))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x (B*K, S, in), strand-major rows -> the delta's output (B*K, S, out)."""
+        bk = x.shape[0]
+        if bk % self.k:
+            raise ValueError(f"{bk} rows is not a multiple of K={self.k}")
+        xk = x.view(bk // self.k, self.k, *x.shape[1:])
+        h = torch.einsum("bksi,kri->bksr", xk, self.A.to(x.dtype))
+        return torch.einsum("bksr,kor->bkso", h, self.B.to(x.dtype)).reshape(bk, x.shape[1], -1)
+
+
+class _StrandLinear(nn.Linear):
+    """nn.Linear plus a StrandDelta that is added while ``strand_active`` (set by the model for strand batches).
+    Attached to an existing nn.Linear by ``attach_strand_deltas``; its own weight keeps its name."""
+
+    strand_delta: StrandDelta
+    strand_active: bool
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.linear(x, self.weight, self.bias)
+        if self.strand_active:
+            y = y + self.strand_delta(x)
+        return y
+
+
+DELTA_TARGETS = {"o": ("attn", "o_proj"), "gate": ("ffn", "gate_proj"), "up": ("ffn", "up_proj"),
+                 "down": ("ffn", "down_proj")}
+
+
+def attach_strand_deltas(layers: nn.ModuleList, k: int, rank: int, targets: list[str]) -> list[_StrandLinear]:
+    """Give every layer's named linear maps (keys of DELTA_TARGETS) a private low-rank delta per strand."""
+    out: list[_StrandLinear] = []
+    for layer in layers:
+        for t in targets:
+            if t not in DELTA_TARGETS:
+                raise ValueError(f"unknown strand delta target {t!r}; expected some of {sorted(DELTA_TARGETS)}")
+            parent, name = DELTA_TARGETS[t]
+            lin = getattr(getattr(layer, parent), name)
+            if type(lin) is _StrandLinear:      # a module shared between layers (loop repeats): attached once
+                continue
+            if type(lin) is not nn.Linear:
+                raise TypeError(f"{parent}.{name} is {type(lin).__name__}, not nn.Linear")
+            lin.__class__ = _StrandLinear
+            lin.strand_delta = StrandDelta(lin.in_features, lin.out_features, k, rank).to(lin.weight.device)
+            lin.strand_active = False
+            out.append(lin)
+    return out
