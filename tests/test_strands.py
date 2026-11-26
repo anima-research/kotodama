@@ -360,3 +360,24 @@ def test_strand_delta_muon_step_moves_master_and_param() -> None:
     opt.step()
     assert float(p.float().abs().sum()) > 0
     assert opt.state[p]["master"].dtype == torch.float32
+
+
+def test_diff_link_writes_zero_for_identical_strands_and_reads_differences() -> None:
+    torch.manual_seed(0)
+    m = KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],
+                                          strand_link_mode="diff")).eval()
+    _arm(m)
+    ids, ticks = _episode()
+    same = ids.view(2, K, T)[:, :1].expand(2, K, T).reshape(2 * K, T)
+    with torch.no_grad():
+        m.strand_embed.zero_()                                   # nothing tells strands apart
+    live = m(same, strand_ticks=ticks)["logits"]
+    m.strand_cut = True
+    cut = m(same, strand_ticks=ticks)["logits"]
+    assert torch.allclose(live, cut, atol=1e-5)                  # partner - self = 0: the link writes nothing
+    m.strand_cut = False
+    with torch.no_grad():
+        m.strand_embed.normal_(std=0.5)
+    live2 = m(same, strand_ticks=ticks)["logits"]
+    m.strand_cut = True
+    assert not torch.allclose(live2, m(same, strand_ticks=ticks)["logits"])

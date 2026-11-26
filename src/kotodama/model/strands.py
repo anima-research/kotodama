@@ -116,10 +116,15 @@ class StrandLink(nn.Module):
     """One link point: every strand reads one partner strand (see the module docstring)."""
 
     def __init__(self, hidden_size: int, n_heads: int, head_dim: int, eps: float = 1e-6,
-                 write_init: float = 0.1, ema_momentum: float = 0.99) -> None:
+                 write_init: float = 0.1, ema_momentum: float = 0.99, mode: str = "state") -> None:
         super().__init__()
         if not 0.0 <= write_init < 1.0:
             raise ValueError(f"write_init={write_init} must be in [0, 1)")
+        if mode not in ("state", "diff"):
+            raise ValueError(f"mode={mode!r}; expected 'state' or 'diff'")
+        # mode "diff": keys and values read the partner's state minus the reader's own at the same position, scaled by
+        # 1 / r_ema (not RMS-normalised, so a small difference stays small); identical strands then write exactly 0.
+        self.mode = mode
         self.n_heads, self.head_dim, self.eps, self.ema_momentum = n_heads, head_dim, eps, ema_momentum
         inner = n_heads * head_dim
         self.q_norm = nn.Parameter(torch.ones(hidden_size))
@@ -170,7 +175,10 @@ class StrandLink(nn.Module):
         px, pt, pv = roll_strands(x, k, offset), roll_strands(ticks, k, offset), roll_strands(valid, k, offset)
         H, Dh = self.n_heads, self.head_dim
         q = tick_rope(self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2), ticks)   # (n, H, T, Dh)
-        hk = self._rms(px, self.kv_norm)
+        if self.mode == "diff":
+            hk = (px - x) / r_ema.clamp_min(self.eps) * self.kv_norm
+        else:
+            hk = self._rms(px, self.kv_norm)
         kk = tick_rope(self.k(hk + self.trunk_k * (pt < 0)[..., None]).view(n, T, H, Dh).transpose(1, 2), pt)
         # the gate as a dot along D (a Linear(D, 1) runs as a K = 1 GEMM in its backward, the slowest kernel of the link)
         g = torch.sigmoid((self._rms(px) * self.gate.weight[0]).sum(-1, keepdim=True) + self.gate.bias)   # (n, T, 1)

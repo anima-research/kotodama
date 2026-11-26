@@ -231,6 +231,8 @@ class KotodamaModelConfig:
     # strand_delta_targets (of o, gate, up, down), active in strand batches only; the plain path is the shared weights.
     strand_delta_rank: int = 0
     strand_delta_targets: str = "o,gate,up,down"
+    # strand_link_mode: "state" (the link reads the partner's state) or "diff" (partner minus own, per position).
+    strand_link_mode: str = "state"
     # Latent feedback (the feedback Transformer form): position t's input adds W rms(top_{t-1}), the previous
     # position's final AttnRes output (before the final norm). Trained with sampled passes (forward(feedback_passes=)):
     # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
@@ -1215,7 +1217,8 @@ class KotodamaModel(nn.Module):
                 torch.manual_seed(20261123)
                 self.strand_links = nn.ModuleDict({
                     str(i): st.StrandLink(config.hidden_size, config.num_attention_heads, config.head_dim,
-                                          eps=config.norm_eps, write_init=config.strand_write_init)
+                                          eps=config.norm_eps, write_init=config.strand_write_init,
+                                          mode=config.strand_link_mode)
                     for i in sorted(config.strand_link_layers)})
                 self.strand_embed = nn.Parameter(torch.randn(config.strand_k, config.hidden_size) * 0.02)
                 if config.strand_role_bias:
