@@ -81,11 +81,14 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
-@pytest.mark.parametrize("n,sigma_scale", [(1, 0.0), (3, 0.0), (3, 0.3), (5, 0.3)])
-def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale):
+@pytest.mark.parametrize("n,sigma_scale,B,T", [(1, 0.0, 2, 128), (3, 0.0, 2, 128), (3, 0.3, 2, 128), (5, 0.3, 2, 128),
+                                               # BT = 6912 and 26624: token counts whose BT // n_chunks is not a
+                                               # multiple of the dx kernel's BLOCK_T (an out-of-bounds read before)
+                                               (3, 0.3, 256, 27), (3, 0.3, 16, 1664)])
+def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T):
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(100 * n + int(10 * sigma_scale))
-    D, B, T, r = 256, 2, 128, 32
+    D, r = 256, 32
     rn = lambda *s: torch.randn(*s, device=dev, generator=g, dtype=torch.float64)
     vals64 = [rn(n, B, T, D), rn(B, T, D), rn(D) * (0.3 / D ** 0.5), 1 + 0.1 * rn(D), rn(D, r) * D ** -0.5,
               rn(r) * sigma_scale]

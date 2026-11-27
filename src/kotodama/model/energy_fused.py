@@ -376,9 +376,11 @@ def energy_split_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.T
     bt_dx, bd_dx = cfg["BLOCK_T"], cfg["BLOCK_D"]
     while D % bd_dx:
         bd_dx //= 2
-    t_chunk = max(bt_dx, BT // cfg["n_chunks"])
+    # _dx_kernel walks a chunk in unmasked BLOCK_T steps, so a chunk must be a multiple of BLOCK_T that divides BT
+    # (BT % 64 == 0 under fused_supported, so BT itself qualifies and the search ends).
+    t_chunk = -(-max(bt_dx, BT // cfg["n_chunks"]) // bt_dx) * bt_dx
     while BT % t_chunk:
-        t_chunk *= 2
+        t_chunk += bt_dx
     n_chunks = BT // t_chunk
     dcommitted = torch.empty_like(committed_c)
     dpartial = torch.empty_like(part)
