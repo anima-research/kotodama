@@ -325,6 +325,25 @@ def test_strand_deltas_act_per_strand_and_only_in_strand_batches() -> None:
     assert torch.equal(o2[:, 0], o[:, 0]) and not torch.allclose(o2[:, 1], o[:, 1])
 
 
+def test_strand_delta_off_runs_the_strand_batch_without_deltas() -> None:
+    dm = _delta_model()
+    with torch.no_grad():
+        for lin in dm._strand_delta_linears:
+            lin.strand_delta.B.normal_(std=0.2)
+    ids, ticks = _episode()
+    dm.strand_cut = True
+    live = dm(ids, strand_ticks=ticks)["logits"]
+    dm.strand_delta_off = True
+    off = dm(ids, strand_ticks=ticks)["logits"]
+    dm.strand_delta_off = False
+    with torch.no_grad():
+        for lin in dm._strand_delta_linears:
+            lin.strand_delta.B.zero_()
+    zeroed = dm(ids, strand_ticks=ticks)["logits"]
+    assert not torch.allclose(live, off)
+    assert torch.equal(off, zeroed)
+
+
 def test_strand_delta_muon_joint_equals_per_strand_when_strands_agree() -> None:
     from kotodama.training.muon import StrandDeltaMuon
     torch.manual_seed(0)

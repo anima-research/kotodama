@@ -1229,6 +1229,7 @@ class KotodamaModel(nn.Module):
         # Strands: built after the init above (which would overwrite their own init) and from their own RNG stream,
         # so every other weight is the same as without strands.
         self.strand_cut = False   # True: the links write nothing (the eval-time cut)
+        self.strand_delta_off = False   # True: strand batches run without their private deltas (the trunk's prior)
         if config.strand_k:
             from kotodama.model import strands as st
             with torch.random.fork_rng(devices=[]):
@@ -1950,7 +1951,7 @@ class KotodamaModel(nn.Module):
             raise ValueError("strand_merge_mid needs a strand batch")
         deltas = getattr(self, "_strand_delta_linears", [])
         for lin in deltas:
-            lin.strand_active = strand is not None
+            lin.strand_active = strand is not None and not self.strand_delta_off
         new_kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         # SDPA fallback: build block-causal mask when cu_seqlens is provided but
