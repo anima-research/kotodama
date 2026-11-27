@@ -84,7 +84,10 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 @pytest.mark.parametrize("n,sigma_scale,B,T", [(1, 0.0, 2, 128), (3, 0.0, 2, 128), (3, 0.3, 2, 128), (5, 0.3, 2, 128),
                                                # BT = 6912 and 26624: token counts whose BT // n_chunks is not a
                                                # multiple of the dx kernel's BLOCK_T (an out-of-bounds read before)
-                                               (3, 0.3, 256, 27), (3, 0.3, 16, 1664)])
+                                               (3, 0.3, 256, 27), (3, 0.3, 16, 1664),
+                                               # BT = 8384 = 64 x 131: 88 chunks of 96 tokens, the last one 32 tokens
+                                               # long (its other BLOCK_T steps are masked out)
+                                               (3, 0.3, 64, 131)])
 def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T):
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(100 * n + int(10 * sigma_scale))

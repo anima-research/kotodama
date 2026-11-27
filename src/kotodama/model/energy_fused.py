@@ -12,6 +12,8 @@ Saved for backward: ρ, [P | ℓ] and α per site (small fp32), never the per-st
 """
 from __future__ import annotations
 
+import functools
+import math
 from typing import Any
 
 import torch
@@ -286,6 +288,17 @@ DX_CFG = {"n_chunks": 128, "BLOCK_T": 32, "BLOCK_D": 128, "num_warps": 4, "num_s
 MAX_STEPS = 3
 
 
+@functools.lru_cache(maxsize=256)
+def _dx_chunk(BT: int, block_t: int, n_chunks: int) -> int:
+    """_dx_kernel's token chunk: the multiple of ``block_t`` dividing ``BT`` nearest (in ratio) to BT / n_chunks. The
+    kernel walks a chunk in unmasked ``block_t`` steps, so it must divide BT; nearest rather than next-larger keeps
+    ~n_chunks programs when BT has a large prime factor (BT % 64 == 0 under fused_supported, so ``block_t`` = 32
+    always qualifies)."""
+    target = max(block_t, BT / n_chunks)
+    fits = [c for c in range(block_t, BT + 1, block_t) if BT % c == 0]
+    return min(fits, key=lambda c: (abs(math.log(c / target)), c))
+
+
 def _rw(r: int) -> int:
     return triton.next_power_of_2(r + 1)
 
@@ -376,11 +389,7 @@ def energy_split_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.T
     bt_dx, bd_dx = cfg["BLOCK_T"], cfg["BLOCK_D"]
     while D % bd_dx:
         bd_dx //= 2
-    # _dx_kernel walks a chunk in unmasked BLOCK_T steps, so a chunk must be a multiple of BLOCK_T that divides BT
-    # (BT % 64 == 0 under fused_supported, so BT itself qualifies and the search ends).
-    t_chunk = -(-max(bt_dx, BT // cfg["n_chunks"]) // bt_dx) * bt_dx
-    while BT % t_chunk:
-        t_chunk += bt_dx
+    t_chunk = _dx_chunk(BT, bt_dx, cfg["n_chunks"])
     n_chunks = BT // t_chunk
     dcommitted = torch.empty_like(committed_c)
     dpartial = torch.empty_like(part)
