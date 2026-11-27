@@ -2006,7 +2006,9 @@ class KotodamaModel(nn.Module):
 
         output: dict[str, Any] = {}
         if strand_merge_mid:
-            output["merge_w"] = self._last_strand_merge_w
+            # handed over and dropped: a reference kept on the module would hold this forward's graph (and, after a
+            # backward to a parameter subset, its saved activations) into the next step
+            output["merge_w"], self._last_strand_merge_w = self._last_strand_merge_w, None
             if labels is not None:
                 labels = labels.view(-1, self.config.strand_k, labels.shape[-1])[:, 0]
         if use_cache:

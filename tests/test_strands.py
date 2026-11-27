@@ -465,6 +465,8 @@ def test_diamond_loss_on_merged_output_reaches_merge_links_and_band_deltas() -> 
     ticks[:, :6] = -1
     out = m(ids, labels=ids, strand_ticks=ticks, strand_merge_mid=True)
     assert out["logits"].shape[0] == 2
+    assert out["merge_w"].shape == (2, T, K) and out["merge_w"].requires_grad
+    assert m._last_strand_merge_w is None          # no reference to this forward's graph stays on the module
     out["loss"].backward()
     assert m.strand_merge.down.weight.grad.abs().sum() > 0
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m.strand_links.parameters())
