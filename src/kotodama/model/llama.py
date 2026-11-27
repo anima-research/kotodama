@@ -233,6 +233,14 @@ class KotodamaModelConfig:
     strand_delta_targets: str = "o,gate,up,down"
     # strand_link_mode: "state" (the link reads the partner's state) or "diff" (partner minus own, per position).
     strand_link_mode: str = "state"
+    # The diamond: strands differ only in the band [strand_band_start, strand_merge_layer or num_layers). The strand
+    # embedding enters at the band's first layer, private deltas sit on band layers only, and links must sit in the
+    # band. strand_merge_layer > 0 (a block start; needs strand_team): a forward with strand_merge_mid=True merges the
+    # K strands' AttnRes state there (every committed block and the running partial, with one set of StrandMerge
+    # weights) and runs the remaining layers once per episode. Without strand_merge_mid each strand runs the whole
+    # stack. 0, 0 = strands span the whole stack.
+    strand_band_start: int = 0
+    strand_merge_layer: int = 0
     # Latent feedback (the feedback Transformer form): position t's input adds W rms(top_{t-1}), the previous
     # position's final AttnRes output (before the final norm). Trained with sampled passes (forward(feedback_passes=)):
     # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
@@ -263,6 +271,16 @@ class KotodamaModelConfig:
             if any(not 0 <= i < self.num_layers for i in self.strand_link_layers) or \
                     len(set(self.strand_link_layers)) != len(self.strand_link_layers):
                 raise ValueError(f"strand_link_layers={self.strand_link_layers}: distinct layers in [0, {self.num_layers})")
+            band_end = self.strand_merge_layer or self.num_layers
+            if not 0 <= self.strand_band_start < band_end <= self.num_layers:
+                raise ValueError(f"strand band [{self.strand_band_start}, {band_end}) must lie in [0, {self.num_layers})")
+            if any(not self.strand_band_start <= i < band_end for i in self.strand_link_layers):
+                raise ValueError(f"strand_link_layers={self.strand_link_layers} must lie in the band "
+                                 f"[{self.strand_band_start}, {band_end})")
+            if self.strand_merge_layer and not self.strand_team:
+                raise ValueError("strand_merge_layer needs strand_team (the merge module)")
+        elif self.strand_band_start or self.strand_merge_layer:
+            raise ValueError("strand_band_start / strand_merge_layer need strand_k")
         if self.loop_start is not None:
             end = self.loop_start + self.loop_len * self.loop_times
             if self.loop_start < 0 or self.loop_len < 1 or self.loop_times < 2 or end > self.num_layers:
@@ -1226,10 +1244,15 @@ class KotodamaModel(nn.Module):
                         torch.randn(len(config.strand_link_layers), config.strand_k, config.hidden_size) * 0.02)
                 if config.strand_team:
                     self.strand_merge = st.StrandMerge(config.hidden_size, config.strand_k, eps=config.norm_eps)
+                band = range(config.strand_band_start, config.strand_merge_layer or config.num_layers)
                 self._strand_delta_linears = (
-                    st.attach_strand_deltas(self.layers, config.strand_k, config.strand_delta_rank,
+                    st.attach_strand_deltas(nn.ModuleList([self.layers[i] for i in band]), config.strand_k,
+                                            config.strand_delta_rank,
                                             [t for t in config.strand_delta_targets.split(",") if t])
                     if config.strand_delta_rank else [])
+            if config.strand_merge_layer and config.strand_merge_layer not in {s for s, _ in self._attn_res_block_ranges}:
+                raise ValueError(f"strand_merge_layer={config.strand_merge_layer} must be an AttnRes block start "
+                                 f"({[s for s, _ in self._attn_res_block_ranges]})")
             layers = sorted(config.strand_link_layers)
             self._strand_offsets = dict(zip(layers, st.partner_offsets(len(layers), config.strand_k)))
             self._strand_site_index = {layer: n for n, layer in enumerate(layers)}
@@ -1538,9 +1561,12 @@ class KotodamaModel(nn.Module):
         block_mask=None,
         strand: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         pre_norm: bool = False,
+        strand_merge_mid: bool = False,
     ) -> torch.Tensor:
         """Forward pass with Block Attention Residuals using Phase 1 + Phase 2. ``pre_norm``: return the final AttnRes
-        output before the final norm (latent feedback reads it).
+        output before the final norm (latent feedback reads it). ``strand_merge_mid`` (a strand batch with
+        ``strand_merge_layer``): merge the K strands at that layer and return (B, S, D); the merge weights are left in
+        ``self._last_strand_merge_w``.
 
         When Triton is available, Phase 1 calls are batched per block — all
         queries sharing the same committed_stack are processed in one kernel
@@ -1580,6 +1606,17 @@ class KotodamaModel(nn.Module):
         links = strand is not None and not self.strand_cut
         roles = strand is not None and self.config.strand_role_bias
         strand_masks: dict[int, Any] = {}   # partner offset -> flex BlockMask, built once per forward
+        band_start = self.config.strand_band_start if strand is not None else 0
+        merge_at = self.config.strand_merge_layer if (strand is not None and strand_merge_mid) else 0
+        if strand_merge_mid and not merge_at:
+            raise ValueError("strand_merge_mid needs a strand batch and strand_merge_layer")
+        if merge_at and (batch_p1 or chain):
+            raise NotImplementedError("the mid-stack strand merge runs on the _route_p12 path only")
+
+        def band_embed(part: torch.Tensor) -> torch.Tensor:
+            # The strand embedding enters at the band's first layer (at the input when the band starts at 0).
+            k = self.config.strand_k
+            return part + self.strand_embed.to(part.dtype).repeat(part.shape[0] // k, 1)[:, None, :]
 
         def strand_write(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
             # The link after layer i reads the residual state (committed blocks + the running partial) and adds its
@@ -1613,6 +1650,23 @@ class KotodamaModel(nn.Module):
         qi = 0
 
         for block_idx, (block_start, block_end) in enumerate(block_ranges):
+            if merge_at and block_start == merge_at:
+                # The diamond's top choke point: one StrandMerge weight per (episode, position, strand), read from
+                # the strands' residual sums and applied to every committed block and to the partial, so the
+                # remaining layers see one AttnRes state per episode.
+                k = self.config.strand_k
+                _, w = self.strand_merge(torch.stack(committed, 0).sum(0) + partial if committed else partial)
+                self._last_strand_merge_w = w
+
+                def _merge(t: torch.Tensor) -> torch.Tensor:
+                    return torch.einsum("bsk,bksd->bsd", w.to(t.dtype), t.view(-1, k, *t.shape[1:]))
+                committed = [_merge(c) for c in committed]
+                partial = _merge(partial)
+                committed_stack = torch.stack(committed, dim=0) if committed else None
+                embed = embed.view(-1, k, *embed.shape[1:])[:, 0]     # shape template for later zeros_like
+                strand, links, roles = None, False, False
+            if band_start and block_start == band_start:
+                partial = band_embed(partial)
             n_committed = len(committed)
 
             # ── Boundary layer pre-attention routing ──────────────────
@@ -1671,6 +1725,8 @@ class KotodamaModel(nn.Module):
                 lyr = self.layers[i]
                 if (links or roles) and i != block_start and (i - 1) in self._strand_offsets:
                     partial = strand_site(i - 1, committed_stack, partial)
+                if band_start and i == band_start and i != block_start:
+                    partial = band_embed(partial)
 
                 if layer_region is not None:
                     # compile_regions(scope="layer"): the layer and both of its routes in one compiled region.
@@ -1861,6 +1917,7 @@ class KotodamaModel(nn.Module):
         strand_ticks: Optional[torch.Tensor] = None,
         strand_valid: Optional[torch.Tensor] = None,
         feedback_passes: int = 1,
+        strand_merge_mid: bool = False,
     ) -> dict[str, torch.Tensor]:
         """``return_hidden``: return ``{"hidden": norm(h)}`` (B, S, D) and skip the LM head and loss — for callers
         that apply the head to a subset of positions (post-training log-probs at completion tokens only).
@@ -1869,7 +1926,11 @@ class KotodamaModel(nn.Module):
         (B*K, S) bool marking real tokens (default all). Without it the model runs as one plain strand.
 
         ``feedback_passes``: with ``latent_feedback``, the number of passes (1 = no feedback); earlier passes run
-        without gradients."""
+        without gradients.
+
+        ``strand_merge_mid``: in a strand batch with ``strand_merge_layer`` (the diamond), merge the strands at that
+        layer; outputs are then per episode (B, S, ...), labels are strand 0's rows, and ``merge_w`` (B, S, K) is
+        returned."""
         x = self.embed_tokens(input_ids)
         strand = None
         if strand_ticks is not None:
@@ -1882,8 +1943,11 @@ class KotodamaModel(nn.Module):
                 raise ValueError(f"strand batch of {x.shape[0]} rows is not a multiple of K={k}")
             if strand_valid is None:
                 strand_valid = torch.ones_like(strand_ticks, dtype=torch.bool)
-            x = x + self.strand_embed.to(x.dtype).repeat(x.shape[0] // k, 1)[:, None, :]
+            if not self.config.strand_band_start:
+                x = x + self.strand_embed.to(x.dtype).repeat(x.shape[0] // k, 1)[:, None, :]
             strand = (strand_ticks, strand_valid)
+        if strand_merge_mid and strand is None:
+            raise ValueError("strand_merge_mid needs a strand batch")
         deltas = getattr(self, "_strand_delta_linears", [])
         for lin in deltas:
             lin.strand_active = strand is not None
@@ -1905,8 +1969,11 @@ class KotodamaModel(nn.Module):
                 if feedback_passes < 1 or (feedback_passes > 1 and not self.config.latent_feedback):
                     raise ValueError(f"feedback_passes={feedback_passes} needs >= 1, and latent_feedback for > 1")
                 if feedback_passes == 1:
-                    x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask, strand=strand)
+                    x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask, strand=strand,
+                                               strand_merge_mid=strand_merge_mid)
                 else:
+                    if strand_merge_mid:
+                        raise NotImplementedError("strand_merge_mid with latent feedback")
                     x = self._forward_feedback(x, feedback_passes, mask, position_ids, cu_seqlens, max_seqlen,
                                                block_mask, strand)
         else:
@@ -1937,6 +2004,10 @@ class KotodamaModel(nn.Module):
             x = self.norm(x)
 
         output: dict[str, Any] = {}
+        if strand_merge_mid:
+            output["merge_w"] = self._last_strand_merge_w
+            if labels is not None:
+                labels = labels.view(-1, self.config.strand_k, labels.shape[-1])[:, 0]
         if use_cache:
             output["past_kv"] = new_kv_list
         if return_hidden:

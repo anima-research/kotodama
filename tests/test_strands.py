@@ -381,3 +381,73 @@ def test_diff_link_writes_zero_for_identical_strands_and_reads_differences() -> 
     live2 = m(same, strand_ticks=ticks)["logits"]
     m.strand_cut = True
     assert not torch.allclose(live2, m(same, strand_ticks=ticks)["logits"])
+
+
+# ── the diamond: strands in a middle band, merged mid-stack ──────────────────────────────────────────────────────
+DIAMOND = dict(strand_k=K, strand_link_layers=[2, 3], strand_team=True, strand_band_start=2, strand_merge_layer=4)
+
+
+def test_diamond_config_validation() -> None:
+    with pytest.raises(ValueError, match="band"):
+        KotodamaModelConfig(**TINY, **{**DIAMOND, "strand_link_layers": [1, 3]})
+    with pytest.raises(ValueError, match="strand_team"):
+        KotodamaModelConfig(**TINY, **{**DIAMOND, "strand_team": False})
+    with pytest.raises(ValueError, match="need strand_k"):
+        KotodamaModelConfig(**TINY, strand_merge_layer=4)
+    with pytest.raises(ValueError, match="block start"):
+        KotodamaModel(KotodamaModelConfig(**TINY, **{**DIAMOND, "strand_merge_layer": 3, "strand_link_layers": [2]}))
+
+
+def test_diamond_deltas_sit_on_band_layers_only() -> None:
+    m = KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND, strand_delta_rank=4))
+    with_delta = {i for i, layer in enumerate(m.layers) if any(hasattr(x, "strand_delta") for x in layer.modules())}
+    assert with_delta == {2, 3}
+
+
+def test_diamond_merge_of_identical_strands_is_the_plain_model() -> None:
+    torch.manual_seed(0)
+    plain = KotodamaModel(KotodamaModelConfig(**TINY)).eval()
+    torch.manual_seed(0)
+    m = KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND, strand_delta_rank=4)).eval()
+    with torch.no_grad():
+        m.strand_embed.zero_()
+    ids = torch.randint(0, TINY["vocab_size"], (2, T))
+    x = ids.repeat_interleave(K, 0)
+    ticks = torch.zeros_like(x)
+    ticks[:, :6] = -1
+    out = m(x, strand_ticks=ticks, strand_merge_mid=True, return_hidden=True)
+    ref = plain(ids, return_hidden=True)["hidden"]
+    assert out["hidden"].shape == ref.shape and out["merge_w"].shape == (2, T, K)
+    assert torch.allclose(out["hidden"], ref, atol=1e-5)
+    # without the merge, each strand runs the whole stack and equals the plain model too
+    per = m(x, strand_ticks=ticks, return_hidden=True)["hidden"]
+    assert per.shape == (2 * K, T, TINY["hidden_size"])
+    assert torch.allclose(per, ref.repeat_interleave(K, 0), atol=1e-5)
+
+
+def test_diamond_strand_embedding_enters_at_the_band() -> None:
+    m = KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND)).eval()
+    ids = torch.randint(0, TINY["vocab_size"], (1, T)).repeat_interleave(K, 0)
+    ticks = torch.zeros_like(ids)
+    m.strand_cut = True
+    a = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+    assert not torch.allclose(a[0], a[1])           # strands differ (their embeddings, from the band on)
+    with torch.no_grad():
+        m.strand_embed.zero_()
+    b = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+    assert torch.allclose(b[0], b[1], atol=1e-6)
+
+
+def test_diamond_loss_on_merged_output_reaches_merge_links_and_band_deltas() -> None:
+    m = KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND, strand_delta_rank=4)).train()
+    _arm(m)
+    ids = torch.randint(0, TINY["vocab_size"], (2, T)).repeat_interleave(K, 0)
+    ticks = torch.zeros_like(ids)
+    ticks[:, :6] = -1
+    out = m(ids, labels=ids, strand_ticks=ticks, strand_merge_mid=True)
+    assert out["logits"].shape[0] == 2
+    out["loss"].backward()
+    assert m.strand_merge.down.weight.grad.abs().sum() > 0
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m.strand_links.parameters())
+    assert all(lin.strand_delta.B.grad is not None and lin.strand_delta.B.grad.abs().sum() > 0
+               for lin in m._strand_delta_linears)
