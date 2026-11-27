@@ -1230,6 +1230,9 @@ class KotodamaModel(nn.Module):
         # so every other weight is the same as without strands.
         self.strand_cut = False   # True: the links write nothing (the eval-time cut)
         self.strand_delta_off = False   # True: strand batches run without their private deltas (the trunk's prior)
+        # who hears whom: None = every strand hears every partner; else a (K, K) 0/1 tensor, hear[reader, source], and a
+        # link's write into a reader is kept only where the reader may hear the partner that link reads
+        self.strand_hear: Optional[torch.Tensor] = None
         if config.strand_k:
             from kotodama.model import strands as st
             with torch.random.fork_rng(devices=[]):
@@ -1632,7 +1635,13 @@ class KotodamaModel(nn.Module):
                                                            st.roll_strands(valid, k, off))
                 bm = strand_masks[off]
             fn = getattr(self, "_strand_link_fn", None) if self.training else None
-            return (fn or st.link_write)(self.strand_links[str(i)], stack, part, ticks, valid, k, off, bm)
+            new = (fn or st.link_write)(self.strand_links[str(i)], stack, part, ticks, valid, k, off, bm)
+            if self.strand_hear is None:
+                return new
+            reader = torch.arange(k, device=part.device)
+            keep = self.strand_hear.to(part.device, part.dtype)[reader, (reader + off) % k]       # (K,)
+            keep = keep.repeat(part.shape[0] // k)[:, None, None]
+            return part + (new - part) * keep
 
         def strand_site(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
             # After layer i (a link layer): the strand's role vector, then the link's write.

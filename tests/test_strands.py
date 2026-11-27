@@ -472,3 +472,29 @@ def test_diamond_loss_on_merged_output_reaches_merge_links_and_band_deltas() -> 
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m.strand_links.parameters())
     assert all(lin.strand_delta.B.grad is not None and lin.strand_delta.B.grad.abs().sum() > 0
                for lin in m._strand_delta_linears)
+
+
+def test_strand_hear_mask_host_hears_others_and_nobody_hears_host() -> None:
+    _, m = _models()
+    _arm(m)
+    ids, ticks = _episode(b=1)
+    hear = torch.zeros(K, K)
+    hear[0, 1:] = 1.0                                     # host: strand 0 hears 1..K-1; nobody hears anyone else
+    m.strand_hear = hear
+    base = m(ids, strand_ticks=ticks)["logits"]
+    # change a partner's branch text: only the host (who hears it) and the partner itself may change
+    ids2 = ids.clone()
+    ids2[1, 6:] = (ids2[1, 6:] + 1) % TINY["vocab_size"]
+    out = m(ids2, strand_ticks=ticks)["logits"]
+    changed = [not torch.allclose(out[r], base[r]) for r in range(K)]
+    assert changed[0] and changed[1] and not any(changed[2:])
+    # change the host's branch text: nobody else hears it
+    ids3 = ids.clone()
+    ids3[0, 6:] = (ids3[0, 6:] + 1) % TINY["vocab_size"]
+    out3 = m(ids3, strand_ticks=ticks)["logits"]
+    assert all(torch.allclose(out3[r], base[r]) for r in range(1, K))
+    # the all-ones mask is the same as no mask
+    m.strand_hear = torch.ones(K, K)
+    full = m(ids, strand_ticks=ticks)["logits"]
+    m.strand_hear = None
+    assert torch.allclose(full, m(ids, strand_ticks=ticks)["logits"])
