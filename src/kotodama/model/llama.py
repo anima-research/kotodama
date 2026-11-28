@@ -241,6 +241,10 @@ class KotodamaModelConfig:
     # stack. 0, 0 = strands span the whole stack.
     strand_band_start: int = 0
     strand_merge_layer: int = 0
+    # How the diamond's band-start strand embedding is sized: "abs" adds it as is (at a band start the residual state
+    # is ~10^4 larger, so it barely registers); "state" scales it by the per-token RMS of the residual state there, so
+    # its share of the state is ~|e|/sqrt(D) whatever the state's size. No effect when the band starts at 0.
+    strand_band_embed_scale: str = "abs"
     # Latent feedback (the feedback Transformer form): position t's input adds W rms(top_{t-1}), the previous
     # position's final AttnRes output (before the final norm). Trained with sampled passes (forward(feedback_passes=)):
     # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
@@ -281,6 +285,8 @@ class KotodamaModelConfig:
                 raise ValueError("strand_merge_layer needs strand_team (the merge module)")
         elif self.strand_band_start or self.strand_merge_layer:
             raise ValueError("strand_band_start / strand_merge_layer need strand_k")
+        if self.strand_band_embed_scale not in ("abs", "state"):
+            raise ValueError(f"strand_band_embed_scale={self.strand_band_embed_scale!r}; expected 'abs' or 'state'")
         if self.loop_start is not None:
             end = self.loop_start + self.loop_len * self.loop_times
             if self.loop_start < 0 or self.loop_len < 1 or self.loop_times < 2 or end > self.num_layers:
@@ -1617,10 +1623,14 @@ class KotodamaModel(nn.Module):
         if merge_at and (batch_p1 or chain):
             raise NotImplementedError("the mid-stack strand merge runs on the _route_p12 path only")
 
-        def band_embed(part: torch.Tensor) -> torch.Tensor:
+        def band_embed(part: torch.Tensor, stack: Optional[torch.Tensor] = None) -> torch.Tensor:
             # The strand embedding enters at the band's first layer (at the input when the band starts at 0).
             k = self.config.strand_k
-            return part + self.strand_embed.to(part.dtype).repeat(part.shape[0] // k, 1)[:, None, :]
+            e = self.strand_embed.to(part.dtype).repeat(part.shape[0] // k, 1)[:, None, :]
+            if self.config.strand_band_embed_scale == "state":
+                state = part if stack is None else stack.sum(0) + part
+                e = e * state.float().pow(2).mean(-1, keepdim=True).sqrt().detach().to(part.dtype)
+            return part + e
 
         def strand_write(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
             # The link after layer i reads the residual state (committed blocks + the running partial) and adds its
@@ -1676,7 +1686,7 @@ class KotodamaModel(nn.Module):
                 embed = embed.view(-1, k, *embed.shape[1:])[:, 0]     # shape template for later zeros_like
                 strand, links, roles = None, False, False
             if band_start and block_start == band_start:
-                partial = band_embed(partial)
+                partial = band_embed(partial, committed_stack)
             n_committed = len(committed)
 
             # ── Boundary layer pre-attention routing ──────────────────
@@ -1736,7 +1746,7 @@ class KotodamaModel(nn.Module):
                 if (links or roles) and i != block_start and (i - 1) in self._strand_offsets:
                     partial = strand_site(i - 1, committed_stack, partial)
                 if band_start and i == band_start and i != block_start:
-                    partial = band_embed(partial)
+                    partial = band_embed(partial, committed_stack)
 
                 if layer_region is not None:
                     # compile_regions(scope="layer"): the layer and both of its routes in one compiled region.

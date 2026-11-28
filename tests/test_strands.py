@@ -498,3 +498,24 @@ def test_strand_hear_mask_host_hears_others_and_nobody_hears_host() -> None:
     full = m(ids, strand_ticks=ticks)["logits"]
     m.strand_hear = None
     assert torch.allclose(full, m(ids, strand_ticks=ticks)["logits"])
+
+
+def test_diamond_band_embedding_scaled_to_the_state_keeps_its_share() -> None:
+    """With "state" the band-start embedding's effect survives a much larger residual state; with "abs" it fades."""
+    def effect(scale: str, grow: float) -> float:
+        torch.manual_seed(0)
+        m = KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND, strand_band_embed_scale=scale)).eval()
+        m.strand_cut = True
+        with torch.no_grad():
+            m.embed_tokens.weight.mul_(grow)
+        ids = torch.randint(0, TINY["vocab_size"], (1, T)).repeat_interleave(K, 0)
+        ticks = torch.zeros_like(ids)
+        a = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+        with torch.no_grad():
+            m.strand_embed.copy_(m.strand_embed.roll(-1, 0))
+        b = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+        return float((a - b).norm() / a.norm())
+    assert effect("state", 100.0) > 0.3 * effect("state", 1.0)
+    assert effect("abs", 100.0) < 0.3 * effect("abs", 1.0)
+    with pytest.raises(ValueError):
+        KotodamaModelConfig(**TINY, **DIAMOND, strand_band_embed_scale="bogus")
