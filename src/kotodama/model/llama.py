@@ -233,6 +233,13 @@ class KotodamaModelConfig:
     strand_delta_targets: str = "o,gate,up,down"
     # strand_link_mode: "state" (the link reads the partner's state) or "diff" (partner minus own, per position).
     strand_link_mode: str = "state"
+    # strand_partners: who each strand reads at each link site, table[site][reader] = source strand (-1: nobody), sites
+    # in link-layer order. None = the rotating offsets of strands.partner_offsets (site n reads offset 1 + n mod K-1).
+    # An explicit table keeps the old strands' wiring when strands are added (strands.grow_strands).
+    strand_partners: Optional[list[list[int]]] = None
+    # strand_k_grown: the last strand_k_grown strands were added to a trained model; their private parameters (delta
+    # slices, embedding and role rows) are separate tensors (*_grow), so they train while the others stay as they are.
+    strand_k_grown: int = 0
     # The diamond: strands differ only in the band [strand_band_start, strand_merge_layer or num_layers). The strand
     # embedding enters at the band's first layer, private deltas sit on band layers only, and links must sit in the
     # band. strand_merge_layer > 0 (a block start; needs strand_team): a forward with strand_merge_mid=True merges the
@@ -283,8 +290,13 @@ class KotodamaModelConfig:
                                  f"[{self.strand_band_start}, {band_end})")
             if self.strand_merge_layer and not self.strand_team:
                 raise ValueError("strand_merge_layer needs strand_team (the merge module)")
-        elif self.strand_band_start or self.strand_merge_layer:
-            raise ValueError("strand_band_start / strand_merge_layer need strand_k")
+            if self.strand_partners is not None:
+                from kotodama.model.strands import check_partner_table
+                check_partner_table(self.strand_partners, len(self.strand_link_layers), self.strand_k)
+            if not 0 <= self.strand_k_grown < self.strand_k:
+                raise ValueError(f"strand_k_grown={self.strand_k_grown} must be in [0, strand_k={self.strand_k})")
+        elif self.strand_band_start or self.strand_merge_layer or self.strand_partners or self.strand_k_grown:
+            raise ValueError("strand_band_start / strand_merge_layer / strand_partners / strand_k_grown need strand_k")
         if self.strand_band_embed_scale not in ("abs", "state"):
             raise ValueError(f"strand_band_embed_scale={self.strand_band_embed_scale!r}; expected 'abs' or 'state'")
         if self.loop_start is not None:
@@ -1248,17 +1260,24 @@ class KotodamaModel(nn.Module):
                                           eps=config.norm_eps, write_init=config.strand_write_init,
                                           mode=config.strand_link_mode)
                     for i in sorted(config.strand_link_layers)})
-                self.strand_embed = nn.Parameter(torch.randn(config.strand_k, config.hidden_size) * 0.02)
+                k0 = config.strand_k - config.strand_k_grown      # strands whose rows live in the base tensors
+                e = torch.randn(config.strand_k, config.hidden_size) * 0.02
+                self.strand_embed = nn.Parameter(e[:k0].clone())
+                if config.strand_k_grown:
+                    self.strand_embed_grow = nn.Parameter(e[k0:].clone())
                 if config.strand_role_bias:
-                    self.strand_role = nn.Parameter(
-                        torch.randn(len(config.strand_link_layers), config.strand_k, config.hidden_size) * 0.02)
+                    r = torch.randn(len(config.strand_link_layers), config.strand_k, config.hidden_size) * 0.02
+                    self.strand_role = nn.Parameter(r[:, :k0].clone())
+                    if config.strand_k_grown:
+                        self.strand_role_grow = nn.Parameter(r[:, k0:].clone())
                 if config.strand_team:
                     self.strand_merge = st.StrandMerge(config.hidden_size, config.strand_k, eps=config.norm_eps)
                 band = range(config.strand_band_start, config.strand_merge_layer or config.num_layers)
                 self._strand_delta_linears = (
                     st.attach_strand_deltas(nn.ModuleList([self.layers[i] for i in band]), config.strand_k,
                                             config.strand_delta_rank,
-                                            [t for t in config.strand_delta_targets.split(",") if t])
+                                            [t for t in config.strand_delta_targets.split(",") if t],
+                                            grown=config.strand_k_grown)
                     if config.strand_delta_rank else [])
             if config.strand_merge_layer and config.strand_merge_layer not in {s for s, _ in self._attn_res_block_ranges}:
                 raise ValueError(f"strand_merge_layer={config.strand_merge_layer} must be an AttnRes block start "
@@ -1266,6 +1285,10 @@ class KotodamaModel(nn.Module):
             layers = sorted(config.strand_link_layers)
             self._strand_offsets = dict(zip(layers, st.partner_offsets(len(layers), config.strand_k)))
             self._strand_site_index = {layer: n for n, layer in enumerate(layers)}
+            # what each link site reads: its offset (the default wiring) or its partner-table row
+            self._strand_src: dict[int, int | tuple[int, ...]] = (
+                dict(self._strand_offsets) if config.strand_partners is None else
+                {layer: tuple(int(x) for x in config.strand_partners[n]) for n, layer in enumerate(layers)})
         if config.latent_feedback:
             self.feedback_fusion = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
             nn.init.zeros_(self.feedback_fusion.weight)   # built after the init above: every other weight unchanged
@@ -1298,6 +1321,18 @@ class KotodamaModel(nn.Module):
         if self.lm_head is not None:
             return self.lm_head.weight
         return self.embed_tokens.weight
+
+    def strand_embed_all(self) -> torch.Tensor:
+        """The strand embedding (K, D) over all strands (base rows, then the grown strands' rows)."""
+        if getattr(self, "strand_embed_grow", None) is None:
+            return self.strand_embed
+        return torch.cat([self.strand_embed, self.strand_embed_grow], 0)
+
+    def strand_role_all(self) -> torch.Tensor:
+        """The role vectors (sites, K, D) over all strands."""
+        if getattr(self, "strand_role_grow", None) is None:
+            return self.strand_role
+        return torch.cat([self.strand_role, self.strand_role_grow], 1)
 
     def compile_regions(self, scope: str = "sublayer", **compile_kwargs: Any) -> None:
         """Regional compile: torch.compile per layer piece in place of the whole model.
@@ -1626,7 +1661,7 @@ class KotodamaModel(nn.Module):
         def band_embed(part: torch.Tensor, stack: Optional[torch.Tensor] = None) -> torch.Tensor:
             # The strand embedding enters at the band's first layer (at the input when the band starts at 0).
             k = self.config.strand_k
-            e = self.strand_embed.to(part.dtype).repeat(part.shape[0] // k, 1)[:, None, :]
+            e = self.strand_embed_all().to(part.dtype).repeat(part.shape[0] // k, 1)[:, None, :]
             if self.config.strand_band_embed_scale == "state":
                 state = part if stack is None else stack.sum(0) + part
                 e = e * state.float().pow(2).mean(-1, keepdim=True).sqrt().detach().to(part.dtype)
@@ -1636,27 +1671,31 @@ class KotodamaModel(nn.Module):
             # The link after layer i reads the residual state (committed blocks + the running partial) and adds its
             # write to the partial, so later routing sees it as part of this block's output.
             from kotodama.model import strands as st
-            k, off = self.config.strand_k, self._strand_offsets[i]
+            k, off = self.config.strand_k, self._strand_src[i]
             ticks, valid = strand
             bm = None
             if ticks.is_cuda:
                 if off not in strand_masks:
-                    strand_masks[off] = st.flex_block_mask(ticks, st.roll_strands(ticks, k, off),
-                                                           st.roll_strands(valid, k, off))
+                    strand_masks[off] = st.flex_block_mask(ticks, st.partner_rows(ticks, k, off),
+                                                           st.partner_rows(valid, k, off))
                 bm = strand_masks[off]
             fn = getattr(self, "_strand_link_fn", None) if self.training else None
             new = (fn or st.link_write)(self.strand_links[str(i)], stack, part, ticks, valid, k, off, bm)
-            if self.strand_hear is None:
+            src = [(j + off) % k for j in range(k)] if isinstance(off, int) else list(off)
+            if self.strand_hear is None and min(src) >= 0:
                 return new
-            reader = torch.arange(k, device=part.device)
-            keep = self.strand_hear.to(part.device, part.dtype)[reader, (reader + off) % k]       # (K,)
+            keep = torch.tensor([float(s_ >= 0) for s_ in src], device=part.device, dtype=part.dtype)
+            if self.strand_hear is not None:
+                reader = torch.arange(k, device=part.device)
+                srcs = torch.tensor([max(s_, 0) for s_ in src], device=part.device)
+                keep = keep * self.strand_hear.to(part.device, part.dtype)[reader, srcs]          # (K,)
             keep = keep.repeat(part.shape[0] // k)[:, None, None]
             return part + (new - part) * keep
 
         def strand_site(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
             # After layer i (a link layer): the strand's role vector, then the link's write.
             if roles:
-                role = self.strand_role[self._strand_site_index[i]].to(part.dtype)
+                role = self.strand_role_all()[self._strand_site_index[i]].to(part.dtype)
                 part = part + role.repeat(part.shape[0] // self.config.strand_k, 1)[:, None, :]
             return strand_write(i, stack, part) if links else part
 
@@ -1679,7 +1718,7 @@ class KotodamaModel(nn.Module):
                 self._last_strand_merge_w = w
 
                 def _merge(t: torch.Tensor) -> torch.Tensor:
-                    return torch.einsum("bsk,bksd->bsd", w.to(t.dtype), t.view(-1, k, *t.shape[1:]))
+                    return self.strand_merge.combine(w, t)     # over strand_merge.present (None = all)
                 committed = [_merge(c) for c in committed]
                 partial = _merge(partial)
                 committed_stack = torch.stack(committed, dim=0) if committed else None
@@ -1964,7 +2003,7 @@ class KotodamaModel(nn.Module):
             if strand_valid is None:
                 strand_valid = torch.ones_like(strand_ticks, dtype=torch.bool)
             if not self.config.strand_band_start:
-                x = x + self.strand_embed.to(x.dtype).repeat(x.shape[0] // k, 1)[:, None, :]
+                x = x + self.strand_embed_all().to(x.dtype).repeat(x.shape[0] // k, 1)[:, None, :]
             strand = (strand_ticks, strand_valid)
         if strand_merge_mid and strand is None:
             raise ValueError("strand_merge_mid needs a strand batch")

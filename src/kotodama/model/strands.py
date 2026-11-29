@@ -56,6 +56,34 @@ def partner_offsets(n_links: int, k: int) -> list[int]:
     return [1 + (n % (k - 1)) for n in range(n_links)]
 
 
+def default_partner_table(n_links: int, k: int) -> list[list[int]]:
+    """The partner table that ``partner_offsets`` implies: table[site][reader] = (reader + offset) % K."""
+    return [[(j + off) % k for j in range(k)] for off in partner_offsets(n_links, k)]
+
+
+def check_partner_table(table: list[list[int]], n_links: int, k: int) -> None:
+    """A partner table has one row per link site and one source per reader: a strand index other than the reader,
+    or -1 (the reader hears nobody at that site)."""
+    if len(table) != n_links or any(len(row) != k for row in table):
+        raise ValueError(f"strand_partners must be {n_links} rows (link sites) of {k} sources (readers)")
+    for n, row in enumerate(table):
+        for j, s in enumerate(row):
+            if not (s == -1 or (0 <= s < k and s != j)):
+                raise ValueError(f"strand_partners[{n}][{j}] = {s}: a strand in [0, {k}) other than {j}, or -1")
+
+
+def gather_strands(t: torch.Tensor, k: int, src: tuple[int, ...]) -> torch.Tensor:
+    """Row b*K + j  <-  row b*K + src[j] (src[j] = -1 reads the reader's own row; the model zeroes that write)."""
+    n = t.shape[0]
+    idx = [j if s < 0 else s for j, s in enumerate(src)]
+    return t.reshape(n // k, k, *t.shape[1:])[:, idx].reshape(n, *t.shape[1:])
+
+
+def partner_rows(t: torch.Tensor, k: int, partner: "int | tuple[int, ...]") -> torch.Tensor:
+    """Each reader's partner rows: ``partner`` is an offset (roll_strands) or a per-reader source tuple."""
+    return roll_strands(t, k, partner) if isinstance(partner, int) else gather_strands(t, k, partner)
+
+
 def tick_rope(x: torch.Tensor, ticks: torch.Tensor) -> torch.Tensor:
     """Rotary embedding of ``x`` (n, H, T, Dh) at positions from ``ticks`` (n, T): trunk (tick < 0) at 0, branch tick
     t at t + 1 (half-split rotation, fp32 angles)."""
@@ -103,7 +131,8 @@ def flex_block_mask(ticks: torch.Tensor, pt: torch.Tensor, pv: torch.Tensor) -> 
 
 
 def link_write(link: "StrandLink", stack: Optional[torch.Tensor], part: torch.Tensor, ticks: torch.Tensor,
-               valid: torch.Tensor, k: int, offset: int, block_mask: Optional[object] = None) -> torch.Tensor:
+               valid: torch.Tensor, k: int, offset: "int | tuple[int, ...]",
+               block_mask: Optional[object] = None) -> torch.Tensor:
     """``part`` plus the link's write, reading the residual state (the committed blocks' sum + ``part``): the whole
     link step as one function, so a compiled copy fuses the state sum, the link's elementwise work and the add."""
     state = part if stack is None else stack.sum(0) + part
@@ -155,10 +184,12 @@ class StrandLink(nn.Module):
         a = torch.tanh(self.alpha)
         return torch.clamp(a, min=self.floor) if self.floor > 0 else a
 
-    def forward(self, state: torch.Tensor, ticks: torch.Tensor, valid: torch.Tensor, k: int, offset: int,
-                impl: str = "auto", block_mask: Optional[object] = None) -> torch.Tensor:
+    def forward(self, state: torch.Tensor, ticks: torch.Tensor, valid: torch.Tensor, k: int,
+                offset: "int | tuple[int, ...]", impl: str = "auto",
+                block_mask: Optional[object] = None) -> torch.Tensor:
         """``state`` (B*K, T, D): the reader's residual state (also the partner's, rolled); ``ticks`` (B*K, T) long;
-        ``valid`` (B*K, T) bool (False = padding). Returns the write (B*K, T, D) to add to the residual stream."""
+        ``valid`` (B*K, T) bool (False = padding); ``offset``: the partner offset, or a source strand per reader (a
+        partner table row, ``gather_strands``). Returns the write (B*K, T, D) to add to the residual stream."""
         n, T, D = state.shape
         if n % k:
             raise ValueError(f"{n} rows is not a multiple of K={k}")
@@ -172,7 +203,7 @@ class StrandLink(nn.Module):
                 self.r_ema.copy_(torch.where(self.r_ema < 0, r, ema))
         r_ema = self.r_ema.clamp_min(0.0)
 
-        px, pt, pv = roll_strands(x, k, offset), roll_strands(ticks, k, offset), roll_strands(valid, k, offset)
+        px, pt, pv = partner_rows(x, k, offset), partner_rows(ticks, k, offset), partner_rows(valid, k, offset)
         H, Dh = self.n_heads, self.head_dim
         q = tick_rope(self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2), ticks)   # (n, H, T, Dh)
         if self.mode == "diff":
@@ -217,6 +248,11 @@ class StrandMerge(nn.Module):
     per-position softmax over strands (ParScale's dynamic weighted sum, arXiv 2505.10475). The weights come from a
     small MLP over the RMS-normalised concatenation of the K states; label smoothing keeps every strand's weight at
     least ``smooth / K``. The output projection starts at zero, so at init the merge is the plain mean of the strands.
+
+    ``present`` (a sorted list of strand indices, or None = all) merges only those strands: the MLP reads their blocks
+    alone (normalised over them, with their input columns), the softmax and the floor ``smooth / len(present)`` run
+    over them, and an absent strand gets weight 0. With the present strands' weights unchanged, a merge over a subset
+    of a larger K computes exactly what a K = len(present) merge computes.
     """
 
     def __init__(self, hidden_size: int, k: int, mlp_size: int = 256, smooth: float = 0.1, eps: float = 1e-6):
@@ -228,40 +264,88 @@ class StrandMerge(nn.Module):
         self.down = nn.Linear(mlp_size, k, bias=False)
         nn.init.normal_(self.up.weight, std=(k * hidden_size) ** -0.5)
         nn.init.zeros_(self.down.weight)
+        self.present: Optional[list[int]] = None     # runtime choice (not saved): the strands merged; None = all
 
-    def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _present(self, present: Optional[list[int]]) -> Optional[list[int]]:
+        p = self.present if present is None else present
+        if p is None:
+            return None
+        p = sorted(int(j) for j in p)
+        if not p or len(set(p)) != len(p) or p[0] < 0 or p[-1] >= self.k:
+            raise ValueError(f"present={p}: distinct strands in [0, {self.k})")
+        return None if len(p) == self.k else p
+
+    def forward(self, h: torch.Tensor, present: Optional[list[int]] = None) -> tuple[torch.Tensor, torch.Tensor]:
         """h (B*K, S, D) strand-major rows -> merged (B, S, D) and the weights (B, S, K), float32."""
         bk, s, d = h.shape
         if bk % self.k:
             raise ValueError(f"{bk} rows is not a multiple of K={self.k}")
+        p = self._present(present)
         hk = h.view(bk // self.k, self.k, s, d)
-        z = hk.permute(0, 2, 1, 3).reshape(bk // self.k, s, self.k * d)
-        z = F.rms_norm(z.float(), (self.k * d,), eps=self.eps).to(h.dtype)
-        w = torch.softmax(self.down(F.silu(self.up(z))).float(), dim=-1)
-        w = (1.0 - self.smooth) * w + self.smooth / self.k
-        merged = torch.einsum("bsk,bksd->bsd", w.to(h.dtype), hk)
+        if p is None:
+            z = hk.permute(0, 2, 1, 3).reshape(bk // self.k, s, self.k * d)
+            z = F.rms_norm(z.float(), (self.k * d,), eps=self.eps).to(h.dtype)
+            w = torch.softmax(self.down(F.silu(self.up(z))).float(), dim=-1)
+            w = (1.0 - self.smooth) * w + self.smooth / self.k
+            merged = torch.einsum("bsk,bksd->bsd", w.to(h.dtype), hk)
+            return merged, w
+        kp = len(p)
+        hp = hk[:, p]
+        z = hp.permute(0, 2, 1, 3).reshape(bk // self.k, s, kp * d)
+        z = F.rms_norm(z.float(), (kp * d,), eps=self.eps).to(h.dtype)
+        up_w = torch.cat([self.up.weight[:, j * d:(j + 1) * d] for j in p], dim=1).contiguous()
+        wp = torch.softmax(F.linear(F.silu(F.linear(z, up_w)), self.down.weight[p].contiguous()).float(), dim=-1)
+        wp = (1.0 - self.smooth) * wp + self.smooth / kp
+        merged = torch.einsum("bsk,bksd->bsd", wp.to(h.dtype), hp)
+        w = wp.new_zeros(*wp.shape[:-1], self.k)
+        w[..., p] = wp
         return merged, w
+
+    def combine(self, w: torch.Tensor, t: torch.Tensor, present: Optional[list[int]] = None) -> torch.Tensor:
+        """Apply merge weights ``w`` (B, S, K) to strand-major rows ``t`` (B*K, S, ...) over the present strands."""
+        p = self._present(present)
+        tk = t.view(-1, self.k, *t.shape[1:])
+        if p is not None:
+            w, tk = w[..., p], tk[:, p]
+        return torch.einsum("bsk,bksd->bsd", w.to(t.dtype), tk)
 
 
 class StrandDelta(nn.Module):
     """A private low-rank delta per strand on one linear map: strand k's map is W + B_k A_k. B (K, out, r) starts at
     zero, so at init every strand's map is W exactly. A (K, r, in) starts random and the same in every strand, so the
-    strands' deltas are symmetric at init: what tells them apart is the strand embedding (and the optimizer)."""
+    strands' deltas are symmetric at init: what tells them apart is the strand embedding (and the optimizer).
 
-    def __init__(self, in_features: int, out_features: int, k: int, rank: int):
+    ``grown`` > 0: the last ``grown`` strands' slices are separate parameters (``A_grow``, ``B_grow``), so an optimizer
+    can train a strand added to a trained model without touching the others (its weight decay and step-size rules act
+    per tensor). The forward is the same as one (K, ...) tensor."""
+
+    def __init__(self, in_features: int, out_features: int, k: int, rank: int, grown: int = 0):
         super().__init__()
-        self.k = k
-        self.A = nn.Parameter((torch.randn(1, rank, in_features) * in_features ** -0.5).repeat(k, 1, 1))
-        self.B = nn.Parameter(torch.zeros(k, out_features, rank))
+        if not 0 <= grown < k:
+            raise ValueError(f"grown={grown} must be in [0, K={k})")
+        self.k, self.grown = k, grown
+        a0 = torch.randn(1, rank, in_features) * in_features ** -0.5
+        self.A = nn.Parameter(a0.repeat(k - grown, 1, 1))
+        self.B = nn.Parameter(torch.zeros(k - grown, out_features, rank))
+        if grown:
+            self.A_grow = nn.Parameter(a0.repeat(grown, 1, 1))
+            self.B_grow = nn.Parameter(torch.zeros(grown, out_features, rank))
+
+    def factors(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """A (K, r, in) and B (K, out, r) over all strands."""
+        if not self.grown:
+            return self.A, self.B
+        return torch.cat([self.A, self.A_grow], 0), torch.cat([self.B, self.B_grow], 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x (B*K, S, in), strand-major rows -> the delta's output (B*K, S, out)."""
         bk = x.shape[0]
         if bk % self.k:
             raise ValueError(f"{bk} rows is not a multiple of K={self.k}")
+        a, b = self.factors()
         xk = x.view(bk // self.k, self.k, *x.shape[1:])
-        h = torch.einsum("bksi,kri->bksr", xk, self.A.to(x.dtype))
-        return torch.einsum("bksr,kor->bkso", h, self.B.to(x.dtype)).reshape(bk, x.shape[1], -1)
+        h = torch.einsum("bksi,kri->bksr", xk, a.to(x.dtype))
+        return torch.einsum("bksr,kor->bkso", h, b.to(x.dtype)).reshape(bk, x.shape[1], -1)
 
 
 class _StrandLinear(nn.Linear):
@@ -282,7 +366,8 @@ DELTA_TARGETS = {"o": ("attn", "o_proj"), "gate": ("ffn", "gate_proj"), "up": ("
                  "down": ("ffn", "down_proj")}
 
 
-def attach_strand_deltas(layers: nn.ModuleList, k: int, rank: int, targets: list[str]) -> list[_StrandLinear]:
+def attach_strand_deltas(layers: nn.ModuleList, k: int, rank: int, targets: list[str],
+                         grown: int = 0) -> list[_StrandLinear]:
     """Give every layer's named linear maps (keys of DELTA_TARGETS) a private low-rank delta per strand."""
     out: list[_StrandLinear] = []
     for layer in layers:
@@ -296,7 +381,79 @@ def attach_strand_deltas(layers: nn.ModuleList, k: int, rank: int, targets: list
             if type(lin) is not nn.Linear:
                 raise TypeError(f"{parent}.{name} is {type(lin).__name__}, not nn.Linear")
             lin.__class__ = _StrandLinear
-            lin.strand_delta = StrandDelta(lin.in_features, lin.out_features, k, rank).to(lin.weight.device)
+            lin.strand_delta = StrandDelta(lin.in_features, lin.out_features, k, rank, grown).to(lin.weight.device)
             lin.strand_active = False
             out.append(lin)
     return out
+
+
+def _fold_grown(state: dict[str, torch.Tensor], base: str, grow: str, dim: int) -> Optional[torch.Tensor]:
+    """The base tensor with an earlier grow's rows folded back in (they become old strands); pops the grow key."""
+    if base not in state:
+        return None
+    t = state[base]
+    g = state.pop(grow, None)
+    return t if g is None else torch.cat([t, g], dim)
+
+
+def grow_strands(config: dict, state: dict[str, torch.Tensor], new_partners: list[list[int]], n_new: int = 1,
+                 row_init: str = "mean") -> tuple[dict, dict[str, torch.Tensor]]:
+    """A K-strand checkpoint (its config dict and model state) -> a (K + n_new)-strand one that leaves the old strands
+    as they are: every old tensor is copied into place, and the old strands keep their partner-table rows.
+
+    - ``new_partners[site]``: the n_new new strands' sources at each link site (old strands or each other, or -1);
+    - the new strands' private parameters are the grow tensors (``strand_k_grown = n_new``; an earlier grow's are
+      folded into the base tensors first): delta ``B_grow`` at zero (their maps start as the trunk's), ``A_grow``, the
+      embedding and role rows at the old strands' mean (``row_init="mean"``) or zero (``"zero"``, A excepted);
+    - the merge gets zero input columns and a zero output row for each new strand (set ``strand_merge.present`` to
+      merge the old strands alone, which is then exactly the K-strand merge).
+
+    With the new strands' rows blank (no valid tokens) and nobody reading them, every old strand computes what it
+    computed in the K-strand model."""
+    if row_init not in ("mean", "zero"):
+        raise ValueError(f"row_init={row_init!r}; expected 'mean' or 'zero'")
+    k0 = int(config["strand_k"])
+    if not k0 or n_new < 1:
+        raise ValueError(f"grow needs a strand checkpoint (strand_k={k0}) and n_new >= 1 (got {n_new})")
+    k1 = k0 + n_new
+    n_sites = len(config["strand_link_layers"])
+    table0 = config.get("strand_partners") or default_partner_table(n_sites, k0)
+    if len(new_partners) != n_sites or any(len(r) != n_new for r in new_partners):
+        raise ValueError(f"new_partners must be {n_sites} rows (link sites) of {n_new} sources")
+    table1 = [list(table0[n]) + [int(x) for x in new_partners[n]] for n in range(n_sites)]
+    check_partner_table(table1, n_sites, k1)
+
+    st = dict(state)
+    out: dict[str, torch.Tensor] = {}
+
+    def rows(base: torch.Tensor, dim: int, zero: bool) -> torch.Tensor:
+        shape = list(base.shape)
+        shape[dim] = n_new
+        if zero or row_init == "zero":
+            return base.new_zeros(shape)
+        return base.mean(dim, keepdim=True).expand(shape).clone()
+
+    emb = _fold_grown(st, "strand_embed", "strand_embed_grow", 0)
+    if emb is not None:
+        out["strand_embed"], out["strand_embed_grow"] = emb, rows(emb, 0, zero=False)
+    role = _fold_grown(st, "strand_role", "strand_role_grow", 1)
+    if role is not None:
+        out["strand_role"], out["strand_role_grow"] = role, rows(role, 1, zero=False)
+    for key in [k_ for k_ in st if k_.endswith(".strand_delta.A")]:
+        pre = key[: -len("A")]
+        a = _fold_grown(st, pre + "A", pre + "A_grow", 0)
+        b = _fold_grown(st, pre + "B", pre + "B_grow", 0)
+        assert a is not None and b is not None
+        out[pre + "A"], out[pre + "B"] = a, b
+        out[pre + "A_grow"] = a.mean(0, keepdim=True).expand(n_new, *a.shape[1:]).clone()
+        out[pre + "B_grow"] = b.new_zeros(n_new, *b.shape[1:])
+    if "strand_merge.up.weight" in st:
+        up, down = st["strand_merge.up.weight"], st["strand_merge.down.weight"]
+        d = up.shape[1] // k0
+        out["strand_merge.up.weight"] = torch.cat([up, up.new_zeros(up.shape[0], n_new * d)], 1)
+        out["strand_merge.down.weight"] = torch.cat([down, down.new_zeros(n_new, down.shape[1])], 0)
+    for key, v in st.items():
+        if key not in out and not key.endswith(("_grow", ".strand_delta.B")):
+            out[key] = v
+    cfg = dict(config, strand_k=k1, strand_k_grown=n_new, strand_partners=table1)
+    return cfg, out

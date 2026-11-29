@@ -519,3 +519,165 @@ def test_diamond_band_embedding_scaled_to_the_state_keeps_its_share() -> None:
     assert effect("abs", 100.0) < 0.3 * effect("abs", 1.0)
     with pytest.raises(ValueError):
         KotodamaModelConfig(**TINY, **DIAMOND, strand_band_embed_scale="bogus")
+
+
+# ── adding strands: the partner table, the merge's present mask, the grow ───────────────────────────────────────
+PAD_TICK = 2**30
+
+
+def _trained_like(cfg: KotodamaModelConfig, seed: int = 0) -> KotodamaModel:
+    """A strand model with every strand part away from its init (links armed, deltas, roles and merge non-zero)."""
+    torch.manual_seed(seed)
+    m = KotodamaModel(cfg).eval()
+    _arm(m)
+    g = torch.Generator().manual_seed(seed + 1)
+    with torch.no_grad():
+        for lin in m._strand_delta_linears:
+            lin.strand_delta.B.copy_(torch.randn(lin.strand_delta.B.shape, generator=g) * 0.05)
+        if cfg.strand_role_bias:
+            m.strand_role.copy_(torch.randn(m.strand_role.shape, generator=g) * 0.1)
+        if cfg.strand_team:
+            m.strand_merge.down.weight.copy_(torch.randn(m.strand_merge.down.weight.shape, generator=g) * 0.5)
+    return m
+
+
+def _grown(m: KotodamaModel, new_partners: list[list[int]], n_new: int = 1) -> KotodamaModel:
+    import dataclasses
+    cfg, state = st.grow_strands(dataclasses.asdict(m.config), m.state_dict(), new_partners, n_new=n_new)
+    g = KotodamaModel(KotodamaModelConfig(**cfg)).eval()
+    g.load_state_dict(state)          # strict: every tensor has its place
+    return g
+
+
+def _with_blank(ids: torch.Tensor, ticks: torch.Tensor, k: int, n_new: int = 1):
+    """Episodes of K strands -> episodes of K + n_new, the new strands' rows blank (no valid token)."""
+    b, t = ids.shape[0] // k, ids.shape[1]
+    ids2 = torch.cat([ids.view(b, k, t), ids.new_zeros(b, n_new, t)], 1).reshape(-1, t)
+    ticks2 = torch.cat([ticks.view(b, k, t), ticks.new_full((b, n_new, t), PAD_TICK)], 1).reshape(-1, t)
+    valid = torch.cat([torch.ones(b, k, t, dtype=torch.bool), torch.zeros(b, n_new, t, dtype=torch.bool)], 1)
+    return ids2, ticks2, valid.reshape(-1, t)
+
+
+def _old_rows(h: torch.Tensor, k: int, n_new: int = 1) -> torch.Tensor:
+    return h.view(-1, k + n_new, *h.shape[1:])[:, :k].reshape(-1, *h.shape[1:])
+
+
+def test_explicit_default_partner_table_is_the_offsets() -> None:
+    _, m = _models()
+    _arm(m)
+    cfg = KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],
+                              strand_partners=st.default_partner_table(3, K))
+    t = KotodamaModel(cfg).eval()
+    t.load_state_dict(m.state_dict())
+    ids, ticks = _episode()
+    assert torch.equal(m(ids, strand_ticks=ticks)["logits"], t(ids, strand_ticks=ticks)["logits"])
+    x = torch.randn(2 * K, 5)
+    for off in (1, 2):
+        assert torch.equal(st.roll_strands(x, K, off), st.gather_strands(x, K, tuple((j + off) % K for j in range(K))))
+
+
+def test_partner_table_validation_and_minus_one_hears_nobody() -> None:
+    with pytest.raises(ValueError, match="other than"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_partners=[[0, 2, 0]] * 3)
+    with pytest.raises(ValueError, match="rows"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_partners=[[1, 2, 0]])
+    with pytest.raises(ValueError, match="need strand_k"):
+        KotodamaModelConfig(**TINY, strand_k_grown=1)
+    table = [[-1, 2, 0], [-1, 2, 0], [-1, 2, 0]]       # strand 0 hears nobody
+    cfg = KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_partners=table)
+    m = KotodamaModel(cfg).eval()
+    _arm(m)
+    ids, ticks = _episode(b=1)
+    live = m(ids, strand_ticks=ticks)["logits"]
+    m.strand_cut = True
+    cut = m(ids, strand_ticks=ticks)["logits"]
+    assert torch.equal(live[0], cut[0]) and not torch.allclose(live[1], cut[1])
+
+
+def test_merge_over_present_strands_is_the_smaller_merge() -> None:
+    torch.manual_seed(0)
+    big = st.StrandMerge(16, 5)
+    small = st.StrandMerge(16, 3)
+    with torch.no_grad():
+        big.down.weight.normal_()
+        p = [0, 2, 3]
+        small.up.weight.copy_(torch.cat([big.up.weight[:, j * 16:(j + 1) * 16] for j in p], 1))
+        small.down.weight.copy_(big.down.weight[p])
+    h = torch.randn(2 * 5, 7, 16)
+    merged, w = big(h, present=p)
+    ref, w_ref = small(h.view(2, 5, 7, 16)[:, p].reshape(-1, 7, 16))
+    assert torch.equal(merged, ref) and torch.equal(w[..., p], w_ref)
+    assert torch.equal(w[..., [1, 4]], torch.zeros_like(w[..., [1, 4]]))
+    assert torch.equal(big.combine(w, h, present=p), merged)
+    big.present = p
+    assert torch.equal(big(h)[0], merged)
+    assert torch.equal(big(h, present=list(range(5)))[0], st.StrandMerge.forward(big, h, present=list(range(5)))[0])
+
+
+@pytest.mark.parametrize("diamond", [False, True])
+def test_grown_model_leaves_the_old_strands_bit_identical(diamond: bool) -> None:
+    extra = dict(DIAMOND) if diamond else dict(strand_k=K, strand_link_layers=[1, 3, 5])
+    cfg = KotodamaModelConfig(**TINY, **extra, strand_role_bias=True, strand_delta_rank=4)
+    m = _trained_like(cfg)
+    n_sites = len(cfg.strand_link_layers)
+    g = _grown(m, [[n % K] for n in range(n_sites)])       # the newcomer reads old strands; nobody reads it
+    assert g.config.strand_k == K + 1 and g.config.strand_k_grown == 1
+    assert g.config.strand_partners[0][:K] == st.default_partner_table(n_sites, K)[0]
+    ids, ticks = _episode()
+    ids2, ticks2, valid2 = _with_blank(ids, ticks, K)
+    for cut in (False, True):
+        m.strand_cut = g.strand_cut = cut
+        a = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+        b = g(ids2, strand_ticks=ticks2, strand_valid=valid2, return_hidden=True)["hidden"]
+        assert torch.equal(a, _old_rows(b, K)), f"cut={cut}: max |diff| {(a - _old_rows(b, K)).abs().max()}"
+    if diamond:
+        m.strand_cut = g.strand_cut = False
+        g.strand_merge.present = list(range(K))
+        a = m(ids, strand_ticks=ticks, strand_merge_mid=True, return_hidden=True)
+        b = g(ids2, strand_ticks=ticks2, strand_valid=valid2, strand_merge_mid=True, return_hidden=True)
+        assert torch.equal(a["hidden"], b["hidden"])
+        assert torch.equal(a["merge_w"], b["merge_w"][..., :K]) and torch.equal(b["merge_w"][..., K], 0 * b["merge_w"][..., K])
+
+
+def test_newcomer_hears_its_partners_and_trains_in_its_own_tensors() -> None:
+    cfg = KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_role_bias=True,
+                              strand_delta_rank=4)
+    m = _trained_like(cfg)
+    g = _grown(m, [[0], [1], [2]])
+    names = {n for n, _ in g.named_parameters()}
+    assert {"strand_embed_grow", "strand_role_grow"} <= names
+    assert all(lin.strand_delta.A_grow.shape[0] == 1 and lin.strand_delta.A.shape[0] == K for lin in g._strand_delta_linears)
+    ids, ticks = _episode(b=1)
+    ids2, ticks2, _ = _with_blank(ids, ticks, K)
+    ids2[K] = ids[0]                                        # the newcomer gets real text
+    ticks2[K] = ticks[0]
+    base = g(ids2, strand_ticks=ticks2, return_hidden=True)["hidden"]
+    other = ids2.clone()
+    other[0, 6:] = (other[0, 6:] + 1) % TINY["vocab_size"]  # strand 0 (whom it reads at site 0) says something else
+    moved = g(other, strand_ticks=ticks2, return_hidden=True)["hidden"]
+    assert not torch.allclose(base[K], moved[K])             # the newcomer hears it
+    own = ids2.clone()
+    own[K, 6:] = (own[K, 6:] + 3) % TINY["vocab_size"]       # the newcomer's own text changes: nobody else hears it
+    out = g(own, strand_ticks=ticks2, return_hidden=True)["hidden"]
+    assert torch.equal(out[:K], base[:K])
+    g.train()
+    loss = g(ids2, strand_ticks=ticks2, return_hidden=True)["hidden"][K].pow(2).mean()
+    loss.backward()
+    assert g.strand_embed_grow.grad.abs().sum() > 0 and g.strand_role_grow.grad.abs().sum() > 0
+    assert all(lin.strand_delta.B_grow.grad.abs().sum() > 0 for lin in g._strand_delta_linears)
+
+
+def test_grow_twice_folds_the_first_grow_into_the_base() -> None:
+    cfg = KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_role_bias=True,
+                              strand_delta_rank=4)
+    m = _trained_like(cfg)
+    g1 = _grown(m, [[0], [1], [2]])
+    g2 = _grown(g1, [[3], [K], [0]])
+    assert g2.config.strand_k == K + 2 and g2.config.strand_k_grown == 1
+    assert g2.strand_embed.shape[0] == K + 1 and torch.equal(g2.strand_embed[:K], m.strand_embed)
+    assert torch.equal(g2.strand_embed[K], g1.strand_embed_grow[0])
+    ids, ticks = _episode(b=1)
+    ids2, ticks2, valid2 = _with_blank(ids, ticks, K, n_new=2)
+    a = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+    b = g2(ids2, strand_ticks=ticks2, strand_valid=valid2, return_hidden=True)["hidden"]
+    assert torch.equal(a, _old_rows(b, K, n_new=2))
