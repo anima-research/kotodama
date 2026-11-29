@@ -179,7 +179,9 @@ class StrandLink(nn.Module):
     partners at once, in one softmax over their tokens (plus the null slot); a learned per-source vector ``src_k``
     (K, D), zero at init, is added to a partner's normalised states before the key projection, so a reader can tell
     which self it is reading. Runtime switches (eval): ``hear`` (K, K) reader x source masks a source's keys;
-    ``value_off`` (a list of source strands) zeroes those sources' values with every attention weight unchanged;
+    ``value_off`` (a list of source strands) zeroes those sources' values for every reader, and ``value_mask`` (K, K)
+    reader x source (0 = zero) zeroes them for one reader alone (that reader's direct read of the source, with any
+    relay through a third strand kept), both with every attention weight unchanged;
     ``record_mass`` stores the per-source attention mass in ``last_mass``."""
 
     def __init__(self, hidden_size: int, n_heads: int, head_dim: int, eps: float = 1e-6,
@@ -216,6 +218,7 @@ class StrandLink(nn.Module):
             self.src_k = nn.Parameter(torch.zeros(k, hidden_size))     # which self a key comes from
         self.hear: Optional[torch.Tensor] = None             # joint link: (K, K) reader x source, None = all
         self.value_off: Optional[list[int]] = None           # joint link, eval: sources whose values are zeroed
+        self.value_mask: Optional[torch.Tensor] = None       # joint link, eval: (K, K) reader x source value keep
         self.record_mass = False                              # joint link, eval: keep per-source attention mass
         self.last_mass: Optional[dict[str, torch.Tensor]] = None
         self.reset_parameters()
@@ -316,7 +319,11 @@ class StrandLink(nn.Module):
             v_own = v_own * keep[src][:, None, None, None]
         # each reader's partners at offsets 1..K-1, along time: (n, H, (K-1)*T, Dh)
         kk = all_partner_blocks(k_own, k).permute(0, 2, 1, 3, 4).reshape(n, H, (k - 1) * T, Dh)
-        vv = all_partner_blocks(v_own, k).permute(0, 2, 1, 3, 4).reshape(n, H, (k - 1) * T, Dh)
+        vb = all_partner_blocks(v_own, k)                                              # (n, K-1, H, T, Dh)
+        if self.value_mask is not None:
+            srcs_ = (src[:, None] + torch.arange(1, k, device=x.device)[None]) % k     # (n, K-1) block -> source
+            vb = vb * self.value_mask.to(vb.device, vb.dtype)[src[:, None], srcs_][:, :, None, None, None]
+        vv = vb.permute(0, 2, 1, 3, 4).reshape(n, H, (k - 1) * T, Dh)
         kk = torch.cat([kk, self.null_k[None, :, None, :].expand(n, H, 1, Dh)], dim=2)
         vv = torch.cat([vv, vv.new_zeros(n, H, 1, Dh)], dim=2)
         if impl == "auto":

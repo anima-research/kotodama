@@ -1014,3 +1014,34 @@ def test_joint_link_hook_sees_the_reader_state_first() -> None:
     m(ids, strand_ticks=ticks)
     h.remove()
     assert len(seen) == 1 and seen[0].shape == (2 * K, T, TINY["hidden_size"])
+
+
+def test_joint_link_value_mask_removes_one_readers_direct_read_only() -> None:
+    """value_mask[r, s] = 0 zeroes source s's values for reader r alone: r's write changes, every other reader's write
+    and every attention weight stay bit-identical, and r's write is linear in its direct reads."""
+    link = _joint_link()
+    link.record_mass = True
+    _, ticks = _episode(b=2)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    state = torch.randn(2 * K, T, 64)
+    with torch.no_grad():
+        full = link(state, ticks, valid, K, 0)
+        mass = link.last_mass["by_source"]
+        for r in range(K):
+            for s in range(K):
+                if r == s:
+                    continue
+                vm = torch.ones(K, K)
+                vm[r, s] = 0.0
+                link.value_mask = vm
+                out = link(state, ticks, valid, K, 0)
+                assert torch.equal(link.last_mass["by_source"], mass)
+                for j in range(K):
+                    same = torch.equal(out[j::K], full[j::K])
+                    assert same == (j != r), f"reader {j}, mask ({r}, {s})"
+                only = torch.zeros(K, K)
+                only[r, s] = 1.0
+                link.value_mask = only
+                direct = link(state, ticks, valid, K, 0)
+                torch.testing.assert_close(out[r::K] + direct[r::K], full[r::K], atol=1e-6, rtol=1e-5)
+        link.value_mask = None
