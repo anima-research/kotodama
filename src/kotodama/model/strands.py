@@ -350,7 +350,8 @@ class StrandDelta(nn.Module):
 
 class _StrandLinear(nn.Linear):
     """nn.Linear plus a StrandDelta that is added while ``strand_active`` (set by the model for strand batches).
-    Attached to an existing nn.Linear by ``attach_strand_deltas``; its own weight keeps its name."""
+    Attached to an existing nn.Linear by ``attach_strand_deltas``; its own weight keeps its name. ``strand_delta_extra``
+    (optional, ``attach_extra_deltas``) is a second per-strand delta added beside the first, B at zero."""
 
     strand_delta: StrandDelta
     strand_active: bool
@@ -359,7 +360,19 @@ class _StrandLinear(nn.Linear):
         y = F.linear(x, self.weight, self.bias)
         if self.strand_active:
             y = y + self.strand_delta(x)
+            extra = getattr(self, "strand_delta_extra", None)
+            if extra is not None:
+                y = y + extra(x)
         return y
+
+
+def attach_extra_deltas(linears: list["_StrandLinear"], rank: int) -> None:
+    """Give each strand linear a second per-strand delta of ``rank`` beside its first (B at zero, so the model is
+    unchanged at init): fresh capacity for a late phase that keeps every self's trained delta."""
+    for lin in linears:
+        d = lin.strand_delta
+        lin.strand_delta_extra = StrandDelta(lin.in_features, lin.out_features, d.k, rank, d.grown).to(
+            lin.weight.device)
 
 
 DELTA_TARGETS = {"o": ("attn", "o_proj"), "gate": ("ffn", "gate_proj"), "up": ("ffn", "up_proj"),

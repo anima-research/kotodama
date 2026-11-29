@@ -681,3 +681,27 @@ def test_grow_twice_folds_the_first_grow_into_the_base() -> None:
     a = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
     b = g2(ids2, strand_ticks=ticks2, strand_valid=valid2, return_hidden=True)["hidden"]
     assert torch.equal(a, _old_rows(b, K, n_new=2))
+
+
+def test_extra_delta_starts_as_a_no_op_and_trains_on_its_own() -> None:
+    """A second per-strand delta beside a trained first one: bit-identical at load (B = 0), and its own tensors take
+    the gradient (a late phase can train it with the first delta frozen)."""
+    cfg = KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_delta_rank=4)
+    m = _trained_like(cfg)
+    import dataclasses
+    x = KotodamaModel(dataclasses.replace(cfg, strand_delta_extra_rank=8)).eval()
+    missing, unexpected = x.load_state_dict(m.state_dict(), strict=False)
+    assert not unexpected and missing and all(".strand_delta_extra." in k for k in missing)
+    _arm(x)
+    ids, ticks = _episode()
+    for cut in (False, True):
+        m.strand_cut = x.strand_cut = cut
+        assert torch.equal(m(ids, strand_ticks=ticks)["logits"], x(ids, strand_ticks=ticks)["logits"])
+    x.train()
+    for n, p in x.named_parameters():
+        p.requires_grad_(".strand_delta_extra." in n)
+    x(ids, labels=ids, strand_ticks=ticks)["loss"].backward()
+    assert all(lin.strand_delta_extra.B.grad.abs().sum() > 0 for lin in x._strand_delta_linears)
+    assert all(lin.strand_delta.B.grad is None for lin in x._strand_delta_linears)
+    with pytest.raises(ValueError, match="strand_delta_rank"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_delta_extra_rank=4)

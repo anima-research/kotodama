@@ -240,6 +240,9 @@ class KotodamaModelConfig:
     # strand_k_grown: the last strand_k_grown strands were added to a trained model; their private parameters (delta
     # slices, embedding and role rows) are separate tensors (*_grow), so they train while the others stay as they are.
     strand_k_grown: int = 0
+    # strand_delta_extra_rank > 0: a second private delta per strand on the same maps, beside the first, B at zero
+    # (strands.attach_extra_deltas): fresh capacity a late phase can train while every self keeps its trained delta.
+    strand_delta_extra_rank: int = 0
     # The diamond: strands differ only in the band [strand_band_start, strand_merge_layer or num_layers). The strand
     # embedding enters at the band's first layer, private deltas sit on band layers only, and links must sit in the
     # band. strand_merge_layer > 0 (a block start; needs strand_team): a forward with strand_merge_mid=True merges the
@@ -293,6 +296,8 @@ class KotodamaModelConfig:
             if self.strand_partners is not None:
                 from kotodama.model.strands import check_partner_table
                 check_partner_table(self.strand_partners, len(self.strand_link_layers), self.strand_k)
+            if self.strand_delta_extra_rank and not self.strand_delta_rank:
+                raise ValueError("strand_delta_extra_rank needs strand_delta_rank (it sits beside the first delta)")
             if not 0 <= self.strand_k_grown < self.strand_k:
                 raise ValueError(f"strand_k_grown={self.strand_k_grown} must be in [0, strand_k={self.strand_k})")
         elif self.strand_band_start or self.strand_merge_layer or self.strand_partners or self.strand_k_grown:
@@ -1279,6 +1284,8 @@ class KotodamaModel(nn.Module):
                                             [t for t in config.strand_delta_targets.split(",") if t],
                                             grown=config.strand_k_grown)
                     if config.strand_delta_rank else [])
+                if config.strand_delta_extra_rank:
+                    st.attach_extra_deltas(self._strand_delta_linears, config.strand_delta_extra_rank)
             if config.strand_merge_layer and config.strand_merge_layer not in {s for s, _ in self._attn_res_block_ranges}:
                 raise ValueError(f"strand_merge_layer={config.strand_merge_layer} must be an AttnRes block start "
                                  f"({[s for s, _ in self._attn_res_block_ranges]})")
