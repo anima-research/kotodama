@@ -767,3 +767,250 @@ def test_band_feedback_trains_the_fusion_with_the_mid_merge() -> None:
     out["loss"].backward()
     assert m.band_feedback_fusion.weight.grad is not None and m.band_feedback_fusion.weight.grad.abs().sum() > 0
     assert m._band_end_state is None and m._last_strand_merge_w is None
+
+
+# ── the joint link: every reader attends over all K-1 partners in one softmax ──
+
+def _joint_models(seed: int = 0) -> KotodamaModel:
+    torch.manual_seed(seed)
+    return KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],
+                                             strand_link_partners="all")).eval()
+
+
+def _joint_link(seed: int = 3) -> "st.StrandLink":
+    torch.manual_seed(seed)
+    link = st.StrandLink(64, 2, 32, partners="all", k=K).eval()   # eval: r_ema stays as set
+    link.r_ema.fill_(1.0)
+    with torch.no_grad():
+        link.trunk_k.normal_(0, 1.0)
+        link.null_k.normal_(0, 1.0)
+        link.src_k.normal_(0, 1.0)
+    return link
+
+
+def test_joint_link_config_validation_and_default_unchanged() -> None:
+    with pytest.raises(ValueError, match="strand_link_partners"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1], strand_link_partners="some")
+    with pytest.raises(ValueError, match="no strand_partners"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1], strand_link_partners="all",
+                            strand_partners=[[1, 2, 0]])
+    with pytest.raises(ValueError, match="no strand_partners"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1], strand_link_partners="all",
+                            strand_link_mode="diff")
+    _, m = _models()
+    torch.manual_seed(0)
+    one = KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],
+                                            strand_link_partners="one")).eval()
+    one.load_state_dict(m.state_dict())
+    _arm(m), _arm(one)
+    ids, ticks = _episode()
+    assert torch.equal(m(ids, strand_ticks=ticks)["logits"], one(ids, strand_ticks=ticks)["logits"])
+    assert not any(n.endswith("src_k") for n in m.state_dict())
+
+
+@pytest.mark.parametrize("off", [1, 2])
+def test_joint_link_hearing_one_source_is_the_one_partner_link(off: int) -> None:
+    """With src_k at zero and each reader hearing only the partner at ``off``, the joint link is the one-partner link."""
+    joint = _joint_link()
+    with torch.no_grad():
+        joint.src_k.zero_()
+    one = st.StrandLink(64, 2, 32).eval()
+    one.load_state_dict({n: v for n, v in joint.state_dict().items() if n != "src_k"})
+    hear = torch.zeros(K, K)
+    for j in range(K):
+        hear[j, (j + off) % K] = 1.0
+    joint.hear = hear
+    _, ticks = _episode(b=2)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    valid[1, -3:] = False
+    state = torch.randn(2 * K, T, 64, dtype=torch.float64)       # float64: the two sums differ only in rounding
+    joint.double(), one.double()
+    with torch.no_grad():
+        torch.testing.assert_close(joint(state, ticks, valid, K, 0, impl="sdpa"),
+                                   one(state, ticks, valid, K, off, impl="sdpa"), atol=1e-12, rtol=1e-10)
+
+
+def test_joint_link_blank_partners_and_cut_write_zero() -> None:
+    link = _joint_link()
+    _, ticks = _episode(b=1)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    valid[1:] = False                                     # strand 0's partners are blank: only the null slot is left
+    with torch.no_grad():
+        out = link(torch.randn(K, T, 64), ticks, valid, K, 0, impl="sdpa")
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    m = _joint_models()
+    _arm(m)
+    ids, ticks = _episode()
+    live = m(ids, strand_ticks=ticks)["logits"]
+    m.strand_cut = True
+    cut = m(ids, strand_ticks=ticks)["logits"]
+    m.strand_cut = False
+    assert not torch.allclose(live, cut)
+    with torch.no_grad():
+        for link_ in m.strand_links.values():
+            link_.alpha.zero_()
+    assert torch.equal(m(ids, strand_ticks=ticks)["logits"], cut)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_joint_link_causal_in_ticks_and_positions(seed: int) -> None:
+    m = _joint_models(seed)
+    _arm(m)
+    with torch.no_grad():
+        for link in m.strand_links.values():
+            link.src_k.normal_(0, 1.0)
+    ids, ticks = _episode(b=1, seed=seed + 5)
+    base = _logits(m, ids, ticks)
+    g = torch.Generator().manual_seed(seed)
+    live_from: set[tuple[int, int]] = set()
+    for _ in range(16):
+        r = int(torch.randint(0, K, (1,), generator=g))
+        p = int(torch.randint(0, T, (1,), generator=g))
+        ids2 = ids.clone()
+        ids2[r, p] = (ids2[r, p] + 1) % TINY["vocab_size"]
+        out = _logits(m, ids2, ticks)
+        t_src = ticks[r, p]
+        for k in range(K):
+            for q in range(T):
+                sees = q >= p if k == r else bool(t_src < ticks[k, q] or (t_src == ticks[k, q] and p <= q))
+                changed = not torch.allclose(out[k, q], base[k, q], atol=1e-6, rtol=0)
+                if not sees:
+                    assert not changed, f"strand {k} pos {q} saw strand {r} pos {p}"
+                elif k != r and changed:
+                    live_from.add((k, r))
+    assert len(live_from) >= 4, f"cross-strand influence only for {sorted(live_from)}: not every partner is read"
+
+
+def test_joint_link_hearing_masks_one_source_per_reader() -> None:
+    """Every (reader, source) pair at one link: with that pair masked, changing the source's states leaves the reader's
+    write alone while every other reader of it moves. A key mask that leaked across partner blocks fails here."""
+    link = _joint_link()
+    _, ticks = _episode(b=2)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    state = torch.randn(2 * K, T, 64)
+    for r in range(K):
+        for s in range(K):
+            if r == s:
+                continue
+            state2 = state.clone()
+            state2[s::K, 6:] += torch.randn(2, T - 6, 64)
+            hear = torch.ones(K, K)
+            hear[r, s] = 0.0
+            link.hear = hear
+            with torch.no_grad():
+                a, b = link(state, ticks, valid, K, 0), link(state2, ticks, valid, K, 0)
+            for j in range(K):
+                if j == r:
+                    assert torch.equal(a[j::K], b[j::K]), f"reader {r} heard masked source {s}"
+                elif j != s:
+                    assert not torch.allclose(a[j::K], b[j::K]), f"reader {j} does not hear source {s}"
+    link.hear = None
+
+
+def test_joint_link_model_hearing_nobody_hears_a_source() -> None:
+    m = _joint_models()
+    _arm(m)
+    ids, ticks = _episode(b=1)
+    for s in range(K):
+        ids2 = ids.clone()
+        ids2[s, 6:] = (ids2[s, 6:] + 1) % TINY["vocab_size"]
+        hear = torch.ones(K, K)
+        hear[:, s] = 0.0
+        m.strand_hear = hear
+        a, b = m(ids, strand_ticks=ticks)["logits"], m(ids2, strand_ticks=ticks)["logits"]
+        assert all(torch.equal(a[r], b[r]) for r in range(K) if r != s), f"someone heard masked source {s}"
+        m.strand_hear = None
+        a, b = m(ids, strand_ticks=ticks)["logits"], m(ids2, strand_ticks=ticks)["logits"]
+        assert all(not torch.allclose(a[r], b[r]) for r in range(K) if r != s)
+    m.strand_hear = torch.ones(K, K)
+    full = m(ids, strand_ticks=ticks)["logits"]
+    m.strand_hear = None
+    assert torch.equal(full, m(ids, strand_ticks=ticks)["logits"])
+
+
+def test_joint_link_gradients_reach_src_k_and_every_map() -> None:
+    m = _joint_models()
+    m.train()
+    ids, ticks = _episode()
+    m(ids, labels=ids, strand_ticks=ticks)["loss"].backward()
+    link = m.strand_links["3"]
+    for name, p in (("src_k", link.src_k), ("q", link.q.weight), ("k", link.k.weight), ("v", link.v.weight),
+                    ("o", link.o.weight), ("gate", link.gate.weight), ("alpha", link.alpha)):
+        assert p.grad is not None and p.grad.abs().max().item() > 0, name
+
+
+def test_joint_link_flex_matches_sdpa(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    monkeypatch.setattr(st, "_FLEX", (flex_attention, create_block_mask))   # eager flex on CPU
+    link = _joint_link()
+    _, ticks = _episode(b=2)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    valid[1, -3:] = False
+    valid[5, 4:9] = False
+    state = torch.randn(2 * K, T, 64)
+    hear = torch.ones(K, K)
+    hear[2, 0] = 0.0
+    for h in (None, hear):
+        link.hear = h
+        with torch.no_grad():
+            ref = link(state, ticks, valid, K, 0, impl="sdpa")
+            got = link(state, ticks, valid, K, 0, impl="flex")
+            shared = link(state, ticks, valid, K, 0, impl="flex", block_mask=st.joint_block_mask(ticks, valid, K, h))
+        torch.testing.assert_close(got, ref, atol=2e-5, rtol=2e-4)
+        torch.testing.assert_close(shared, ref, atol=2e-5, rtol=2e-4)
+
+
+def test_joint_link_grow_leaves_the_old_strands_unchanged() -> None:
+    cfg = KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_link_partners="all",
+                              strand_role_bias=True, strand_delta_rank=4)
+    m = _trained_like(cfg)
+    with torch.no_grad():
+        for link in m.strand_links.values():
+            link.src_k.normal_(0, 1.0)
+    g = _grown(m, [[0]] * 3)
+    assert g.config.strand_partners is None and g.strand_links["1"].src_k.shape[0] == K + 1
+    assert torch.equal(g.strand_links["1"].src_k[:K], m.strand_links["1"].src_k)
+    ids, ticks = _episode()
+    ids2, ticks2, valid2 = _with_blank(ids, ticks, K)
+    a = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+    b = g(ids2, strand_ticks=ticks2, strand_valid=valid2, return_hidden=True)["hidden"]
+    # the blank newcomer's keys are masked out; the old readers' softmax only gains -inf entries
+    torch.testing.assert_close(_old_rows(b, K), a, atol=1e-5, rtol=1e-5)
+
+
+def test_joint_link_value_zero_keeps_weights_and_removes_one_source_term() -> None:
+    link = _joint_link()
+    link.record_mass = True
+    _, ticks = _episode(b=2)
+    valid = torch.ones_like(ticks, dtype=torch.bool)
+    state = torch.randn(2 * K, T, 64)
+    with torch.no_grad():
+        full = link(state, ticks, valid, K, 0)
+        mass = link.last_mass
+        tot = mass["by_source"].sum(-1) + mass["null"]
+        torch.testing.assert_close(tot, torch.ones_like(tot))
+        own = torch.arange(2 * K) % K
+        assert torch.equal(mass["by_source"][torch.arange(2 * K), :, :, own], torch.zeros(2 * K, 2, T))
+        for s in range(K):
+            link.value_off = [s]
+            off_s = link(state, ticks, valid, K, 0)
+            assert torch.equal(link.last_mass["by_source"], mass["by_source"])   # weights bit-identical
+            link.value_off = [j for j in range(K) if j != s]
+            only_s = link(state, ticks, valid, K, 0)
+            torch.testing.assert_close(off_s + only_s, full, atol=1e-6, rtol=1e-5)  # the write is linear in values
+            assert not torch.allclose(off_s, full)
+        link.value_off = list(range(K))
+        assert torch.equal(link(state, ticks, valid, K, 0), torch.zeros_like(full))
+        link.value_off, link.record_mass = None, False
+        torch.testing.assert_close(link(state, ticks, valid, K, 0, impl="sdpa"), full, atol=1e-6, rtol=1e-5)
+
+
+def test_joint_link_hook_sees_the_reader_state_first() -> None:
+    m = _joint_models()
+    _arm(m)
+    seen: list[torch.Tensor] = []
+    h = m.strand_links["3"].register_forward_pre_hook(lambda mod, args: seen.append(args[0]))
+    ids, ticks = _episode()
+    m(ids, strand_ticks=ticks)
+    h.remove()
+    assert len(seen) == 1 and seen[0].shape == (2 * K, T, TINY["hidden_size"])

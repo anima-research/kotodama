@@ -141,12 +141,56 @@ def link_write(link: "StrandLink", stack: Optional[torch.Tensor], part: torch.Te
     return part + link(state, ticks, valid, k, offset, block_mask=block_mask).to(part.dtype)
 
 
+def all_partner_blocks(t: torch.Tensor, k: int) -> torch.Tensor:
+    """(B*K, T, ...) strand-major rows -> (B*K, K-1, T, ...): each reader's partners at offsets 1 .. K-1, in order."""
+    return torch.stack([roll_strands(t, k, off) for off in range(1, k)], dim=1)
+
+
+def joint_block_mask(ticks: torch.Tensor, valid: torch.Tensor, k: int,
+                     hear: Optional[torch.Tensor] = None) -> object:
+    """The flex BlockMask of the joint link: a reader's query may read partner block j's token at (tick t', position
+    p') iff t' < t, or t' == t and p' <= p, the token is valid, and the reader hears that source (``hear`` (K, K)
+    reader x source, None = all); key index (K-1)*T is the null slot, always allowed. One mask per forward."""
+    _, create_block_mask = _flex()
+    n, T = ticks.shape
+    tq = ticks.to(torch.int32)
+    pt = all_partner_blocks(ticks, k).reshape(n, (k - 1) * T)
+    pv = all_partner_blocks(valid, k)                                          # (n, K-1, T)
+    if hear is not None:
+        reader = torch.arange(n, device=ticks.device) % k
+        src = (reader[:, None] + torch.arange(1, k, device=ticks.device)[None]) % k           # (n, K-1)
+        pv = pv & (hear.to(ticks.device)[reader[:, None], src] > 0)[..., None]
+    pv = pv.reshape(n, (k - 1) * T)
+    tk = torch.cat([pt, pt.new_full((n, 1), -2)], dim=1).to(torch.int32)
+    vk = torch.cat([pv, pv.new_ones((n, 1))], dim=1)
+    null = (k - 1) * T
+
+    def mask_mod(b, h, qi, ki):
+        t, u = tq[b, qi], tk[b, ki]
+        return (ki == null) | (vk[b, ki] & ((u < t) | ((u == t) & (ki % T <= qi))))
+
+    kw = {"_compile": True} if ticks.is_cuda else {}
+    return create_block_mask(mask_mod, n, None, T, null + 1, device=ticks.device, **kw)
+
+
 class StrandLink(nn.Module):
-    """One link point: every strand reads one partner strand (see the module docstring)."""
+    """One link point. ``partners="one"`` (default): every strand reads one partner strand, at the site's offset or
+    partner-table row (see the module docstring). ``partners="all"`` (the joint link): every strand reads all K-1
+    partners at once, in one softmax over their tokens (plus the null slot); a learned per-source vector ``src_k``
+    (K, D), zero at init, is added to a partner's normalised states before the key projection, so a reader can tell
+    which self it is reading. Runtime switches (eval): ``hear`` (K, K) reader x source masks a source's keys;
+    ``value_off`` (a list of source strands) zeroes those sources' values with every attention weight unchanged;
+    ``record_mass`` stores the per-source attention mass in ``last_mass``."""
 
     def __init__(self, hidden_size: int, n_heads: int, head_dim: int, eps: float = 1e-6,
-                 write_init: float = 0.1, ema_momentum: float = 0.99, mode: str = "state") -> None:
+                 write_init: float = 0.1, ema_momentum: float = 0.99, mode: str = "state",
+                 partners: str = "one", k: int = 0) -> None:
         super().__init__()
+        if partners not in ("one", "all"):
+            raise ValueError(f"partners={partners!r}; expected 'one' or 'all'")
+        if partners == "all" and (mode != "state" or k < 2):
+            raise ValueError("the joint link (partners='all') needs mode='state' and K >= 2")
+        self.partners, self.k_strands = partners, k
         if not 0.0 <= write_init < 1.0:
             raise ValueError(f"write_init={write_init} must be in [0, 1)")
         if mode not in ("state", "diff"):
@@ -168,6 +212,12 @@ class StrandLink(nn.Module):
         self.alpha = nn.Parameter(torch.tensor(math.atanh(write_init)))
         self.register_buffer("r_ema", torch.tensor(-1.0))   # < 0: not yet measured (the first training call sets it)
         self.floor = 0.0                                      # trainer-set minimum write size (python float)
+        if partners == "all":
+            self.src_k = nn.Parameter(torch.zeros(k, hidden_size))     # which self a key comes from
+        self.hear: Optional[torch.Tensor] = None             # joint link: (K, K) reader x source, None = all
+        self.value_off: Optional[list[int]] = None           # joint link, eval: sources whose values are zeroed
+        self.record_mass = False                              # joint link, eval: keep per-source attention mass
+        self.last_mass: Optional[dict[str, torch.Tensor]] = None
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -193,6 +243,8 @@ class StrandLink(nn.Module):
         n, T, D = state.shape
         if n % k:
             raise ValueError(f"{n} rows is not a multiple of K={k}")
+        if self.partners == "all":
+            return self._forward_all(state, ticks, valid, k, impl, block_mask)
         b = n // k
         x = state.float()
         if self.training:
@@ -230,6 +282,86 @@ class StrandLink(nn.Module):
         out = self.o(out.transpose(1, 2).reshape(n, T, H * Dh))
         w = self.write_size() * r_ema * out
         return w.to(state.dtype)
+
+    def _update_r_ema(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            with torch.no_grad():
+                vf = valid.float()
+                r = (x.pow(2).mean(-1).sqrt() * vf).sum() / vf.sum().clamp_min(1.0)
+                ema = self.r_ema * self.ema_momentum + r * (1 - self.ema_momentum)
+                self.r_ema.copy_(torch.where(self.r_ema < 0, r, ema))
+        return self.r_ema.clamp_min(0.0)
+
+    def _forward_all(self, state: torch.Tensor, ticks: torch.Tensor, valid: torch.Tensor, k: int, impl: str,
+                     block_mask: Optional[object]) -> torch.Tensor:
+        """The joint link: keys and values are computed once per strand row, then each reader attends over its K-1
+        partners' tokens (concatenated along time) and the null slot, in one softmax."""
+        n, T, D = state.shape
+        if k != self.k_strands:
+            raise ValueError(f"joint link built for K={self.k_strands}, called with K={k}")
+        x = state.float()
+        r_ema = self._update_r_ema(x, valid)
+        H, Dh = self.n_heads, self.head_dim
+        src = torch.arange(n, device=x.device) % k                                     # each row's own strand
+        q = tick_rope(self.q(self._rms(x, self.q_norm)).view(n, T, H, Dh).transpose(1, 2), ticks)
+        hk = self._rms(x, self.kv_norm)                                                # each row as a source
+        # the source vector and the trunk marker go into the keys only, as in the one-partner link
+        kin = hk + self.src_k[src][:, None, :] + self.trunk_k * (ticks < 0)[..., None]
+        k_own = tick_rope(self.k(kin).view(n, T, H, Dh).transpose(1, 2), ticks)
+        g = torch.sigmoid((self._rms(x) * self.gate.weight[0]).sum(-1, keepdim=True) + self.gate.bias)
+        v_own = (self.v(hk) * g).view(n, T, H, Dh).transpose(1, 2)                     # (n, H, T, Dh)
+        if self.value_off:
+            keep = torch.ones(k, device=x.device, dtype=v_own.dtype)
+            keep[list(self.value_off)] = 0
+            v_own = v_own * keep[src][:, None, None, None]
+        # each reader's partners at offsets 1..K-1, along time: (n, H, (K-1)*T, Dh)
+        kk = all_partner_blocks(k_own, k).permute(0, 2, 1, 3, 4).reshape(n, H, (k - 1) * T, Dh)
+        vv = all_partner_blocks(v_own, k).permute(0, 2, 1, 3, 4).reshape(n, H, (k - 1) * T, Dh)
+        kk = torch.cat([kk, self.null_k[None, :, None, :].expand(n, H, 1, Dh)], dim=2)
+        vv = torch.cat([vv, vv.new_zeros(n, H, 1, Dh)], dim=2)
+        if impl == "auto":
+            impl = "flex" if state.is_cuda else "sdpa"
+        if impl not in ("flex", "sdpa"):
+            raise ValueError(f"impl={impl!r}; expected auto, flex or sdpa")
+        if self.record_mass:
+            # an explicit score pass (eval): the write comes from these same weights, so mass and write agree
+            allow = self._joint_allowed(ticks, valid, k)                               # (n, T, (K-1)T + 1)
+            sc = (q.float() @ kk.float().transpose(-1, -2)) * Dh ** -0.5
+            w = torch.softmax(sc.masked_fill(~allow[:, None], float("-inf")), dim=-1)  # (n, H, T, (K-1)T + 1)
+            per = w[..., :-1].reshape(n, H, T, k - 1, T).sum(-1)                       # mass per partner block
+            srcs = (src[:, None] + torch.arange(1, k, device=x.device)[None]) % k      # (n, K-1) block -> source
+            by_src = per.new_zeros(n, H, T, k).scatter_(3, srcs[:, None, None, :].expand(n, H, T, k - 1), per)
+            self.last_mass = {"by_source": by_src.detach(), "null": w[..., -1].detach()}
+            out = w @ vv.float()
+        elif impl == "flex":
+            out = self._attend_flex_joint(q, kk, vv, ticks, valid, k, block_mask)
+        else:
+            allow = self._joint_allowed(ticks, valid, k)
+            out = F.scaled_dot_product_attention(q, kk, vv, attn_mask=allow[:, None])  # (n, H, T, Dh)
+        out = self.o(out.to(q.dtype).transpose(1, 2).reshape(n, T, H * Dh))
+        w_ = self.write_size() * r_ema * out
+        return w_.to(state.dtype)
+
+    def _joint_allowed(self, ticks: torch.Tensor, valid: torch.Tensor, k: int) -> torch.Tensor:
+        """(n, T, (K-1)*T + 1) bool: the joint link's mask (partner blocks, then the null column)."""
+        n, T = ticks.shape
+        pt = all_partner_blocks(ticks, k)                                              # (n, K-1, T)
+        pv = all_partner_blocks(valid, k)
+        if self.hear is not None:
+            reader = torch.arange(n, device=ticks.device) % k
+            srcs = (reader[:, None] + torch.arange(1, k, device=ticks.device)[None]) % k
+            pv = pv & (self.hear.to(ticks.device)[reader[:, None], srcs] > 0)[..., None]
+        blocks = [allowed_mask(ticks, pt[:, j], pv[:, j]) for j in range(k - 1)]        # each (n, T, T)
+        return torch.cat(blocks + [torch.ones(n, T, 1, dtype=torch.bool, device=ticks.device)], dim=-1)
+
+    def _attend_flex_joint(self, q: torch.Tensor, kk: torch.Tensor, vv: torch.Tensor, ticks: torch.Tensor,
+                           valid: torch.Tensor, k: int, block_mask: Optional[object]) -> torch.Tensor:
+        flex_attention, _ = _flex()
+        bm = block_mask if block_mask is not None else joint_block_mask(ticks, valid, k, self.hear)
+        dt = torch.bfloat16 if q.is_cuda else q.dtype
+        out = flex_attention(q.to(dt), kk.to(dt), vv.to(dt), block_mask=bm,
+                             kernel_options=_FLEX_KERNEL_OPTIONS if q.is_cuda else None)
+        return out.to(q.dtype)
 
     def _attend_flex(self, q: torch.Tensor, kk: torch.Tensor, vv: torch.Tensor, ticks: torch.Tensor,
                      pt: torch.Tensor, pv: torch.Tensor, block_mask: Optional[object] = None) -> torch.Tensor:
@@ -421,6 +553,10 @@ def grow_strands(config: dict, state: dict[str, torch.Tensor], new_partners: lis
     - the merge gets zero input columns and a zero output row for each new strand (set ``strand_merge.present`` to
       merge the old strands alone, which is then exactly the K-strand merge).
 
+    Under the joint link (``strand_link_partners="all"``) there is no partner table: ``new_partners`` is unused, every
+    reader reads every partner, and each ``src_k`` gets a zero row per new strand. A blank newcomer has no valid keys,
+    so it adds nothing to an old reader's softmax.
+
     With the new strands' rows blank (no valid tokens) and nobody reading them, every old strand computes what it
     computed in the K-strand model."""
     if row_init not in ("mean", "zero"):
@@ -430,11 +566,14 @@ def grow_strands(config: dict, state: dict[str, torch.Tensor], new_partners: lis
         raise ValueError(f"grow needs a strand checkpoint (strand_k={k0}) and n_new >= 1 (got {n_new})")
     k1 = k0 + n_new
     n_sites = len(config["strand_link_layers"])
-    table0 = config.get("strand_partners") or default_partner_table(n_sites, k0)
-    if len(new_partners) != n_sites or any(len(r) != n_new for r in new_partners):
-        raise ValueError(f"new_partners must be {n_sites} rows (link sites) of {n_new} sources")
-    table1 = [list(table0[n]) + [int(x) for x in new_partners[n]] for n in range(n_sites)]
-    check_partner_table(table1, n_sites, k1)
+    joint = config.get("strand_link_partners", "one") == "all"
+    table1: Optional[list[list[int]]] = None
+    if not joint:
+        table0 = config.get("strand_partners") or default_partner_table(n_sites, k0)
+        if len(new_partners) != n_sites or any(len(r) != n_new for r in new_partners):
+            raise ValueError(f"new_partners must be {n_sites} rows (link sites) of {n_new} sources")
+        table1 = [list(table0[n]) + [int(x) for x in new_partners[n]] for n in range(n_sites)]
+        check_partner_table(table1, n_sites, k1)
 
     st = dict(state)
     out: dict[str, torch.Tensor] = {}
@@ -465,6 +604,8 @@ def grow_strands(config: dict, state: dict[str, torch.Tensor], new_partners: lis
         d = up.shape[1] // k0
         out["strand_merge.up.weight"] = torch.cat([up, up.new_zeros(up.shape[0], n_new * d)], 1)
         out["strand_merge.down.weight"] = torch.cat([down, down.new_zeros(n_new, down.shape[1])], 0)
+    for key in [k_ for k_ in st if k_.endswith(".src_k")]:
+        out[key] = torch.cat([st[key], st[key].new_zeros(n_new, st[key].shape[1])], 0)
     for key, v in st.items():
         if key not in out and not key.endswith(("_grow", ".strand_delta.B")):
             out[key] = v

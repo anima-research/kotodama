@@ -237,6 +237,10 @@ class KotodamaModelConfig:
     # in link-layer order. None = the rotating offsets of strands.partner_offsets (site n reads offset 1 + n mod K-1).
     # An explicit table keeps the old strands' wiring when strands are added (strands.grow_strands).
     strand_partners: Optional[list[list[int]]] = None
+    # strand_link_partners: "one" (each link site reads one partner, by strand_partners or the rotating offsets) or
+    # "all" (the joint link: each reader attends over all K-1 partners' tokens in one softmax, with a learned
+    # per-source key vector; strand_hear then masks a source's keys).
+    strand_link_partners: str = "one"
     # strand_k_grown: the last strand_k_grown strands were added to a trained model; their private parameters (delta
     # slices, embedding and role rows) are separate tensors (*_grow), so they train while the others stay as they are.
     strand_k_grown: int = 0
@@ -299,6 +303,12 @@ class KotodamaModelConfig:
                                  f"[{self.strand_band_start}, {band_end})")
             if self.strand_merge_layer and not self.strand_team:
                 raise ValueError("strand_merge_layer needs strand_team (the merge module)")
+            if self.strand_link_partners not in ("one", "all"):
+                raise ValueError(f"strand_link_partners={self.strand_link_partners!r}; expected 'one' or 'all'")
+            if self.strand_link_partners == "all" and (self.strand_partners is not None
+                                                        or self.strand_link_mode != "state"):
+                raise ValueError("strand_link_partners='all' reads every partner: it takes no strand_partners table "
+                                 "and needs strand_link_mode='state'")
             if self.strand_partners is not None:
                 from kotodama.model.strands import check_partner_table
                 check_partner_table(self.strand_partners, len(self.strand_link_layers), self.strand_k)
@@ -1271,7 +1281,8 @@ class KotodamaModel(nn.Module):
                 self.strand_links = nn.ModuleDict({
                     str(i): st.StrandLink(config.hidden_size, config.num_attention_heads, config.head_dim,
                                           eps=config.norm_eps, write_init=config.strand_write_init,
-                                          mode=config.strand_link_mode)
+                                          mode=config.strand_link_mode,
+                                          partners=config.strand_link_partners, k=config.strand_k)
                     for i in sorted(config.strand_link_layers)})
                 k0 = config.strand_k - config.strand_k_grown      # strands whose rows live in the base tensors
                 e = torch.randn(config.strand_k, config.hidden_size) * 0.02
@@ -1672,7 +1683,7 @@ class KotodamaModel(nn.Module):
 
         links = strand is not None and not self.strand_cut
         roles = strand is not None and self.config.strand_role_bias
-        strand_masks: dict[int, Any] = {}   # partner offset -> flex BlockMask, built once per forward
+        strand_masks: dict[Any, Any] = {}   # partner offset (or "all", the joint link) -> flex BlockMask, built once per forward
         band_start = self.config.strand_band_start if strand is not None else 0
         merge_at = self.config.strand_merge_layer if (strand is not None and strand_merge_mid) else 0
         if strand_merge_mid and not merge_at:
@@ -1701,6 +1712,17 @@ class KotodamaModel(nn.Module):
             from kotodama.model import strands as st
             k, off = self.config.strand_k, self._strand_src[i]
             ticks, valid = strand
+            if self.config.strand_link_partners == "all":
+                # the joint link reads every partner; hearing masks keys inside it (one block mask for every site)
+                link = self.strand_links[str(i)]
+                link.hear = self.strand_hear
+                bm = None
+                if ticks.is_cuda:
+                    if "all" not in strand_masks:
+                        strand_masks["all"] = st.joint_block_mask(ticks, valid, k, self.strand_hear)
+                    bm = strand_masks["all"]
+                fn = getattr(self, "_strand_link_fn", None) if self.training else None
+                return (fn or st.link_write)(link, stack, part, ticks, valid, k, off, bm)
             bm = None
             if ticks.is_cuda:
                 if off not in strand_masks:
