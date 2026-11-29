@@ -243,6 +243,12 @@ class KotodamaModelConfig:
     # strand_delta_extra_rank > 0: a second private delta per strand on the same maps, beside the first, B at zero
     # (strands.attach_extra_deltas): fresh capacity a late phase can train while every self keeps its trained delta.
     strand_delta_extra_rank: int = 0
+    # strand_band_feedback (the diamond, needs strand_band_start > 0 and strand_merge_layer): latent feedback that stays
+    # inside the band. A strand batch with forward(feedback_passes=2) runs pass 1, keeps each strand's own residual
+    # state at the band's end (the sum the mid merge reads, before any merge), and on pass 2 adds
+    # band_feedback_fusion(rms(that state at t-1)) where the strand embedding enters, at the band's first layer. Layers
+    # below the band and above the merge are untouched; plain batches run one pass. The fusion starts at zero.
+    strand_band_feedback: bool = False
     # The diamond: strands differ only in the band [strand_band_start, strand_merge_layer or num_layers). The strand
     # embedding enters at the band's first layer, private deltas sit on band layers only, and links must sit in the
     # band. strand_merge_layer > 0 (a block start; needs strand_team): a forward with strand_merge_mid=True merges the
@@ -296,6 +302,8 @@ class KotodamaModelConfig:
             if self.strand_partners is not None:
                 from kotodama.model.strands import check_partner_table
                 check_partner_table(self.strand_partners, len(self.strand_link_layers), self.strand_k)
+            if self.strand_band_feedback and not (self.strand_band_start and self.strand_merge_layer):
+                raise ValueError("strand_band_feedback needs the diamond: strand_band_start > 0 and strand_merge_layer")
             if self.strand_delta_extra_rank and not self.strand_delta_rank:
                 raise ValueError("strand_delta_extra_rank needs strand_delta_rank (it sits beside the first delta)")
             if not 0 <= self.strand_k_grown < self.strand_k:
@@ -1296,6 +1304,10 @@ class KotodamaModel(nn.Module):
             self._strand_src: dict[int, int | tuple[int, ...]] = (
                 dict(self._strand_offsets) if config.strand_partners is None else
                 {layer: tuple(int(x) for x in config.strand_partners[n]) for n, layer in enumerate(layers)})
+        if config.strand_k and config.strand_band_feedback:
+            self.band_feedback_fusion = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            nn.init.zeros_(self.band_feedback_fusion.weight)   # every other weight unchanged; zero = no feedback
+        self._band_end_state: Optional[torch.Tensor] = None
         if config.latent_feedback:
             self.feedback_fusion = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
             nn.init.zeros_(self.feedback_fusion.weight)   # built after the init above: every other weight unchanged
@@ -1614,8 +1626,11 @@ class KotodamaModel(nn.Module):
         strand: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         pre_norm: bool = False,
         strand_merge_mid: bool = False,
+        band_feedback: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Forward pass with Block Attention Residuals using Phase 1 + Phase 2. ``pre_norm``: return the final AttnRes
+        """Forward pass with Block Attention Residuals using Phase 1 + Phase 2. ``band_feedback`` (B*K, S, D): the
+        previous pass's band-end states (strand_band_feedback), fed in at the band's first layer, shifted one position;
+        every strand batch also leaves its band-end states, detached, in ``self._band_end_state``. ``pre_norm``: return the final AttnRes
         output before the final norm (latent feedback reads it). ``strand_merge_mid`` (a strand batch with
         ``strand_merge_layer``): merge the K strands at that layer and return (B, S, D); the merge weights are left in
         ``self._last_strand_merge_w``.
@@ -1672,7 +1687,13 @@ class KotodamaModel(nn.Module):
             if self.config.strand_band_embed_scale == "state":
                 state = part if stack is None else stack.sum(0) + part
                 e = e * state.float().pow(2).mean(-1, keepdim=True).sqrt().detach().to(part.dtype)
-            return part + e
+            part = part + e
+            if band_feedback is not None:
+                # position t reads its own strand's band-end state at t-1 (nothing at the first position)
+                fed = self.band_feedback_fusion(F.rms_norm(band_feedback, (band_feedback.shape[-1],),
+                                                           eps=self.config.norm_eps)).to(part.dtype)
+                part = part + torch.cat([torch.zeros_like(fed[:, :1]), fed[:, :-1]], dim=1)
+            return part
 
         def strand_write(i: int, stack: Optional[torch.Tensor], part: torch.Tensor) -> torch.Tensor:
             # The link after layer i reads the residual state (committed blocks + the running partial) and adds its
@@ -1715,7 +1736,11 @@ class KotodamaModel(nn.Module):
         qws: list[torch.Tensor] = []
         qi = 0
 
+        band_end_at = self.config.strand_merge_layer if (strand is not None and self.config.strand_band_feedback) else 0
         for block_idx, (block_start, block_end) in enumerate(block_ranges):
+            if band_end_at and block_start == band_end_at:
+                # each strand's own residual state at the band's end (before any merge): what band feedback carries
+                self._band_end_state = (torch.stack(committed, 0).sum(0) + partial if committed else partial).detach()
             if merge_at and block_start == merge_at:
                 # The diamond's top choke point: one StrandMerge weight per (episode, position, strand), read from
                 # the strands' residual sums and applied to every committed block and to the partial, so the
@@ -2032,11 +2057,29 @@ class KotodamaModel(nn.Module):
             if use_cache:
                 x, new_kv_list = self._forward_attn_res_cached(x, mask, past_kv, position_ids)
             else:
-                if feedback_passes < 1 or (feedback_passes > 1 and not self.config.latent_feedback):
-                    raise ValueError(f"feedback_passes={feedback_passes} needs >= 1, and latent_feedback for > 1")
-                if feedback_passes == 1:
+                band_fb = self.config.strand_band_feedback
+                if feedback_passes < 1 or (feedback_passes > 1 and not (self.config.latent_feedback or band_fb)):
+                    raise ValueError(f"feedback_passes={feedback_passes} needs >= 1, and latent_feedback or "
+                                     f"strand_band_feedback for > 1")
+                if feedback_passes == 1 or (band_fb and strand is None):
+                    # one pass (band feedback lives inside the strand band: a plain batch has none)
                     x = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask, strand=strand,
                                                strand_merge_mid=strand_merge_mid)
+                    self._band_end_state = None
+                elif band_fb:
+                    if self.config.latent_feedback:
+                        raise NotImplementedError("latent_feedback and strand_band_feedback together")
+                    fb_state: Optional[torch.Tensor] = None
+                    for p_ in range(feedback_passes):
+                        last = p_ == feedback_passes - 1
+                        self._band_end_state = None
+                        with torch.set_grad_enabled(torch.is_grad_enabled() and last):
+                            out_ = self._forward_attn_res(x, mask, position_ids, cu_seqlens, max_seqlen, block_mask,
+                                                          strand=strand, strand_merge_mid=strand_merge_mid,
+                                                          band_feedback=fb_state)
+                        fb_state = self._band_end_state
+                    self._band_end_state = None       # no tensor of this forward stays on the module
+                    x = out_
                 else:
                     if strand_merge_mid:
                         raise NotImplementedError("strand_merge_mid with latent feedback")

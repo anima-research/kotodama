@@ -705,3 +705,65 @@ def test_extra_delta_starts_as_a_no_op_and_trains_on_its_own() -> None:
     assert all(lin.strand_delta.B.grad is None for lin in x._strand_delta_linears)
     with pytest.raises(ValueError, match="strand_delta_rank"):
         KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_delta_extra_rank=4)
+
+
+# ── band feedback: latent feedback that stays inside the strand band ────────────────────────────────────────────────
+def _band_fb_model(seed: int = 0) -> KotodamaModel:
+    torch.manual_seed(seed)
+    return KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND, strand_delta_rank=4, strand_band_feedback=True)).eval()
+
+
+def test_band_feedback_at_zero_is_bit_identical_and_validated() -> None:
+    torch.manual_seed(0)
+    ref = KotodamaModel(KotodamaModelConfig(**TINY, **DIAMOND, strand_delta_rank=4)).eval()
+    m = _band_fb_model()
+    m.load_state_dict(ref.state_dict(), strict=False)
+    _arm(ref); _arm(m)
+    ids, ticks = _episode()
+    for mid in (False, True):
+        a = ref(ids, strand_ticks=ticks, strand_merge_mid=mid, return_hidden=True)["hidden"]
+        b = m(ids, strand_ticks=ticks, strand_merge_mid=mid, feedback_passes=2, return_hidden=True)["hidden"]
+        assert torch.equal(a, b)
+    assert m._band_end_state is None
+    plain = torch.randint(0, TINY["vocab_size"], (2, T))
+    assert torch.equal(ref(plain)["logits"], m(plain, feedback_passes=2)["logits"])   # plain: one pass
+    with pytest.raises(ValueError, match="diamond"):
+        KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5], strand_band_feedback=True)
+
+
+def test_band_feedback_stays_in_the_band_and_in_the_strand() -> None:
+    """With the fusion live: pass 2 changes nothing below the band; each strand's input reads its own band end only;
+    and position t reads t-1 (position 0 is untouched)."""
+    m = _band_fb_model()
+    _arm(m)
+    m.strand_cut = True                                       # links cut: strands couple only through feedback
+    with torch.no_grad():
+        m.band_feedback_fusion.weight.normal_(std=0.05)
+    ids, ticks = _episode(b=1)
+    cap: dict[str, torch.Tensor] = {}
+    h = m.layers[1].attn.o_proj.register_forward_hook(lambda mod, inp, out: cap.__setitem__("below", out))
+    one = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"]
+    below1 = cap["below"].clone()
+    two = m(ids, strand_ticks=ticks, feedback_passes=2, return_hidden=True)["hidden"]
+    below2 = cap["below"].clone()
+    h.remove()
+    assert torch.equal(below1, below2)                        # layers below the band: identical on both passes
+    assert not torch.allclose(one, two)                       # the band reads its carried state
+    assert torch.equal(one[:, 0], two[:, 0])                  # position 0 has no t-1
+    # a strand's pass-2 output depends on its own text only (links cut): change strand 1's text, others stay put
+    ids2 = ids.clone()
+    ids2[1, 8:] = (ids2[1, 8:] + 1) % TINY["vocab_size"]
+    three = m(ids2, strand_ticks=ticks, feedback_passes=2, return_hidden=True)["hidden"]
+    assert all(torch.equal(three[r], two[r]) for r in range(K) if r != 1)
+
+
+def test_band_feedback_trains_the_fusion_with_the_mid_merge() -> None:
+    m = _band_fb_model().train()
+    _arm(m)
+    with torch.no_grad():
+        m.band_feedback_fusion.weight.normal_(std=0.02)
+    ids, ticks = _episode()
+    out = m(ids, labels=ids, strand_ticks=ticks, strand_merge_mid=True, feedback_passes=2)
+    out["loss"].backward()
+    assert m.band_feedback_fusion.weight.grad is not None and m.band_feedback_fusion.weight.grad.abs().sum() > 0
+    assert m._band_end_state is None and m._last_strand_merge_w is None
