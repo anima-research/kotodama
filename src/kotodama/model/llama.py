@@ -125,7 +125,7 @@ def _init_fa4() -> bool:
 
 ATTN_RES_GAIN_MODES = ("learned", "frozen", "folded")
 COMPILE_REGION_SCOPES = ("sublayer", "layer")
-ENERGY_IMPLS = ("torch", "fused")
+ENERGY_IMPLS = ("torch", "fused", "fused_block")
 
 
 class UnitRoutingQuery(nn.Module):
@@ -212,7 +212,9 @@ class KotodamaModelConfig:
     attn_res_energy_steps: int = 0
     attn_res_energy_rank: int = 32
     # How the committed/partial energy route runs: "torch" (kotodama.model.energy_route) or "fused" (Triton,
-    # kotodama.model.energy_fused; same op, falls back to torch outside its shape support).
+    # kotodama.model.energy_fused; same op, falls back to torch outside its shape support). "fused_block": "fused"
+    # with every site's committed terms computed once per block (energy_fused.energy_block_terms) in training
+    # forwards on CUDA outside a whole-model compile; other forwards run as "fused".
     attn_res_energy_impl: str = "torch"
 
     def __post_init__(self) -> None:
@@ -1288,7 +1290,7 @@ class KotodamaModel(nn.Module):
 
         if energy is not None:
             from kotodama.model import energy_route as er
-            U, sigma, steps, _impl = energy             # the padded-buffer path stays on PyTorch
+            U, sigma, steps, _impl, _cache = energy     # the padded-buffer path stays on PyTorch
             return er.route_energy(buf, qw, norm.weight, eps, U, sigma, steps, active_mask=active_mask)[0]
 
         if buf.is_cuda and _TRITON_ATTN_RES_AVAILABLE:
@@ -1353,11 +1355,14 @@ class KotodamaModel(nn.Module):
         eps = norm.eps
 
         if energy is not None:
-            U, sigma, steps, impl = energy
-            if impl == "fused":
-                from kotodama.model.energy_fused import route_energy_split_fused
-                return route_energy_split_fused(committed_stack[:n_committed], partial, qw, norm.weight, eps,
-                                                U, sigma, steps), link
+            U, sigma, steps, impl, cache = energy
+            if impl != "torch":
+                from kotodama.model import energy_fused as ef
+                if cache is not None:   # (this site's committed [P | ℓ], the block's committed-gradient accumulator)
+                    return ef.route_energy_cached(committed_stack[:n_committed], partial, cache[0], cache[1], qw,
+                                                  norm.weight, eps, U, sigma, steps), link
+                return ef.route_energy_split_fused(committed_stack[:n_committed], partial, qw, norm.weight, eps,
+                                                   U, sigma, steps), link
             from kotodama.model import energy_route as er
             return er.route_energy_split(committed_stack[:n_committed], partial, qw, norm.weight, eps,
                                          U, sigma, steps), link
@@ -1414,20 +1419,48 @@ class KotodamaModel(nn.Module):
     def _energy_on(self) -> bool:
         return self.config.attn_res and self.config.attn_res_energy_steps > 0
 
-    def _energy_for(self, owner: nn.Module, kind: str) -> Optional[tuple[torch.Tensor, torch.Tensor, int, str]]:
-        """(U, sigma, steps, impl) for one routing site (kind: attn | mlp | final), or None without energy routing.
-        impl = config.attn_res_energy_impl: the committed/partial split runs fused when "fused" (and supported)."""
+    def _energy_for(self, owner: nn.Module, kind: str,
+                    cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None) -> Optional[tuple]:
+        """(U, sigma, steps, impl, cache) for one routing site (kind: attn | mlp | final), or None without energy
+        routing. impl = config.attn_res_energy_impl: the committed/partial split runs fused unless "torch" (and
+        supported). cache = (the site's committed [P | ℓ], the block's committed-gradient accumulator) from
+        _energy_block_caches, or None."""
         if not self._energy_on:
             return None
         return (self.attn_res_energy_U, getattr(owner, f"{kind}_res_energy_sigma"), self.config.attn_res_energy_steps,
-                self.config.attn_res_energy_impl)
+                self.config.attn_res_energy_impl, cache)
+
+    def _energy_block_caches(self, committed_stack: torch.Tensor, block_idx: int, block_start: int,
+                             block_end: int) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
+        """(committed [P | ℓ], the block's committed-gradient accumulator) for every energy site routed over this
+        block's committed stack, from one energy_fused.energy_block_terms call, keyed (layer index, kind); the final
+        site is (-1, "final"). The sites are the boundary layer's pre-MLP, both routes of the block's other layers,
+        then the next block's boundary pre-attention (or the final route). Empty when the fused kernels don't support
+        the shape."""
+        from kotodama.model import energy_fused as ef
+
+        U = self.attn_res_energy_U
+        if not ef.fused_supported(committed_stack, committed_stack[0], U, self.config.attn_res_energy_steps):
+            return {}
+        sites: list[tuple[tuple[int, str], nn.Module, str]] = [((block_start, "mlp"), self.layers[block_start], "mlp")]
+        for i in range(block_start + 1, block_end):
+            sites += [((i, "attn"), self.layers[i], "attn"), ((i, "mlp"), self.layers[i], "mlp")]
+        if block_idx + 1 < len(self._attn_res_block_ranges):
+            nb = self._attn_res_block_ranges[block_idx + 1][0]
+            sites.append(((nb, "attn"), self.layers[nb], "attn"))
+        else:
+            sites.append(((-1, "final"), self, "final"))
+        norms = [getattr(owner, f"{kind}_res_norm") for _key, owner, kind in sites]
+        qws = [getattr(owner, f"{kind}_res_query") * nm.weight for (_key, owner, kind), nm in zip(sites, norms)]
+        caches, dacc = ef.energy_block_terms(committed_stack, [nm.weight for nm in norms], qws, U, norms[0].eps)
+        return {key: (c, dacc) for (key, _owner, _kind), c in zip(sites, caches)}
 
     def _energy_capture(self, owner: nn.Module, kind: str, site: Any) -> dict[str, Any]:
         """kwargs for _compute_routing_alphas at one site: energy-aware weights, and the TV log when
         ``self._energy_tv`` is a list (set it to [] before an eval forward to collect it)."""
         if not self._energy_on:
             return {}
-        U, sigma, steps, _impl = self._energy_for(owner, kind)
+        U, sigma, steps, _impl, _cache = self._energy_for(owner, kind)
         return {"energy": (U, sigma, steps, getattr(owner, f"{kind}_res_norm").weight),
                 "tv_sink": getattr(self, "_energy_tv", None), "site": site}
 
@@ -1464,6 +1497,11 @@ class KotodamaModel(nn.Module):
         batch_p1 = _TRITON_ATTN_RES_AVAILABLE and _BATCH_PHASE1 and embed.is_cuda and not self._energy_on
         chain = _TRITON_ATTN_RES_AVAILABLE and _STACK_GRAD_CHAIN and embed.is_cuda and not batch_p1 and not self._energy_on
         stack_link: Optional[torch.Tensor] = None
+        # per-block energy terms ("fused_block"): every site's committed [P | ℓ], keyed (layer, kind), for the
+        # current committed stack (the next boundary's pre-attention reads the previous block's)
+        energy_block = (self._energy_on and self.config.attn_res_energy_impl == "fused_block" and self.training
+                        and embed.is_cuda and not torch.compiler.is_compiling())
+        ecache: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
         committed: list[torch.Tensor] = []
         committed_stack: Optional[torch.Tensor] = None
@@ -1496,7 +1534,7 @@ class KotodamaModel(nn.Module):
                     committed_stack, n_committed, partial,
                     self.layers[block_start].attn_res_query,
                     self.layers[block_start].attn_res_norm, stack_link,
-                    energy=self._energy_for(self.layers[block_start], "attn"))
+                    energy=self._energy_for(self.layers[block_start], "attn", ecache.get((block_start, "attn"))))
             if capture_routing and n_committed > 0:
                 qw = self.layers[block_start].attn_res_query * self.layers[block_start].attn_res_norm.weight
                 intermediate_alphas.append((block_start, "pre_attn",
@@ -1510,6 +1548,8 @@ class KotodamaModel(nn.Module):
             committed_stack = torch.stack(committed, dim=0)
             n_committed = len(committed)
             stack_link = committed_stack if chain else None
+            if energy_block:
+                ecache = self._energy_block_caches(committed_stack, block_idx, block_start, block_end)
 
             # ── Batch Phase 1 for all queries in this block ───────────
             if batch_p1:
@@ -1544,7 +1584,8 @@ class KotodamaModel(nn.Module):
                             mask, position_ids, cu_seqlens, max_seqlen, block_mask)
                     # Energy tuples go by keyword: FSDP2's wrapper passes keywords straight to the region, outside
                     # its pre-forward input cast.
-                    kw = {"energy_attn": self._energy_for(lyr, "attn"), "energy_mlp": self._energy_for(lyr, "mlp")}
+                    kw = {"energy_attn": self._energy_for(lyr, "attn", ecache.get((i, "attn"))),
+                          "energy_mlp": self._energy_for(lyr, "mlp", ecache.get((i, "mlp")))}
                     if use_ac:
                         partial = torch_checkpoint(region, *args, **kw, use_reentrant=False, preserve_rng_state=False)
                     else:
@@ -1561,7 +1602,7 @@ class KotodamaModel(nn.Module):
                         h_attn, stack_link = self._route_p12(
                             committed_stack, n_committed, partial,
                             lyr.attn_res_query, lyr.attn_res_norm, stack_link,
-                            energy=self._energy_for(lyr, "attn"))
+                            energy=self._energy_for(lyr, "attn", ecache.get((i, "attn"))))
                     if capture_routing:
                         qw = lyr.attn_res_query * lyr.attn_res_norm.weight
                         intermediate_alphas.append((i, "pre_attn",
@@ -1588,7 +1629,7 @@ class KotodamaModel(nn.Module):
                     h_mlp, stack_link = self._route_p12(
                         committed_stack, n_committed, partial,
                         lyr.mlp_res_query, lyr.mlp_res_norm, stack_link,
-                        energy=self._energy_for(lyr, "mlp"))
+                        energy=self._energy_for(lyr, "mlp", ecache.get((i, "mlp"))))
                 if capture_routing:
                     qw = lyr.mlp_res_query * lyr.mlp_res_norm.weight
                     intermediate_alphas.append((i, "pre_mlp",
@@ -1617,7 +1658,7 @@ class KotodamaModel(nn.Module):
             h_final, stack_link = self._route_p12(
                 committed_stack, len(committed), partial,
                 self.final_res_query, self.final_res_norm, stack_link,
-                energy=self._energy_for(self, "final"))
+                energy=self._energy_for(self, "final", ecache.get((-1, "final"))))
 
         if not self.training:
             self._last_attn_res_diagnostics = _compute_attn_res_diagnostics(

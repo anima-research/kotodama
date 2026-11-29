@@ -2602,10 +2602,12 @@ def parse_args() -> argparse.Namespace:
         help="Energy routing: width of the shared source projection U",
     )
     p.add_argument(
-        "--attn_res_energy_impl", choices=["torch", "fused"], default="torch",
+        "--attn_res_energy_impl", choices=["torch", "fused", "fused_block"], default="torch",
         help="How energy routing's committed/partial route runs: torch (kotodama.model.energy_route) or fused "
              "(Triton kernels, kotodama.model.energy_fused: same op, fp32 accumulation, saves only small per-token "
-             "state; falls back to torch outside its shape support).",
+             "state; falls back to torch outside its shape support). fused_block: fused, with every site's terms "
+             "against the committed sources computed once per AttnRes block in training forwards (one GEMM per "
+             "block; holds those terms, fp32, from the forward to the backward) outside a whole-model compile.",
     )
     p.add_argument(
         "--no_attn_res_freeze_unused", dest="attn_res_freeze_unused", action="store_false",

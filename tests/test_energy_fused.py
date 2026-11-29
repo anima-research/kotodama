@@ -1,7 +1,8 @@
-"""Fused energy routing (--attn_res_energy_impl fused, kotodama.model.energy_fused). CPU: the impl option, the
-dispatch (a CPU or unsupported call falls back to the PyTorch op, so a CPU model gives the same output either way).
-GPU with Triton: the fused op against the PyTorch op computed in fp64, judged against the bf16 PyTorch op's own error,
-at σ = 0 and σ ≠ 0, and through torch.compile."""
+"""Fused energy routing (--attn_res_energy_impl fused / fused_block, kotodama.model.energy_fused). CPU: the impl
+option, the dispatch (a CPU or unsupported call falls back to the PyTorch op, so a CPU model gives the same output
+either way), the per-block terms' math. GPU with Triton: the fused op and the per-block batched op against the
+PyTorch op computed in fp64, judged against the bf16 PyTorch op's own error, at σ = 0 and σ ≠ 0, and through
+torch.compile; a fused_block model against a fused one, with every training site on the batched path."""
 
 from __future__ import annotations
 
@@ -45,14 +46,16 @@ def test_flag_reaches_the_config():
         assert train.parse_args().attn_res_energy_impl == "torch"
         sys.argv = ["train.py", "--model_size", "proxy", "--attn_res_energy_impl", "fused"]
         assert train.parse_args().attn_res_energy_impl == "fused"
+        sys.argv = ["train.py", "--model_size", "proxy", "--attn_res_energy_impl", "fused_block"]
+        assert train.parse_args().attn_res_energy_impl == "fused_block"
     finally:
         sys.argv = old
 
 
 def test_energy_for_carries_the_impl():
     m = _model("fused")
-    U, sigma, steps, impl = m._energy_for(m.layers[2], "attn")
-    assert impl == "fused" and steps == 2 and U.shape == (64, 8) and sigma.shape == (8,)
+    U, sigma, steps, impl, cache = m._energy_for(m.layers[2], "attn")
+    assert impl == "fused" and steps == 2 and U.shape == (64, 8) and sigma.shape == (8,) and cache is None
 
 
 def test_cpu_call_falls_back_to_the_torch_op():
@@ -65,11 +68,45 @@ def test_cpu_call_falls_back_to_the_torch_op():
                        er.route_energy_split(c, p, qw, nw, 1e-5, U, sigma, 2))
 
 
-def test_cpu_model_is_the_same_with_either_impl():
+@pytest.mark.parametrize("impl", ["fused", "fused_block"])
+def test_cpu_model_is_the_same_with_either_impl(impl):
     ids = torch.randint(3, 199, (2, 24), generator=torch.Generator().manual_seed(3))
-    a, b = _model("torch").eval(), _model("fused").eval()
+    a, b = _model("torch").eval(), _model(impl).eval()
     with torch.no_grad():
         assert torch.equal(a(ids)["logits"], b(ids)["logits"])
+    a.train(), b.train()
+    assert torch.equal(a(ids, labels=ids)["loss"], b(ids, labels=ids)["loss"])
+
+
+def test_block_terms_match_autograd_of_the_projection():
+    """energy_block_terms (CPU math path): every site's ρ x [nw ⊙ U | qw] and the gradients of a loss on them, against
+    fp64 autograd of the same expression on the same bf16 projection; a site whose output is unused gets no
+    gradient."""
+    g = torch.Generator().manual_seed(11)
+    n, BT, D, R, Q = 3, 32, 128, 16, 3
+    x = (torch.randn(n, BT, D, generator=g) * 1.3).bfloat16().requires_grad_()
+    U = (torch.randn(D, R, generator=g) / D ** 0.5).requires_grad_()
+    nws = [(1 + 0.1 * torch.randn(D, generator=g)).requires_grad_() for _ in range(Q)]
+    qws = [(0.05 * torch.randn(D, generator=g)).requires_grad_() for _ in range(Q)]
+    ups = [torch.randn(n, BT, R + 1, generator=g), None, torch.randn(n, BT, R + 1, generator=g)]
+    outs, _dacc = ef.energy_block_terms(x, nws, qws, U, 1e-6)
+    sum((o * u).sum() for o, u in zip(outs, ups) if u is not None).backward()
+    xr, Ur = x.detach().double().requires_grad_(), U.detach().double().requires_grad_()
+    nwr = [w.detach().double().requires_grad_() for w in nws]
+    qwr = [w.detach().double().requires_grad_() for w in qws]
+    rho = torch.rsqrt(xr.pow(2).mean(-1, keepdim=True) + 1e-6)
+    loss = 0
+    for j in range(Q):
+        W = torch.cat([nwr[j][:, None] * Ur, qwr[j][:, None]], 1)
+        W = W + (W.detach().bfloat16().double() - W.detach())      # the op's bf16 projection, straight-through
+        y = rho * (xr @ W)
+        torch.testing.assert_close(outs[j].double(), y.detach(), rtol=1e-5, atol=1e-5)
+        if ups[j] is not None:
+            loss = loss + (y * ups[j].double()).sum()
+    loss.backward()
+    assert nws[1].grad is None or nws[1].grad.abs().max() == 0
+    for got, want in [(x.grad, xr.grad), (U.grad, Ur.grad), (nws[0].grad, nwr[0].grad), (qws[2].grad, qwr[2].grad)]:
+        assert _rel(got, want) < 1e-2, _rel(got, want)
 
 
 def _gpu_ok() -> bool:
@@ -113,6 +150,86 @@ def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T):
             assert f.double().norm() < 1e-6, i
             continue
         assert _rel(f, t) <= max(1.5 * _rel(r_, t), 2e-3), (i, _rel(f, t), _rel(r_, t))
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("n,sigma_scale,Q", [(1, 0.3, 2), (3, 0.0, 3), (3, 0.3, 3), (6, 0.3, 4)])
+def test_block_batched_matches_the_torch_op_within_its_own_error(n, sigma_scale, Q):
+    """energy_block_terms + route_energy_cached over Q sites (own partial, qw, norm weight, σ; shared committed and U)
+    against the PyTorch op per site in fp64: every site's h and the block's gradients."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(300 * n + Q + int(10 * sigma_scale))
+    D, B, T, r = 256, 2, 128, 32
+    rn = lambda *s: torch.randn(*s, device=dev, generator=g, dtype=torch.float64)
+    committed, Uv = rn(n, B, T, D).bfloat16(), (rn(D, r) * D ** -0.5).bfloat16()
+    sites = [[rn(B, T, D).bfloat16(), (rn(D) * (0.3 / D ** 0.5)).bfloat16(), (1 + 0.1 * rn(D)).bfloat16(),
+              (rn(r) * sigma_scale).bfloat16()] for _ in range(Q)]
+    dhs = [rn(B, T, D) for _ in range(Q)]
+
+    def run(batched: bool, dtype=None):
+        cv = lambda t: (t if dtype is None else t.to(dtype)).detach().clone().requires_grad_()
+        c, U = cv(committed), cv(Uv)
+        lv = [[cv(t) for t in site] for site in sites]
+        if batched:
+            caches, dacc = ef.energy_block_terms(c, [s[2] for s in lv], [s[1] for s in lv], U, 1e-5)
+            hs = [ef.route_energy_cached(c, p, caches[j], dacc, qw, nw, 1e-5, U, sig, 2)
+                  for j, (p, qw, nw, sig) in enumerate(lv)]
+        else:
+            hs = [er.route_energy_split(c, p, qw, nw, 1e-5, U, sig, 2) for p, qw, nw, sig in lv]
+        torch.autograd.backward(hs, grad_tensors=[d.to(h.dtype) for d, h in zip(dhs, hs)])
+        return ([torch.cat([h.detach().flatten() for h in hs]), c.grad, U.grad]
+                + [torch.cat([s[i].grad.flatten() for s in lv]) for i in range(4)])
+
+    truth, ref, got = run(False, torch.float64), run(False), run(True)
+    for i, (f, r_, t) in enumerate(zip(got, ref, truth)):
+        if t.norm() == 0:                      # dnw / dU at σ = 0
+            assert f.double().norm() < 1e-6, i
+            continue
+        assert _rel(f, t) <= max(1.5 * _rel(r_, t), 2e-3), (i, _rel(f, t), _rel(r_, t))
+
+
+GPU_BASE = dict(BASE, hidden_size=128, head_dim=32, intermediate_size=256, attn_res_energy_rank=16)
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("regions", [False, True])
+def test_fused_block_model_is_within_the_bf16_floor_and_never_routes_per_site(regions, monkeypatch):
+    """A fused_block model in training (bf16, CUDA): its loss and routing gradients against the torch impl in fp64,
+    within 1.5x the error floor of the bf16 torch and fused models; U trained; every site with committed sources routes
+    from its block cache (the per-site fused op raises if a site skips it)."""
+    ids = torch.randint(3, 199, (2, 32), generator=torch.Generator().manual_seed(9)).cuda()
+
+    def run(impl: str, dtype: torch.dtype, with_regions: bool):
+        torch.manual_seed(20261128)
+        m = KotodamaModel(KotodamaModelConfig(**GPU_BASE, attn_res_energy_impl=impl))
+        g = torch.Generator().manual_seed(7)
+        with torch.no_grad():
+            for name, p in m.named_parameters():
+                if name.endswith("res_query") or name.endswith("res_energy_sigma"):
+                    p.copy_(torch.randn(p.shape, generator=g) * (0.5 if "sigma" in name else 1.0))
+        m = m.cuda().to(dtype).train()
+        if with_regions:
+            m.compile_regions(scope="layer")
+        loss = m(ids, labels=ids)["loss"]
+        loss.backward()
+        return loss.detach().double(), {n: p.grad.double() for n, p in m.named_parameters()
+                                        if p.grad is not None and ("energy" in n or "_res_" in n)}
+
+    truth = run("torch", torch.float64, False)
+    floors = [run("torch", torch.bfloat16, False), run("fused", torch.bfloat16, regions)]
+
+    def per_site(*a, **k):
+        raise AssertionError("a fused_block training site routed without its block cache")
+
+    monkeypatch.setattr(ef, "route_energy_split_fused", per_site)
+    l_block, g_block = run("fused_block", torch.bfloat16, regions)
+    assert g_block["attn_res_energy_U"].abs().sum() > 0
+    assert g_block.keys() == truth[1].keys()
+    floor_l = max(abs(float(f[0] - truth[0])) for f in floors)
+    assert abs(float(l_block - truth[0])) <= max(1.5 * floor_l, 1e-3), (float(l_block), float(truth[0]), floor_l)
+    for n, t in truth[1].items():
+        floor = max(_rel(f[1][n], t) for f in floors)
+        assert _rel(g_block[n], t) <= max(1.5 * floor, 1e-2), (n, _rel(g_block[n], t), floor)
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
