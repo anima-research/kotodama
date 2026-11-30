@@ -73,6 +73,11 @@ SHAPES: dict[str, dict[str, Any]] = {
     # for multi-strand experiments, where K instances of one model run side by side.
     "strand-250m": dict(hidden_size=768, num_layers=32, num_attention_heads=6,
                         num_kv_heads=3, head_dim=128, intermediate_size=2048, **_COMMON),
+    # d1024 x 40 (~522M with tied embeddings): strand-250m's multi-strand shape at twice the size, spent mostly on
+    # depth (8 heads / kv 4 at head_dim 128, FFN 2816 as "intermediate"), so the strands' private band and the
+    # shared layers around it each get deeper.
+    "strand-500m": dict(hidden_size=1024, num_layers=40, num_attention_heads=8,
+                        num_kv_heads=4, head_dim=128, intermediate_size=2816, **_COMMON),
     # The 108M proxy the ablation matrices run on.
     "proxy": dict(hidden_size=512, num_layers=28, num_attention_heads=4,
                   num_kv_heads=2, head_dim=128, intermediate_size=1408, **_COMMON),

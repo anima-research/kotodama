@@ -1,0 +1,34 @@
+# strand-500m: the multi-strand shape at ~522M (d1024 x 40). Multi-strand runs read the shape and AttnRes cuts from
+# here; the cuts are strand-250m's scaled by 40/32. The training settings below are strand-250m's, so a single-strand
+# trunk of this shape runs the same way, with micro-batch 16 (32 x 4096 does not fit in one forward at this shape).
+#
+# Launch (8 GPUs; pass --global_batch_tokens on the CLI too so the scheduler telemetry derives the tokens axis):
+#   tools/run_train.sh --config configs/strand-500m.yaml --global_batch_tokens 2097152 \
+#     --data_path <train.bin> --mix_data_path <rdlg2.bin> --checkpoint_dir <dir> [--seed N]
+
+extends: ladder-a0.yaml
+
+model_size: strand-500m
+attn_res_boundaries: "0,4,10,18,30,36"
+attn_res_energy_steps: 2
+attn_res_energy_rank: 32
+attn_res_energy_impl: fused
+
+micro_batch_size: 16
+global_batch_tokens: 2097152
+muon_lr: 0.04
+total_tokens: 5_000_000_000
+warmup_steps: 200
+decay_start_pct: 1.0
+
+mix_fraction: 0.0067
+seed: 17
+data_seed: 42
+inloop_evals: riders,induction
+varlen_dynamic: true
+
+save_schedule: "250M:1B,500M:end"
+anchor_tokens: ""
+save_every: 500
+keep_checkpoints: 2
+checkpoint_shm_dir: /dev/shm/kotodama-strand-500m

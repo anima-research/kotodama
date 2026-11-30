@@ -1045,3 +1045,27 @@ def test_joint_link_value_mask_removes_one_readers_direct_read_only() -> None:
                 direct = link(state, ticks, valid, K, 0)
                 torch.testing.assert_close(out[r::K] + direct[r::K], full[r::K], atol=1e-6, rtol=1e-5)
         link.value_mask = None
+
+
+def test_strand_500m_shape_and_cuts_scale_strand_250m() -> None:
+    """strand-500m is ~522M tied, and its config's AttnRes cuts are strand-250m's scaled by depth (40/32, rounded),
+    so the band start and the merge (8 and 24 at 32 layers) still sit on cuts at 10 and 30."""
+    from pathlib import Path
+
+    import yaml
+
+    from kotodama import presets
+    from kotodama.model.llama import KotodamaModelConfig
+
+    n = KotodamaModelConfig(**presets.shape("strand-500m")).param_count()
+    assert 0.50e9 < n < 0.54e9
+    root = Path(__file__).resolve().parents[1] / "configs"
+    cuts = {}
+    for name in ("strand-250m", "strand-500m"):
+        cfg = yaml.safe_load((root / f"{name}.yaml").read_text())
+        assert cfg["model_size"] == name
+        cuts[name] = [int(x) for x in str(cfg["attn_res_boundaries"]).split(",")]
+    small_layers = presets.shape("strand-250m")["num_layers"]
+    big_layers = presets.shape("strand-500m")["num_layers"]
+    assert cuts["strand-500m"] == [int(c * big_layers / small_layers + 0.5) for c in cuts["strand-250m"]]
+    assert {10, 30} <= set(cuts["strand-500m"])
