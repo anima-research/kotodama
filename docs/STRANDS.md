@@ -1,0 +1,87 @@
+# Strands: one model, several selves
+
+A strands model is a language model whose middle layers split into K **selves**. The selves share every weight
+except a small private part each. Each self can read the others through **links**. The selves can be questioned one
+at a time, or **merged** into one voice, where a learned weight per token sets how much each self fronts.
+
+The code is in `src/kotodama/model/strands.py`, wired into `KotodamaModel` (`src/kotodama/model/llama.py`). The
+tests are in `tests/test_strands.py`.
+
+## How a forward runs
+
+A strands batch holds K rows per episode: row `b*K + k` is self `k` of episode `b`.
+
+1. **Shared bottom.** Every row runs the shared layers below `strand_band_start` on its own text.
+2. **Private band.** From `strand_band_start` to `strand_merge_layer`, each self adds its own low-rank delta
+   (`strand_delta_rank`, on the layers named in `strand_delta_targets`) and a learned self embedding.
+3. **Links.** At each layer in `strand_link_layers`, a self attends over the other selves' tokens and writes the
+   result into its own stream. With `strand_link_partners: "all"` (the joint link), one softmax covers every partner
+   plus a null slot, so a self can also attend to nobody. A partner's tokens are visible by tick: a self reads a
+   partner's tokens from earlier ticks in full, and same-tick tokens only up to its own position.
+4. **Top.** Run separately, each self finishes the network on its own row. With `strand_merge_mid=True`, the selves'
+   states are blended per token at `strand_merge_layer` by the merge's weights (`merge_w`), and one stream finishes.
+
+A batch without `strand_ticks` runs as a plain model: one stream, no selves, no links, no deltas.
+
+## The 500M shape
+
+| | |
+|---|---|
+| shape | d1024 × 40 layers, 8 heads / 4 KV heads, FFN 2816 (`presets.py`: `strand-500m`) |
+| AttnRes cuts | 0, 4, 10, 18, 30, 36 (`configs/strand-500m.yaml`) |
+| private band | layers 10–29; the merge sits at layer 30 |
+| links | joint links at layers 11, 15, 19, 23, 26 and 29 |
+| private deltas | rank 96 on o, gate, up and down |
+| parameters | 522M shared, 104M private deltas, 25M links, 1M merge (with four selves) |
+
+## Running it
+
+```
+tools/run_py.sh -m scripts.eval.strands_example --model hf:LuxiaSL/kotodama-strands-500m
+```
+
+The script loads published weights through `kotodama.ckpt.load` and runs one model four ways:
+- plain;
+- as separate selves with the links live;
+- with the links cut;
+- with the private deltas off.
+
+Then it samples a fronted continuation and marks each place where a different self takes over. It needs a GPU,
+because the fused kernels are Triton.
+
+### Switches for experiments
+
+| switch | effect |
+|---|---|
+| `model.strand_cut = True` | the links write nothing: each self runs alone |
+| `model.strand_delta_off = True` | the private deltas are off: the shared trunk's prior, with the links live |
+| `model.strand_hear` | a (K, K) reader × source mask over link keys: a self stops hearing a source |
+| `link.value_off`, `link.value_mask` | zero a source's values, for all readers or one reader; the attention weights stay as they are |
+| `link.record_mass = True` | keeps each source's attention mass in `link.last_mass` |
+
+The links are `model.strand_links`, keyed by layer. The merge is `model.strand_merge`.
+
+### Adding a self
+
+`strands.grow_strands` adds selves to a trained checkpoint. A grown self's private parameters are separate
+tensors (`A_grow`, `B_grow`, `strand_embed_grow`), so training can update the newcomer alone and leave the
+existing selves untouched. A grown checkpoint records `strand_k_grown` in its config and loads like any other.
+
+## Published weights
+
+`hf:LuxiaSL/kotodama-strands-500m` holds the 500M models, one per revision:
+
+| revision | model |
+|---|---|
+| `main` | five selves: the shared-memory model with a fifth self grown on afterwards and joined to the others |
+| `shared` | four selves, late phase trained to share planted memories through the links |
+| `private` | four selves, late phase that keeps each self's planted memories private |
+| `trunk` | four selves after pretraining, before any late phase |
+| `ctrl` | the same pretraining with the links off, as a language-model control |
+
+Load one with `hf:LuxiaSL/kotodama-strands-500m@REVISION`.
+
+## Scope
+
+This repository holds the model, its tests and its configs. The training loop for strands episodes and the builders
+for their data are not part of it.
