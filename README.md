@@ -5,8 +5,7 @@
 # Kotodama
 
 > Led by [Luxia](https://x.com/kataletheia), with [Anima Labs](https://animalabs.ai/) · built with
-> [Claude](https://www.anthropic.com/claude) · project pages:
-> [kotodama.animalabs.ai](https://kotodama.animalabs.ai/)
+> [Claude](https://www.anthropic.com/claude)
 
 Kotodama is a stack for pretraining language models from scratch, in one Python
 package, `kotodama`. It trains Llama-style decoders with **Block Attention
