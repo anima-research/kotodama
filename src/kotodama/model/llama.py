@@ -1677,8 +1677,9 @@ class KotodamaModel(nn.Module):
             bad = sorted(set(hooks) - {r[0] for r in self._attn_res_block_ranges})
             if bad:
                 raise ValueError(f"block_hooks at {bad}: hooks sit at AttnRes block starts only")
-            if self._energy_on:
-                raise NotImplementedError("block_hooks with energy routing")
+            if self._energy_on and self.training:
+                # training caches every block's energy terms ahead of its routes; at eval each route reads the stack
+                raise NotImplementedError("block_hooks with energy routing in training")
         batch_p1 = (_TRITON_ATTN_RES_AVAILABLE and _BATCH_PHASE1 and embed.is_cuda and not self._energy_on
                     and not hooks)
         chain = (_TRITON_ATTN_RES_AVAILABLE and _STACK_GRAD_CHAIN and embed.is_cuda and not batch_p1

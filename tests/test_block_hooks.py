@@ -1,6 +1,7 @@
 """KotodamaModel.block_hooks: a transform of the AttnRes stack at a block start. An identity hook leaves the forward
 bit-identical; a map at a looped model's core boundaries changes the output, takes gradients, and keeps the ends'
-own blocks for the layers after the core when the hook restores them; misplaced hooks are refused."""
+own blocks for the layers after the core when the hook restores them; misplaced hooks are refused; an energy-routed
+model takes hooks at eval (identity hook = the plain forward) and refuses them in training."""
 
 from __future__ import annotations
 
@@ -72,3 +73,22 @@ def test_hooks_off_a_block_start_or_with_a_cache_are_refused() -> None:
     m.block_hooks = {2: lambda c, p: (c, p)}
     with pytest.raises(NotImplementedError, match="uncached"):
         m(ids, use_cache=True)
+
+
+def test_energy_routed_model_takes_hooks_at_eval_only() -> None:
+    torch.manual_seed(0)
+    m = KotodamaModel(KotodamaModelConfig(**TINY_LOOP, attn_res_energy_steps=2, attn_res_energy_rank=8)).eval()
+    with torch.no_grad():
+        for name, p_ in m.named_parameters():
+            if name.endswith("res_energy_sigma") and p_.requires_grad:
+                p_.fill_(0.5)                     # energy on: sigma starts at 0, which is the default routing
+            elif name.endswith("res_query"):
+                p_.normal_()
+    ids = _ids()
+    with torch.no_grad():
+        ref = m(ids)["logits"]
+        m.block_hooks = {2: lambda c, p: (c, p), 8: lambda c, p: (c, p)}
+        torch.testing.assert_close(m(ids)["logits"], ref, rtol=0, atol=0)
+    m.train()
+    with pytest.raises(NotImplementedError, match="training"):
+        m(ids)
