@@ -1270,6 +1270,11 @@ class KotodamaModel(nn.Module):
         # Strands: built after the init above (which would overwrite their own init) and from their own RNG stream,
         # so every other weight is the same as without strands.
         self.strand_cut = False   # True: the links write nothing (the eval-time cut)
+        # block_hooks: {block start: fn(committed, partial) -> (committed, partial)}, called at an AttnRes block start
+        # before anything reads the stack there: a transform of every committed block and the running partial (e.g.
+        # a learned map where one model's layers meet another's). Empty = the plain forward; set, the forward takes
+        # the reference routing path (no batched phase 1, no stack-gradient chain) so every read sees the new stack.
+        self.block_hooks: dict[int, Any] = {}
         self.strand_delta_off = False   # True: strand batches run without their private deltas (the trunk's prior)
         # who hears whom: None = every strand hears every partner; else a (K, K) 0/1 tensor, hear[reader, source], and a
         # link's write into a reader is kept only where the reader may hear the partner that link reads
@@ -1667,8 +1672,17 @@ class KotodamaModel(nn.Module):
             rope_cos = rope_cos[position_ids]
             rope_sin = rope_sin[position_ids]
         block_ranges = self._attn_res_block_ranges
-        batch_p1 = _TRITON_ATTN_RES_AVAILABLE and _BATCH_PHASE1 and embed.is_cuda and not self._energy_on
-        chain = _TRITON_ATTN_RES_AVAILABLE and _STACK_GRAD_CHAIN and embed.is_cuda and not batch_p1 and not self._energy_on
+        hooks = self.block_hooks
+        if hooks:
+            bad = sorted(set(hooks) - {r[0] for r in self._attn_res_block_ranges})
+            if bad:
+                raise ValueError(f"block_hooks at {bad}: hooks sit at AttnRes block starts only")
+            if self._energy_on:
+                raise NotImplementedError("block_hooks with energy routing")
+        batch_p1 = (_TRITON_ATTN_RES_AVAILABLE and _BATCH_PHASE1 and embed.is_cuda and not self._energy_on
+                    and not hooks)
+        chain = (_TRITON_ATTN_RES_AVAILABLE and _STACK_GRAD_CHAIN and embed.is_cuda and not batch_p1
+                 and not self._energy_on and not hooks)
         stack_link: Optional[torch.Tensor] = None
         # per-block energy terms ("fused_block"): every site's committed [P | ℓ], keyed (layer, kind), for the
         # current committed stack (the next boundary's pre-attention reads the previous block's)
@@ -1762,6 +1776,9 @@ class KotodamaModel(nn.Module):
 
         band_end_at = self.config.strand_merge_layer if (strand is not None and self.config.strand_band_feedback) else 0
         for block_idx, (block_start, block_end) in enumerate(block_ranges):
+            if hooks and block_start in hooks:
+                committed, partial = hooks[block_start](list(committed), partial)
+                committed_stack = torch.stack(committed, dim=0) if committed else None
             if band_end_at and block_start == band_end_at:
                 # each strand's own residual state at the band's end (before any merge): what band feedback carries
                 self._band_end_state = (torch.stack(committed, 0).sum(0) + partial if committed else partial).detach()
@@ -2077,6 +2094,8 @@ class KotodamaModel(nn.Module):
             cu_seqlens = None  # layers will use the mask instead
             max_seqlen = None
 
+        if self.block_hooks and (use_cache or not self.config.attn_res):
+            raise NotImplementedError("block_hooks run on the uncached AttnRes forward only")
         if self.config.attn_res:
             if use_cache:
                 x, new_kv_list = self._forward_attn_res_cached(x, mask, past_kv, position_ids)
