@@ -392,6 +392,11 @@ class StrandMerge(nn.Module):
     alone (normalised over them, with their input columns), the softmax and the floor ``smooth / len(present)`` run
     over them, and an absent strand gets weight 0. With the present strands' weights unchanged, a merge over a subset
     of a larger K computes exactly what a K = len(present) merge computes.
+
+    ``mix`` (the voice dial; None = the learned weights) fixes the merge by hand: K non-negative weights, or (B, K)
+    for one mix per episode, each row normalised to sum 1 and used at every position in place of the learned softmax
+    (no smoothing floor). A strand with weight 0 is left out. With ``present`` set, every strand outside it must have
+    weight 0.
     """
 
     def __init__(self, hidden_size: int, k: int, mlp_size: int = 256, smooth: float = 0.1, eps: float = 1e-6):
@@ -404,6 +409,7 @@ class StrandMerge(nn.Module):
         nn.init.normal_(self.up.weight, std=(k * hidden_size) ** -0.5)
         nn.init.zeros_(self.down.weight)
         self.present: Optional[list[int]] = None     # runtime choice (not saved): the strands merged; None = all
+        self.mix: Optional[torch.Tensor | list[float]] = None   # runtime choice (not saved): a fixed mix; None = learned
 
     def _present(self, present: Optional[list[int]]) -> Optional[list[int]]:
         p = self.present if present is None else present
@@ -421,6 +427,9 @@ class StrandMerge(nn.Module):
             raise ValueError(f"{bk} rows is not a multiple of K={self.k}")
         p = self._present(present)
         hk = h.view(bk // self.k, self.k, s, d)
+        if self.mix is not None:
+            w = self.fixed_weights(bk // self.k, s, h.device, p)
+            return torch.einsum("bsk,bksd->bsd", w.to(h.dtype), hk), w
         if p is None:
             z = hk.permute(0, 2, 1, 3).reshape(bk // self.k, s, self.k * d)
             z = F.rms_norm(z.float(), (self.k * d,), eps=self.eps).to(h.dtype)
@@ -439,6 +448,24 @@ class StrandMerge(nn.Module):
         w = wp.new_zeros(*wp.shape[:-1], self.k)
         w[..., p] = wp
         return merged, w
+
+    def fixed_weights(self, b: int, s: int, device: torch.device, present: Optional[list[int]] = None) -> torch.Tensor:
+        """``mix`` as merge weights (b, s, K), float32: each row normalised to sum 1, the same at every position."""
+        m = torch.as_tensor(self.mix, dtype=torch.float32, device=device)
+        if m.dim() == 1:
+            m = m.expand(b, -1)
+        if m.shape != (b, self.k):
+            raise ValueError(f"mix of shape {tuple(m.shape)}: expected ({self.k},) or ({b}, {self.k})")
+        if not bool(torch.isfinite(m).all()) or bool((m < 0).any()):
+            raise ValueError("mix weights must be finite and non-negative")
+        total = m.sum(-1, keepdim=True)
+        if bool((total <= 0).any()):
+            raise ValueError("every mix row needs a positive weight")
+        if present is not None:
+            absent = [j for j in range(self.k) if j not in present]
+            if absent and bool((m[:, absent] > 0).any()):
+                raise ValueError(f"mix gives weight to strands {absent}, which are not present ({present})")
+        return (m / total)[:, None, :].expand(b, s, self.k)
 
     def combine(self, w: torch.Tensor, t: torch.Tensor, present: Optional[list[int]] = None) -> torch.Tensor:
         """Apply merge weights ``w`` (B, S, K) to strand-major rows ``t`` (B*K, S, ...) over the present strands."""

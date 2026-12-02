@@ -614,6 +614,51 @@ def test_merge_over_present_strands_is_the_smaller_merge() -> None:
     assert torch.equal(big(h, present=list(range(5)))[0], st.StrandMerge.forward(big, h, present=list(range(5)))[0])
 
 
+def test_merge_mix_fixes_the_weights() -> None:
+    torch.manual_seed(0)
+    m = st.StrandMerge(16, 4)
+    with torch.no_grad():
+        m.down.weight.normal_()
+    h = torch.randn(2 * 4, 5, 16)
+    m.mix = [2.0, 0.0, 2.0, 0.0]                               # normalised: half self 0, half self 2, everywhere
+    merged, w = m(h)
+    assert torch.equal(w, torch.tensor([.5, 0., .5, 0.]).expand(2, 5, 4))
+    hk = h.view(2, 4, 5, 16)
+    assert torch.allclose(merged, .5 * hk[:, 0] + .5 * hk[:, 2])
+    assert torch.equal(m.combine(w, h), merged)
+    m.mix = torch.tensor([[1., 0., 0., 0.], [0., 0., 0., 3.]])   # one mix per episode
+    merged, _ = m(h)
+    assert torch.equal(merged[0], hk[0, 0]) and torch.equal(merged[1], hk[1, 3])
+    m.present = [0, 3]                                          # a mix inside the present strands is fine
+    assert torch.equal(m(h)[0], merged)
+    m.mix = [1., 1., 0., 0.]
+    with pytest.raises(ValueError, match="not present"):
+        m(h)
+    m.present = None
+    for bad in ([1., -1., 0., 0.], [0., 0., 0., 0.], [1., 1.], [[1., 0., 0., 0.]] * 3, [float("nan"), 1., 0., 0.]):
+        m.mix = bad
+        with pytest.raises(ValueError):
+            m(h)
+    m.mix = None                                                # back to the learned weights
+    assert not torch.equal(m(h)[1][0, 0], torch.full((4,), .25))
+
+
+def test_one_hot_mix_merges_into_that_self() -> None:
+    """With the band ending at the merge, a mix all on self j gives exactly self j run on its own row."""
+    cfg = KotodamaModelConfig(**TINY, **DIAMOND, strand_delta_rank=4)
+    m = _trained_like(cfg)
+    ids, ticks = _episode()
+    sep = m(ids, strand_ticks=ticks, return_hidden=True)["hidden"].view(-1, K, T, TINY["hidden_size"])
+    for j in range(K):
+        m.strand_merge.mix = [float(i == j) for i in range(K)]
+        o = m(ids, strand_ticks=ticks, strand_merge_mid=True, return_hidden=True)
+        assert torch.allclose(o["hidden"], sep[:, j], atol=1e-5), f"self {j}: {(o['hidden'] - sep[:, j]).abs().max()}"
+        assert torch.equal(o["merge_w"][..., j], torch.ones_like(o["merge_w"][..., j]))
+    m.strand_merge.mix = [1.0, 1.0, 0.0]
+    half = m(ids, strand_ticks=ticks, strand_merge_mid=True, return_hidden=True)["hidden"]
+    assert not torch.allclose(half, sep[:, 0]) and not torch.allclose(half, sep[:, 1])
+
+
 @pytest.mark.parametrize("diamond", [False, True])
 def test_grown_model_leaves_the_old_strands_bit_identical(diamond: bool) -> None:
     extra = dict(DIAMOND) if diamond else dict(strand_k=K, strand_link_layers=[1, 3, 5])

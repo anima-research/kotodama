@@ -46,8 +46,26 @@ The script loads published weights through `kotodama.ckpt.load` and runs one mod
 - with the links cut;
 - with the private deltas off.
 
-Then it samples a fronted continuation and marks each place where a different self takes over. It needs a GPU,
-because the fused kernels are Triton.
+Then it samples a fronted continuation and marks each place where a different self takes over. With `--mix`, it
+also samples one through the voice dial below, e.g. `--mix 0,1,1,0` for an even blend of selves 2 and 3. It needs a
+GPU, because the fused kernels are Triton.
+
+### The voice dial
+
+The merge's weights are learned: per token, the merge decides how much each self fronts. Setting
+`model.strand_merge.mix` fixes them by hand instead:
+
+```python
+model.strand_merge.mix = [0.0, 0.75, 0.25, 0.0]       # one weight per self; rows are normalised to sum 1
+o = model(ids, strand_ticks=ticks, strand_merge_mid=True, return_hidden=True)
+model.strand_merge.mix = None                          # back to the learned weights
+```
+
+The mix holds at every position and replaces the learned softmax, with no smoothing floor. A (B, K) tensor gives
+each episode in a batch its own mix. A self with weight 0 is left out of the merge. A mix all on one self gives
+exactly that self's own output, because the layers above the merge are shared. The links stay as they are, so the
+selves still read one another below the merge; set `model.strand_cut = True` as well to blend selves that never
+heard each other.
 
 ### Switches for experiments
 
@@ -58,6 +76,8 @@ because the fused kernels are Triton.
 | `model.strand_hear` | a (K, K) reader × source mask over link keys: a self stops hearing a source |
 | `link.value_off`, `link.value_mask` | zero a source's values, for all readers or one reader; the attention weights stay as they are |
 | `link.record_mass = True` | keeps each source's attention mass in `link.last_mass` |
+| `model.strand_merge.present` | the selves merged (a list of indices); the others get weight 0 |
+| `model.strand_merge.mix` | the voice dial: the merge's weights fixed by hand (see above) |
 
 The links are `model.strand_links`, keyed by layer. The merge is `model.strand_merge`.
 

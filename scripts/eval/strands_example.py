@@ -1,14 +1,16 @@
 """Load a strands model and run it each way: plain, as separate selves (links live, links cut, private deltas off),
 and fronted (the selves merged into one voice), sampling a continuation that shows which self fronted each word.
+With ``--mix``, the merge also runs as a voice dial: the selves' weights fixed by hand.
 
-  tools/run_py.sh -m scripts.eval.strands_example [--model <ckpt>] [--prompt TEXT] [--max_new N]
+  tools/run_py.sh -m scripts.eval.strands_example [--model <ckpt>] [--prompt TEXT] [--max_new N] [--mix 0,1,1,0]
 
 <ckpt> is anything kotodama.ckpt.load takes: hf:REPO[@REVISION], a published-weights directory, or a checkpoint file.
 
 A strands model splits its middle layers into K selves. Every self runs the shared bottom layers on its own row of
 the batch, adds its private low-rank delta in the middle band, and reads the other selves' states through the joint
 links at a few layers. Run separately, each self finishes the network on its own row. Fronted, the selves' states are
-blended per token at the merge layer by learned weights and one stream finishes the network.
+blended per token at the merge layer by learned weights and one stream finishes the network. ``--mix`` takes one
+weight per self (normalised to sum 1) and replaces the learned weights at every position.
 Needs a GPU: the fused kernels (Liger RMSNorm / SwiGLU) are Triton.
 """
 from __future__ import annotations
@@ -56,6 +58,7 @@ def main() -> None:
     p.add_argument("--temp", type=float, default=0.8)
     p.add_argument("--top_p", type=float, default=0.9)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mix", default="", help="the voice dial: one weight per self, e.g. 0,1,1,0 (comma-separated)")
     a = p.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("needs a GPU: the fused kernels (Liger RMSNorm / SwiGLU) are Triton")
@@ -108,36 +111,53 @@ def run(a: argparse.Namespace, dev: torch.device) -> None:
 
     # 3. fronted: every self gets the same text, the selves merge at the merge layer, one output. merge_w (B, S, K)
     #    says how much each self fronted each token; a word is tagged with the self holding the most weight.
-    seq = enc(a.prompt)
-    out: list[tuple[str, int]] = []
-    for _ in range(a.max_new):
-        rows = [(seq, [0] * len(seq))] * K
-        ids, ticks, valid = strand_batch(rows, dev)
-        o = model(ids, strand_ticks=ticks, strand_valid=valid, strand_merge_mid=True, return_hidden=True)
-        lg = torch.nn.functional.linear(o["hidden"][0, len(seq) - 1].float(), W)
-        pr = torch.softmax(lg / a.temp, -1)
-        sp, si = pr.sort(descending=True)
-        sp = sp * ((sp.cumsum(-1) - sp) < a.top_p)
-        nxt = int(si[torch.multinomial(sp / sp.sum(), 1)])
-        if nxt == tok.eos_token_id:
-            break
-        lead = int(o["merge_w"][0, len(seq) - 1].float().argmax())
-        out.append((tok.decode([nxt]), lead))
-        seq = seq + [nxt]
-    text, cur = a.prompt, None             # a marker <k> wherever the fronting self changes
-    for t, k in out:
-        if k != cur and t.strip():
-            lead_ws = t[:len(t) - len(t.lstrip())]
-            text += f"{lead_ws}<{k + 1}>{t.lstrip()}"
-            cur = k
-        else:
-            text += t
-    print("fronted      |", text)
+    def fronted() -> str:
+        seq = enc(a.prompt)
+        out: list[tuple[str, int]] = []
+        for _ in range(a.max_new):
+            rows = [(seq, [0] * len(seq))] * K
+            ids, ticks, valid = strand_batch(rows, dev)
+            o = model(ids, strand_ticks=ticks, strand_valid=valid, strand_merge_mid=True, return_hidden=True)
+            lg = torch.nn.functional.linear(o["hidden"][0, len(seq) - 1].float(), W)
+            pr = torch.softmax(lg / a.temp, -1)
+            sp, si = pr.sort(descending=True)
+            sp = sp * ((sp.cumsum(-1) - sp) < a.top_p)
+            nxt = int(si[torch.multinomial(sp / sp.sum(), 1)])
+            if nxt == tok.eos_token_id:
+                break
+            lead = int(o["merge_w"][0, len(seq) - 1].float().argmax())
+            out.append((tok.decode([nxt]), lead))
+            seq = seq + [nxt]
+        text, cur = a.prompt, None             # a marker <k> wherever the fronting self changes
+        for t, k in out:
+            if k != cur and t.strip():
+                lead_ws = t[:len(t) - len(t.lstrip())]
+                text += f"{lead_ws}<{k + 1}>{t.lstrip()}"
+                cur = k
+            else:
+                text += t
+        return text
+
+    print("fronted      |", fronted())
+
+    # 4. the voice dial: the merge's weights fixed by hand (model.strand_merge.mix), the same at every position.
+    #    One weight per self, normalised to sum 1; a self with weight 0 is left out of the merge.
+    if a.mix:
+        try:
+            mix = [float(x) for x in a.mix.split(",")]
+        except ValueError:
+            raise SystemExit(f"--mix {a.mix!r}: comma-separated numbers, one per self") from None
+        if len(mix) != K:
+            raise SystemExit(f"--mix has {len(mix)} weights; this model has {K} selves")
+        model.strand_merge.mix = mix
+        print(f"mix {a.mix:8s}|", fronted())
+        model.strand_merge.mix = None
 
     # Other eval switches (kotodama/model/strands.py, StrandLink): model.strand_hear is a (K, K) reader x source keep
     # mask over link keys; link.value_off / link.value_mask zero a source's values with the weights unchanged;
     # link.record_mass = True keeps per-source attention mass in link.last_mass. The links live in
-    # model.strand_links, keyed by layer; the merge is model.strand_merge.
+    # model.strand_links, keyed by layer; the merge is model.strand_merge (its .present picks the selves merged,
+    # its .mix fixes their weights).
 
 
 if __name__ == "__main__":
