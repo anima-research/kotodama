@@ -111,7 +111,7 @@ def run(a: argparse.Namespace, dev: torch.device) -> None:
 
     # 3. fronted: every self gets the same text, the selves merge at the merge layer, one output. merge_w (B, S, K)
     #    says how much each self fronted each token; a word is tagged with the self holding the most weight.
-    def fronted() -> str:
+    def fronted(tags: bool = True) -> str:
         seq = enc(a.prompt)
         out: list[tuple[str, int]] = []
         for _ in range(a.max_new):
@@ -128,9 +128,9 @@ def run(a: argparse.Namespace, dev: torch.device) -> None:
             lead = int(o["merge_w"][0, len(seq) - 1].float().argmax())
             out.append((tok.decode([nxt]), lead))
             seq = seq + [nxt]
-        text, cur = a.prompt, None             # a marker <k> wherever the fronting self changes
+        text, cur = a.prompt, None             # a marker <k> wherever the fronting self changes (learned weights only)
         for t, k in out:
-            if k != cur and t.strip():
+            if tags and k != cur and t.strip():
                 lead_ws = t[:len(t) - len(t.lstrip())]
                 text += f"{lead_ws}<{k + 1}>{t.lstrip()}"
                 cur = k
@@ -150,7 +150,7 @@ def run(a: argparse.Namespace, dev: torch.device) -> None:
         if len(mix) != K:
             raise SystemExit(f"--mix has {len(mix)} weights; this model has {K} selves")
         model.strand_merge.mix = mix
-        print(f"mix {a.mix:8s}|", fronted())
+        print(f"mix {a.mix:8s}|", fronted(tags=False))
         model.strand_merge.mix = None
 
     # Other eval switches (kotodama/model/strands.py, StrandLink): model.strand_hear is a (K, K) reader x source keep

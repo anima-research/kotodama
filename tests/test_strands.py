@@ -614,6 +614,21 @@ def test_merge_over_present_strands_is_the_smaller_merge() -> None:
     assert torch.equal(big(h, present=list(range(5)))[0], st.StrandMerge.forward(big, h, present=list(range(5)))[0])
 
 
+def test_building_a_strands_model_leaves_the_global_rngs_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The strand parts' init seeds the CPU generator inside a fork: no CUDA reseed (which would fix every later GPU
+    sample), and the strand init the same on every build."""
+    calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda seed: calls.append(seed))
+    torch.manual_seed(7)
+    a = KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5]))
+    torch.manual_seed(8)
+    b = KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5]))
+    assert calls == [7, 8], calls                               # only the test's own seeds reached CUDA
+    assert torch.equal(a.strand_embed, b.strand_embed)          # the strand parts' own stream
+    assert all(torch.equal(x, y) for x, y in zip(a.strand_links.parameters(), b.strand_links.parameters()))
+    assert not torch.equal(a.embed_tokens.weight, b.embed_tokens.weight)   # the trunk follows the caller's seed
+
+
 def test_merge_mix_fixes_the_weights() -> None:
     torch.manual_seed(0)
     m = st.StrandMerge(16, 4)

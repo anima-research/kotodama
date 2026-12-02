@@ -1276,8 +1276,10 @@ class KotodamaModel(nn.Module):
         self.strand_hear: Optional[torch.Tensor] = None
         if config.strand_k:
             from kotodama.model import strands as st
+            # the CPU generator alone: torch.manual_seed would also reseed every CUDA generator, which fork_rng
+            # (devices=[]) does not restore, so building the model would fix every later GPU sample
             with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(20261123)
+                torch.default_generator.manual_seed(20261123)
                 self.strand_links = nn.ModuleDict({
                     str(i): st.StrandLink(config.hidden_size, config.num_attention_heads, config.head_dim,
                                           eps=config.norm_eps, write_init=config.strand_write_init,
