@@ -1,8 +1,6 @@
-<p align="center"><b>言霊 紬</b><br><sub>kotodama · tsumugi</sub></p>
+<p align="center"><b>言霊</b><br><sub>kotodama</sub></p>
 
 > **言霊 kotodama** — word-spirit: language as a thing with a life of its own.
->
-> **紬 tsumugi** — spun thread: words woven into more than the sum of their parts.
 
 # Kotodama
 
@@ -21,45 +19,11 @@ judge-free binding batteries), per-layer telemetry, and an OpenAI-compatible
 serving stack.
 
 The released model is
-[kotodama-tsumugi-1b](https://huggingface.co/LuxiaSL/kotodama-tsumugi-1b): a
-1.42B base model run as 72 effective layers (a 20-layer core executed twice) with
-AttnRes boundaries fitted to its layer geometry, trained on 110B tokens. It was
-built around one question: whether a model reading *you* in a conversation knows
-who *you* is. Its full checkpoint trajectory, including every annealed branch, is
-published at
-[kotodama-tsumugi-1b-trajectory](https://huggingface.co/LuxiaSL/kotodama-tsumugi-1b-trajectory)
-(and a second seed at
-[kotodama-tsumugi-1b-seed7-trajectory](https://huggingface.co/LuxiaSL/kotodama-tsumugi-1b-seed7-trajectory)),
-and the [Binding Atlas](https://kotodama.animalabs.ai/binding-atlas) places it
-among public models on referent-binding tests.
-
-## What tsumugi shows
-
-The [Binding Atlas](https://kotodama.animalabs.ai/binding-atlas.html) tests whether a model tracks who *you* is, with judge-free
-batteries scored against public base models. On those tests, kotodama-tsumugi-1b:
-
-- **binds a static *you* early.** It binds *you* to the person being addressed by 33B
-  training tokens, the range where OLMo-2 13B gets there. OLMo-2 1B needs 420–525B
-  ([stage cost by model size](https://kotodama.animalabs.ai/binding-atlas.html#f3h)).
-- **follows hand-offs told in the third person.** When objects change hands in a
-  story, it tracks who holds them better than every Pythia model up to 6.9B and than
-  Llama-3.2-1B ([stage 5, taken apart](https://kotodama.animalabs.ai/binding-atlas.html#t1h)).
-- **keeps *you* apart from the speaker.** Read zero-shot, its interpretation of a *you*
-  whose referent has moved isn't inverted toward the speaker.
-- **tracks *you* through hand-offs from three examples.** Shown three worked examples,
-  it tracks who *you* is after objects change hands, and it is the only public base
-  model at 3B or below to pass
-  [this test](https://kotodama.animalabs.ai/binding-atlas.html#tsumugi-you). The next
-  smallest that passes is Qwen3-4B, trained on 36T tokens, about 300 times tsumugi's
-  110B.
-- **learns rules from its prompt beyond its size.** On fresh items of the Atlas's
-  in-context batteries (invented grammar, operators and patterns), it scores above
-  the size trend of 37 public base models up to 10B, while recalling facts in the
-  same format and plain language modelling sit on that trend
-  ([the registered test](https://huggingface.co/LuxiaSL/kotodama-tsumugi-1b#learning-rules-from-the-prompt)).
-
-In short, it binds like base models of 1–2B parameters trained on 40 to 300 times
-more data.
+[kotodama-strands-500m](https://huggingface.co/LuxiaSL/kotodama-strands-500m): a
+500M base model whose middle layers split into several **selves**. The selves share
+every weight except a small private part each, read one another through **links**,
+and can be questioned one at a time or merged into one voice. Its code, its shape and
+its published revisions are described in [docs/STRANDS.md](docs/STRANDS.md).
 
 ## Architecture
 
@@ -90,7 +54,8 @@ QK-norm, tied embeddings, z-loss weight) is a `KotodamaModelConfig` default in
 | `1b-deep` | 52 | 1536 | the `1b` parameter budget spent on depth |
 | `1b-deep-loop` | 52 from 28 unique | 1536 | 12-layer core run 3× |
 | `1b-deep-loopfit` | 52 from 42 unique | 1536 | 10-layer core run 2×; boundaries `CF52_FIT` |
-| `1b-tsumugi` | 72 from 52 unique | 1536 | the released model; 20-layer core run 2×; boundaries `TSUMUGI_LOOP` |
+| `1b-tsumugi` | 72 from 52 unique | 1536 | 20-layer core run 2×; boundaries `TSUMUGI_LOOP` |
+| `strand-500m` | 40 | 1024 | the released strands model ([docs/STRANDS.md](docs/STRANDS.md)) |
 | `intermediate`, `proxy`, `smoke` | 28 / 28 / 4 | 1024 / 512 / 256 | small-scale and test shapes |
 
 ## Setup
@@ -160,11 +125,10 @@ batteries are described in
 ## Citation
 
 ```bibtex
-@misc{kotodama_tsumugi_2026,
-  title        = {kotodama-tsumugi-1b: a 1.4B looped base model with block attention residuals},
+@misc{kotodama_2026,
+  title        = {kotodama: pretraining language models with block attention residuals, looped depth and strands},
   author       = {Luxia and {Anima Labs}},
   year         = {2026},
-  howpublished = {\url{https://huggingface.co/LuxiaSL/kotodama-tsumugi-1b}},
-  note         = {Code: https://github.com/anima-research/kotodama}
+  howpublished = {\url{https://github.com/anima-research/kotodama}}
 }
 ```
