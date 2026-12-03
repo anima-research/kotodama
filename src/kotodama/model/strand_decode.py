@@ -38,12 +38,21 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from kotodama.model import strands as st
 from kotodama.model.llama import KotodamaModel, apply_rope
 
 PAD_TICK = 2 ** 30
 MODES = ("rows", "merged")
+# Masked attention whose shape changes every step: cuDNN's SDPA re-plans its graph per new shape (~12 ms of host time a
+# call on a B200, most of a decode step), so the decoder keeps to the memory-efficient and math kernels.
+_SDPA_BACKENDS = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+
+
+def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor, gqa: bool = False) -> torch.Tensor:
+    with sdpa_kernel(_SDPA_BACKENDS):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=gqa)
 
 
 @dataclass
@@ -310,7 +319,7 @@ class StrandDecoder:
             None, :, None]
         allow = allow | (own & ~valid[:, :, None])
         k_all, v_all = self.kv[i][0][:, :, :end], self.kv[i][1][:, :, :end]
-        out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=allow[:, None], enable_gqa=True)
+        out = _sdpa(q, k_all, v_all, allow[:, None], gqa=True)
         return attn.o_proj(out.transpose(1, 2).contiguous().view(rows, n, H * Dh))
 
     # ── the joint link over the link cache ────────────────────────────────────
@@ -360,7 +369,7 @@ class StrandDecoder:
             allow = allow & (hear.to(x.device)[reader[:, None], srcs] > 0)[:, :, None, None]
         allow = allow.permute(0, 2, 1, 3).reshape(n_rows, n, (k - 1) * end)
         allow = torch.cat([allow, allow.new_ones(n_rows, n, 1)], dim=-1)
-        out = F.scaled_dot_product_attention(q, kk.to(q.dtype), vv.to(q.dtype), attn_mask=allow[:, None])
+        out = _sdpa(q, kk.to(q.dtype), vv.to(q.dtype), allow[:, None])
         out = link.o(out.to(q.dtype).transpose(1, 2).reshape(n_rows, n, H * Dh))
         w = link.write_size() * r_ema * out
         return part + w.to(state.dtype).to(part.dtype)
