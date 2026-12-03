@@ -64,3 +64,49 @@ def test_strands_checkpoint_loads_with_its_own_config(tmp_path, monkeypatch):
     torch.save({"model": {}, "config": {"hidden_size": 64}}, tmp_path / "plain.pt")
     with pytest.raises(ValueError, match="strands checkpoint"):
         server.load_model(str(tmp_path / "plain.pt"), device="cpu", engine="reference", strands=True)
+
+
+def test_strands_published_weights_load_with_release_keys_in_their_config(tmp_path, monkeypatch):
+    """Published weights (model.safetensors + aliases.json + config.json, as on the Hub) of a looped strands model:
+    config.json carries release keys beside the model config (name, step, tokenizer, tokens_consumed); --strands
+    builds the model from the config's fields and loads every weight, loop repeats re-tied."""
+    import dataclasses
+    import json
+    import types
+
+    from safetensors.torch import save_file
+
+    from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+    from kotodama.serve import server
+
+    for name in server.load_model.__code__.co_names:
+        value = getattr(server, name, None)
+        if hasattr(server, name) and not callable(value) and not isinstance(value, types.ModuleType):
+            monkeypatch.setattr(server, name, value)
+    monkeypatch.setattr(server.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
+    cfg = KotodamaModelConfig(hidden_size=64, num_layers=10, num_attention_heads=2, num_kv_heads=1, head_dim=32,
+                              intermediate_size=128, vocab_size=97, max_position_embeddings=64, attn_impl="sdpa",
+                              use_liger=False, attn_res=True, attn_res_boundaries=[0, 2, 5, 8], loop_start=2,
+                              loop_len=3, loop_times=2, strand_k=3, strand_link_layers=[3, 6],
+                              strand_link_partners="all", strand_team=True, strand_band_start=2,
+                              strand_merge_layer=8, strand_delta_rank=4)
+    ref = KotodamaModel(cfg)
+    sd = ref.state_dict()
+    first: dict[int, str] = {}
+    aliases: dict[str, str] = {}
+    for key, t in sd.items():                       # loop repeats share tensors: published once, aliased
+        if t.data_ptr() in first:
+            aliases[key] = first[t.data_ptr()]
+        else:
+            first[t.data_ptr()] = key
+    assert aliases
+    d = tmp_path / "published"
+    d.mkdir()
+    save_file({k: v.contiguous() for k, v in sd.items() if k not in aliases}, str(d / "model.safetensors"))
+    (d / "aliases.json").write_text(json.dumps(aliases))
+    (d / "config.json").write_text(json.dumps({**dataclasses.asdict(cfg), "name": "strands-tiny", "step": 12,
+                                               "tokenizer": "some/tokenizer", "tokens_consumed": 3456}))
+    model, _ = server.load_model(str(d), device="cpu", engine="reference", strands=True)
+    assert model.config.strand_k == 3 and model.config.loop_start == 2
+    loaded = model.state_dict()
+    assert all(torch.equal(loaded[k], v) for k, v in sd.items())

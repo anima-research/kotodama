@@ -51,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Literal
 
@@ -435,7 +436,13 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         cfg_saved = loaded.get("config") if isinstance(loaded, dict) else None
         if not isinstance(cfg_saved, dict) or not cfg_saved.get("strand_k"):
             raise ValueError("--strands needs a strands checkpoint: a dict whose 'config' has strand_k > 0")
-        model_cfg = dict(cfg_saved)
+        # published weights' config.json also names the release (name, step, tokenizer, tokens_consumed): the
+        # model is built from the config's KotodamaModelConfig fields, and the strict weight load below checks it
+        fields = {f.name for f in dataclass_fields(KotodamaModelConfig)}
+        model_cfg = {key: value for key, value in cfg_saved.items() if key in fields}
+        ignored = sorted(set(cfg_saved) - fields)
+        if ignored:
+            logger.info("Strands checkpoint config: keys outside KotodamaModelConfig, left out of the model: %s", ignored)
     else:
         model_cfg = model_config_for(model_size)
         if model_cfg is None:
