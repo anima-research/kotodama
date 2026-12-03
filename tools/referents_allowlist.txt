@@ -62,7 +62,7 @@ https?://[^\s`'"<>)\]]+
 # HTTP routes of the OpenAI-compatible server and the gateway. A route is an address a
 # client calls, not a file: `/v1/completions` names an endpoint kotodama.serve.server
 # serves, and the docstrings that list routes are the API reference.
-(?<![\w.])/(?:v1/(?:chat/)?(?:completions|models)|generate|logprobs|score_tokens|info|health)\b
+(?<![\w.])/(?:v1/(?:chat/)?(?:completions|models)|generate|logprobs|score_tokens|info|health|strands/(?:generate|score|info))\b
 
 # Scratch locations every Linux machine has. Checkpoint staging writes to /dev/shm and
 # usage examples write to /tmp; the path is where the operator's own run lands, which
