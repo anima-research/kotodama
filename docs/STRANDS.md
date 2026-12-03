@@ -34,7 +34,46 @@ A batch without `strand_ticks` runs as a plain model: one stream, no selves, no 
 | private deltas | rank 96 on o, gate, up and down |
 | parameters | 522M shared, 104M private deltas, 25M links, 1M merge (with four selves) |
 
-## Running it
+## Serving it
+
+The server is the main way to run a strands model:
+
+```
+python -m kotodama.serve.server --strands --checkpoint hf:LuxiaSL/kotodama-strands-500m [--port 2222]
+```
+
+`--strands` reads the model's shape from the checkpoint's own config (no `--model_size`). The decoding is cached and
+runs each step as a CUDA graph (`src/kotodama/model/strand_decode.py`). Its tests check it token for token against
+the uncached strand forward. The server answers three routes (`src/kotodama/serve/strands_api.py`):
+
+| route | what it does |
+|---|---|
+| `GET /strands/info` | the model's selves (`strand_k`), band, link layers, merge layer and the modes it serves |
+| `POST /strands/generate` | a continuation by every self at once (`mode: "rows"`) or by the merged voice (`mode: "merged"`) |
+| `POST /strands/score` | each self's log-probability of each of a list of candidate continuations |
+
+A request names a **trunk**, the shared text every self holds. In rows mode, `row_prefix` adds one text per self before
+it speaks. The selves then write at the same time and hear one another as they go (the link's tick rule). Merged mode
+returns the text with the merge's weights at every token (`merge_w`), the self with the largest weight (`lead`), and
+each self's mean share (`shares`).
+
+```
+curl -s localhost:2222/strands/generate -H 'content-type: application/json' \
+  -d '{"trunk": "The old lighthouse keeper", "mode": "merged", "max_new_tokens": 60}'
+```
+
+Each request can also set the switches from [Switches for experiments](#switches-for-experiments):
+- `cut` (links off);
+- `delta_off` (private deltas off);
+- `hear` (a K × K reader × source mask);
+- `present` (the selves merged);
+- `mix` (the voice dial, K weights; or `"confidence"`, which weights each self by how sure it is on its own, ∝ exp(−H)
+  of its links-cut next-token entropy).
+
+Sampling takes `temperature`, `top_p`, `seed`, `stop` and `max_new_tokens`. With `"stream": true`, the route sends
+server-sent events, one per step.
+
+## A quick look from a script
 
 ```
 tools/run_py.sh -m scripts.eval.strands_example --model hf:LuxiaSL/kotodama-strands-500m

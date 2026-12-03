@@ -21,8 +21,9 @@ The released model is
 [kotodama-strands-500m](https://huggingface.co/LuxiaSL/kotodama-strands-500m): a
 500M base model whose middle layers split into several **selves**. The selves share
 every weight except a small private part each, read one another through **links**,
-and can be questioned one at a time or merged into one voice. Its code, its shape and
-its published revisions are described in [docs/STRANDS.md](docs/STRANDS.md).
+and can be questioned one at a time or merged into one voice. The server runs it
+(`python -m kotodama.serve.server --strands`); its code, its shape, its API and its
+published revisions are described in [docs/STRANDS.md](docs/STRANDS.md).
 
 ## Architecture
 
