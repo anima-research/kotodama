@@ -55,6 +55,19 @@ class StepOutput:
     merge_w: Optional[torch.Tensor]
 
 
+def _hand_mix(mix: torch.Tensor, present: Optional[list[int]]) -> torch.Tensor:
+    """(B, n, K) hand weights -> merge weights, float32: zero outside ``present``, normalised to sum 1."""
+    w = mix.float().clamp_min(0.0)
+    if present is not None:
+        keep = torch.zeros(w.shape[-1], device=w.device)
+        keep[present] = 1.0
+        w = w * keep
+    total = w.sum(-1, keepdim=True)
+    if bool((total <= 0).any()):
+        raise ValueError("merge_mix needs a positive weight on a present strand at every position")
+    return w / total
+
+
 def advance_mask(next_tick: torch.Tensor, next_col: torch.Tensor, active: torch.Tensor, k: int,
                  coupled: bool) -> torch.Tensor:
     """(B*K,) bool: the rows that may feed their next token now. ``next_tick`` / ``next_col``: each row's next token;
@@ -155,10 +168,12 @@ class StrandDecoder:
 
     @torch.no_grad()
     def feed(self, ids: torch.Tensor, ticks: Optional[torch.Tensor] = None,
-             valid: Optional[torch.Tensor] = None) -> StepOutput:
+             valid: Optional[torch.Tensor] = None, merge_mix: Optional[torch.Tensor] = None) -> StepOutput:
         """The next ``n`` slots of every row: ``ids`` (B*K, n) long, ``ticks`` (B*K, n) long (default 0), ``valid``
         (B*K, n) bool (default all; an invalid slot is a row that does not advance there). In merged mode every
-        episode's rows must hold the same slots."""
+        episode's rows must hold the same slots, and ``merge_mix`` (B, n, K), non-negative, sets the merge weights of
+        each new position by hand (normalised over the strands, zero outside ``strand_merge.present``) in place of
+        the merge's own (a per-position ``strand_merge.mix``)."""
         model, cfg, k = self.model, self.cfg, self.k
         if ids.dim() != 2 or ids.shape[0] != self.n_rows:
             raise ValueError(f"ids must be ({self.n_rows}, n), got {tuple(ids.shape)}")
@@ -166,6 +181,8 @@ class StrandDecoder:
         dev = ids.device
         ticks = torch.zeros_like(ids) if ticks is None else ticks.to(dev)
         valid = torch.ones_like(ids, dtype=torch.bool) if valid is None else valid.to(dev)
+        if merge_mix is not None and (self.mode != "merged" or merge_mix.shape != (self.b, n, k)):
+            raise ValueError(f"merge_mix must be ({self.b}, {n}, {k}) in merged mode")
         if self.mode == "merged":
             for t in (ids, ticks, valid):
                 g = t.view(self.b, k, n)
@@ -183,7 +200,7 @@ class StrandDecoder:
         for lin in deltas:
             lin.strand_active = not model.strand_delta_off
         try:
-            out = self._forward(ids, cols, ticks, valid)
+            out = self._forward(ids, cols, ticks, valid, merge_mix)
         finally:
             for lin, a in zip(deltas, saved):
                 lin.strand_active = a
@@ -191,8 +208,8 @@ class StrandDecoder:
         self.next_col = self.next_col + valid.long().sum(1)
         return out
 
-    def _forward(self, ids: torch.Tensor, cols: torch.Tensor, ticks: torch.Tensor,
-                 valid: torch.Tensor) -> StepOutput:
+    def _forward(self, ids: torch.Tensor, cols: torch.Tensor, ticks: torch.Tensor, valid: torch.Tensor,
+                 merge_mix: Optional[torch.Tensor] = None) -> StepOutput:
         model, cfg, k = self.model, self.cfg, self.k
         x = model.embed_tokens(ids)
         if not cfg.strand_band_start:
@@ -224,7 +241,10 @@ class StrandDecoder:
         for block_start, block_end in model._attn_res_block_ranges:
             if self.merge_at and block_start == self.merge_at:
                 state = stack.sum(0) + partial if committed else partial
-                _, merge_w = model.strand_merge(state)
+                if merge_mix is None:
+                    _, merge_w = model.strand_merge(state)
+                else:
+                    merge_w = _hand_mix(merge_mix, model.strand_merge._present(None))
                 committed = [model.strand_merge.combine(merge_w, c) for c in committed]
                 partial = model.strand_merge.combine(merge_w, partial)
                 stack = torch.stack(committed, 0) if committed else None

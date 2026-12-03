@@ -101,6 +101,7 @@ DDV1_BOUNDARIES = list(presets.DDV1)
 DD3B_BOUNDARIES = list(presets.DD3B)
 
 from kotodama.serve import compile_cache  # noqa: E402
+from kotodama.serve.strands_api import router as _strands_router  # noqa: E402
 from kotodama.serve.steering import (  # noqa: E402
     STEER_DEFAULT_ALPHA,
     act_injection_to_plan,
@@ -402,7 +403,7 @@ def _load_checkpoint(checkpoint_path: Path | str) -> Any:
     return ckpt.load(checkpoint_path)
 
 
-def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", model_size: str = "3b", engine: str = "fast", prefix_cache: bool = False, warmup_sdpa: bool = False, steer_npz: str | None = None, max_seq_len: int | None = None, multi_rows: tuple[int, ...] = (), xbatch_rows: tuple[int, ...] = (), xbatch_refill: bool = False, prefix_pool_tokens: int = 0, prefix_pool_block: int = 16, cascade_attn: bool = False, cascade_groups: int = 0, cascade_tail_tokens: int = 1024, levers: int = 0, seeded_rows: bool = False, compile_store: str | None = None, compile_mode: str = "max-autotune", warm_truncated: bool = True, regional: bool = False, autotune_min_rows: int = 0, emulate_casts: bool = False, prefill_buckets: tuple[int, ...] = (), adapter: str | None = None) -> tuple[KotodamaModel, AutoTokenizer]:
+def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", model_size: str = "3b", engine: str = "fast", prefix_cache: bool = False, warmup_sdpa: bool = False, steer_npz: str | None = None, max_seq_len: int | None = None, multi_rows: tuple[int, ...] = (), xbatch_rows: tuple[int, ...] = (), xbatch_refill: bool = False, prefix_pool_tokens: int = 0, prefix_pool_block: int = 16, cascade_attn: bool = False, cascade_groups: int = 0, cascade_tail_tokens: int = 1024, levers: int = 0, seeded_rows: bool = False, compile_store: str | None = None, compile_mode: str = "max-autotune", warm_truncated: bool = True, regional: bool = False, autotune_min_rows: int = 0, emulate_casts: bool = False, prefill_buckets: tuple[int, ...] = (), adapter: str | None = None, strands: bool = False) -> tuple[KotodamaModel, AutoTokenizer]:
     global _device, _serve_mode, _stop_token_ids, _engine, _prefix_cache, _max_seq_len, _multi, _xbatch, _prefix_pool
     global _row_token_cap, _cascade_info, _levers, _seeded_rows, _compile_mode, _warm_truncated, _regional
     global _compile_store_state, _autotune_min_rows
@@ -427,22 +428,31 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         _device = torch.device("cpu")
     logger.info("Device: %s", _device)
 
-    model_cfg = model_config_for(model_size)
-    if model_cfg is None:
-        raise ValueError(f"Unknown model_size {model_size!r}; choose from {sorted(MODEL_CONFIGS)}")
-    # Serve non-AttnRes checkpoints (e.g. proxy ablation arms) without
-    # editing MODEL_CONFIGS — override via --attn_res off /
-    # --attn_res_boundaries "0,3,7,12,21,25".
-    model_cfg = dict(model_cfg)
-    if _attn_res_override == "off":
-        model_cfg["attn_res"] = False
-    elif _attn_res_override == "on":
-        model_cfg["attn_res"] = True
-    if _attn_res_boundaries_override:
-        model_cfg["attn_res_boundaries"] = [
-            int(x) for x in _attn_res_boundaries_override.split(",")]
-    if _rope_fp32_override:
-        model_cfg["rope_fp32"] = True
+    loaded = None
+    if strands:
+        # A strands checkpoint carries its own config (the strand_* fields); no size preset describes it.
+        loaded = _load_checkpoint(checkpoint_path)
+        cfg_saved = loaded.get("config") if isinstance(loaded, dict) else None
+        if not isinstance(cfg_saved, dict) or not cfg_saved.get("strand_k"):
+            raise ValueError("--strands needs a strands checkpoint: a dict whose 'config' has strand_k > 0")
+        model_cfg = dict(cfg_saved)
+    else:
+        model_cfg = model_config_for(model_size)
+        if model_cfg is None:
+            raise ValueError(f"Unknown model_size {model_size!r}; choose from {sorted(MODEL_CONFIGS)}")
+        # Serve non-AttnRes checkpoints (e.g. proxy ablation arms) without
+        # editing MODEL_CONFIGS — override via --attn_res off /
+        # --attn_res_boundaries "0,3,7,12,21,25".
+        model_cfg = dict(model_cfg)
+        if _attn_res_override == "off":
+            model_cfg["attn_res"] = False
+        elif _attn_res_override == "on":
+            model_cfg["attn_res"] = True
+        if _attn_res_boundaries_override:
+            model_cfg["attn_res_boundaries"] = [
+                int(x) for x in _attn_res_boundaries_override.split(",")]
+        if _rope_fp32_override:
+            model_cfg["rope_fp32"] = True
     config = KotodamaModelConfig(**model_cfg)
     _max_seq_len = config.max_position_embeddings if max_seq_len is None else max_seq_len
     if not 16 <= _max_seq_len <= config.max_position_embeddings:
@@ -458,8 +468,9 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
     if not ckpt.is_hf_ref(ckpt_path) and not Path(ckpt_path).exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
 
-    logger.info("Loading checkpoint: %s", ckpt_path)
-    loaded = _load_checkpoint(ckpt_path)
+    if loaded is None:
+        logger.info("Loading checkpoint: %s", ckpt_path)
+        loaded = _load_checkpoint(ckpt_path)
 
     state_dict = loaded.get("model", loaded)
     if "attn_res_energy_U" in state_dict and config.attn_res_energy_steps == 0:
@@ -492,7 +503,8 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         model = model.bfloat16()
 
     use_engine = (engine == "fast" and _device.type == "cuda" and _ENGINE_AVAILABLE and config.attn_res
-                  and config.attn_res_energy_steps == 0)   # the fast engine's routing is the one-softmax router
+                  and config.attn_res_energy_steps == 0    # the fast engine's routing is the one-softmax router
+                  and not strands)                         # strands decode on kotodama.model.strand_decode
     if engine == "fast" and not use_engine:
         logger.warning("--engine fast requested but unavailable (cuda=%s, import=%s, attn_res=%s) — using reference path",
                        _device.type == "cuda", _ENGINE_AVAILABLE, config.attn_res)
@@ -1705,6 +1717,7 @@ def _record_startup() -> None:
     else:
         logger.info("startup: ready after %.0fs (budget %.0fs; %s)", seconds, _startup_budget_s_arg, _startup_info)
 _adapter_arg: str | None = None  # CLI --adapter: a LoRA adapter directory merged into the weights at load
+_strands_arg = False  # CLI --strands: the checkpoint is a strands model (kotodama.serve.strands_api)
 
 
 @asynccontextmanager
@@ -1740,7 +1753,14 @@ async def lifespan(app: FastAPI):
         autotune_min_rows=_autotune_min_rows_arg,
         emulate_casts=_emulate_casts_arg,
         adapter=_adapter_arg,
+        strands=_strands_arg,
     )
+    if _strands_arg:
+        from kotodama.serve import strands_api
+
+        strands_api.attach(_model, _tokenizer, _device, _generate_executor, _max_seq_len)
+        logger.info("Serving strands: K=%d, /strands/generate, /strands/score, /strands/info",
+                    _model.config.strand_k)
     sign_task = _start_signing()
     _open_request_log()
     _open_kv_sessions()
@@ -1995,6 +2015,7 @@ def _model_name() -> str:
 
 
 app = FastAPI(title="kotodama", lifespan=lifespan)
+app.include_router(_strands_router)   # answers 404 unless the server was started with --strands
 app.add_middleware(_RequestLogMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -3549,6 +3570,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "load; the served model id gains +<directory name, less any .adapter suffix> and /info "
                              "reports its rank, alpha, modules and digest. Steering calibrated on the base model "
                              "(--steer-npz, 'injection' requests) is refused with it")
+    parser.add_argument("--strands", action=argparse.BooleanOptionalAction, default=False,
+                        help="The checkpoint is a strands model (K selves over one trunk; its own saved config, not "
+                             "--model_size): serves /strands/generate, /strands/score and /strands/info "
+                             "(kotodama.serve.strands_api) on the reference path; the fast engine is off")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=2222)
     parser.add_argument("--profile", default=None,
@@ -3580,6 +3605,9 @@ if __name__ == "__main__":
     _attn_res_boundaries_override = args.attn_res_boundaries
     _rope_fp32_override = args.rope_fp32
     _engine_arg = args.engine
+    _strands_arg = args.strands
+    if _strands_arg and _engine_arg == "fast":
+        _engine_arg = "reference"   # strands decode on kotodama.model.strand_decode, not the static engine
     _max_seq_len_arg = args.max_seq_len
     _prefix_cache_arg = args.prefix_cache
     _warmup_sdpa_arg = args.warmup_sdpa

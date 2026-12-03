@@ -241,3 +241,26 @@ def test_refusals() -> None:
     ids, ticks = _episode()
     with pytest.raises(ValueError, match="same slots"):
         dec.feed(ids, ticks)
+
+
+def test_merge_mix_per_position_equals_a_fixed_mix_when_constant() -> None:
+    """A hand mix given per position (the decoder's merge_mix), constant over positions, is the forward with that
+    fixed strand_merge.mix; zero outside present and normalised."""
+    m = _model()
+    ids, ticks = _same_rows(*_episode())
+    m.strand_merge.mix = [0.5, 0.0, 1.5]
+    ref = _reference(m, ids, ticks, merged=True)
+    m.strand_merge.mix = None
+    dec = StrandDecoder(m, 1, "merged")
+    hs, ws = [], []
+    for s, n in ((0, 6), (6, 1), (7, T - 7)):
+        mix = torch.tensor([1.0, 0.0, 3.0], dtype=torch.float64).expand(1, n, K)
+        out = dec.feed(ids[:, s:s + n], ticks[:, s:s + n], merge_mix=mix)
+        hs.append(out.hidden); ws.append(out.merge_w)
+    assert (torch.cat(hs, 1) - ref["hidden"]).abs().max().item() < TOL
+    assert (torch.cat(ws, 1) - ref["merge_w"]).abs().max().item() < 1e-6
+    m.strand_merge.present = [0, 1]
+    with pytest.raises(ValueError, match="positive weight"):
+        StrandDecoder(m, 1, "merged").feed(ids, ticks, merge_mix=torch.tensor([0.0, 0.0, 1.0]).expand(1, T, K))
+    with pytest.raises(ValueError, match="merged mode"):
+        StrandDecoder(m, 1, "rows").feed(ids, ticks, merge_mix=torch.ones(1, T, K))
