@@ -237,3 +237,15 @@ def test_bad_requests_are_400_and_no_model_is_404(served) -> None:
     assert info["strand_k"] == K and info["modes"] == ["rows", "merged"]
     strands_api.detach()
     assert client.get("/strands/info").status_code == 404
+
+
+def test_pooled_decoders_are_reused_without_changing_results_and_the_pool_stays_bounded(served) -> None:
+    _, client = served
+    body = {"trunk": "Q: why?", "row_prefix": ["A:", "Bee:", ""], "max_new_tokens": 5, "temperature": 0.0}
+    first = client.post("/strands/generate", json=body).json()
+    again = client.post("/strands/generate", json=body).json()
+    assert [r["token_ids"] for r in first["rows"]] == [r["token_ids"] for r in again["rows"]]
+    for j in range(6):
+        hear = [[0.0 if (r == s or (r + s + j) % 2) else 1.0 for s in range(K)] for r in range(K)]
+        assert client.post("/strands/generate", json={**body, "hear": hear}).status_code == 200
+    assert len(strands_api._state.pool) <= strands_api.POOL_SIZE

@@ -264,3 +264,59 @@ def test_merge_mix_per_position_equals_a_fixed_mix_when_constant() -> None:
         StrandDecoder(m, 1, "merged").feed(ids, ticks, merge_mix=torch.tensor([0.0, 0.0, 1.0]).expand(1, T, K))
     with pytest.raises(ValueError, match="merged mode"):
         StrandDecoder(m, 1, "rows").feed(ids, ticks, merge_mix=torch.ones(1, T, K))
+
+
+def test_reset_empties_the_decoder_for_the_next_episode() -> None:
+    m = _model()
+    ids, ticks = _episode(tick_kind="rounds")
+    dec = StrandDecoder(m, 1, "rows", capacity=T)
+    first, _ = _feed_chunks(dec, ids, ticks, CHUNKINGS["mixed"])
+    dec.reset()
+    ids2, ticks2 = _episode(seed=5, tick_kind="rounds")
+    again, _ = _feed_chunks(dec, ids2, ticks2, CHUNKINGS["tokens"])
+    fresh, _ = _feed_chunks(StrandDecoder(m, 1, "rows", capacity=T), ids2, ticks2, CHUNKINGS["tokens"])
+    assert torch.equal(again, fresh) and not torch.equal(first, again)
+
+
+def test_step_off_cuda_is_feed() -> None:
+    m = _model()
+    ids, ticks = _episode(tick_kind="rounds")
+    a, b = StrandDecoder(m, 1, "rows"), StrandDecoder(m, 1, "rows")
+    a.feed(ids[:, :5], ticks[:, :5]); b.feed(ids[:, :5], ticks[:, :5])
+    for j in range(5, T):
+        assert torch.equal(a.step(ids[:, j:j + 1], ticks[:, j:j + 1]).hidden,
+                           b.feed(ids[:, j:j + 1], ticks[:, j:j + 1]).hidden)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a GPU")
+@pytest.mark.parametrize("arm", ["rows_live", "rows_cut", "rows_hear", "merged", "merged_mix"])
+def test_cuda_graph_steps_equal_eager_steps_and_survive_reset(arm: str) -> None:
+    """Graph replays compute what eager feeds compute (same kernels, same buffers), across a reset and a second
+    episode on the same graph."""
+    m = _model().float().cuda()
+    if arm == "rows_cut":
+        m.strand_cut = True
+    if arm == "rows_hear":
+        hear = torch.ones(K, K, device="cuda")
+        hear[0, 1] = 0.0
+        m.strand_hear = hear
+    merged = arm.startswith("merged")
+    mode = "merged" if merged else "rows"
+    graph_dec = StrandDecoder(m, 1, mode, capacity=T + 2)
+    for seed in (1, 7):
+        ids, ticks = _episode(seed=seed, tick_kind="zero" if merged else "rounds")
+        if merged:
+            ids, ticks = _same_rows(ids, ticks)
+        ids, ticks = ids.cuda(), ticks.cuda()
+        eager = StrandDecoder(m, 1, mode, capacity=T + 2)
+        graph_dec.reset()
+        for dec in (eager, graph_dec):
+            dec.feed(ids[:, :5], ticks[:, :5])
+        for j in range(5, T):
+            mix = torch.rand(1, 1, K, device="cuda") + 0.1 if arm == "merged_mix" else None
+            e = eager.feed(ids[:, j:j + 1], ticks[:, j:j + 1], merge_mix=mix)
+            g = graph_dec.step(ids[:, j:j + 1], ticks[:, j:j + 1], merge_mix=mix)
+            assert (g.hidden - e.hidden).abs().max().item() < 1e-5
+            if merged:
+                assert (g.merge_w - e.merge_w).abs().max().item() < 1e-6
+    assert graph_dec._graph is not None

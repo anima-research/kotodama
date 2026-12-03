@@ -64,15 +64,14 @@ class StepOutput:
     merge_w: Optional[torch.Tensor]
 
 
-def _hand_mix(mix: torch.Tensor, present: Optional[list[int]]) -> torch.Tensor:
-    """(B, n, K) hand weights -> merge weights, float32: zero outside ``present``, normalised to sum 1."""
+def _hand_mix(mix: torch.Tensor, keep: Optional[torch.Tensor], check: bool = True) -> torch.Tensor:
+    """(B, n, K) hand weights -> merge weights, float32: zero where ``keep`` (K,) is 0 (strands outside
+    ``strand_merge.present``), normalised to sum 1. ``check=False`` skips the host-side check (inside a CUDA graph)."""
     w = mix.float().clamp_min(0.0)
-    if present is not None:
-        keep = torch.zeros(w.shape[-1], device=w.device)
-        keep[present] = 1.0
+    if keep is not None:
         w = w * keep
     total = w.sum(-1, keepdim=True)
-    if bool((total <= 0).any()):
+    if check and bool((total <= 0).any()):
         raise ValueError("merge_mix needs a positive weight on a present strand at every position")
     return w / total
 
@@ -98,7 +97,14 @@ class StrandDecoder:
     """Incremental strand forward over a fixed batch of ``n_episodes`` episodes (see the module docstring).
 
     ``feed(ids, ticks, valid)`` takes the next ``n`` slots of every row ((B*K, n) each) and returns the new slots'
-    hidden states (and merge weights in merged mode). Logits are ``hidden @ model.get_lm_head_weight().T``."""
+    hidden states (and merge weights in merged mode). Logits are ``hidden @ model.get_lm_head_weight().T``.
+
+    ``step(ids, ticks, valid)`` feeds one slot. On CUDA it runs as a CUDA graph, captured at the first step after a
+    prefill: every attention reads the whole preallocated capacity under its mask, and every write goes to a slot
+    index held on the device, so the step's shapes never change and it makes no host round trip. ``reset()`` empties
+    the decoder and keeps its buffers and graph, for the next request with the same switches. Switches that index by
+    a Python list on the device (a ``present`` subset, a fixed ``strand_merge.mix``, a link's ``value_off`` /
+    ``value_mask``) and a hearing mask held off the device run eagerly instead."""
 
     def __init__(self, model: KotodamaModel, n_episodes: int, mode: str = "rows", capacity: int = 256) -> None:
         cfg = model.config
@@ -130,12 +136,21 @@ class StrandDecoder:
         self.kv: list[Optional[tuple[torch.Tensor, torch.Tensor]]] = [None] * cfg.num_layers
         self.link_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._initial_capacity = max(1, capacity)
+        self._slots: Optional[torch.Tensor] = None     # (n,) the slots the current forward writes
+        self._keep: Optional[torch.Tensor] = None      # (K,) the merge's present strands as 0/1, None = all
+        self._graph: Optional[torch.cuda.CUDAGraph] = None
+        self._g: dict[str, torch.Tensor] = {}          # the graph's static inputs and outputs
+        self._g_out: Optional[StepOutput] = None
+        self._capturing = False
 
     # ── storage ───────────────────────────────────────────────────────────────
 
     def _reserve(self, need: int, device: torch.device) -> None:
         if need <= self.capacity:
             return
+        if self._graph is not None:
+            raise ValueError(f"capacity {self.capacity} is full and a CUDA graph holds the buffers: build the decoder "
+                             f"with a larger capacity")
         cap = max(need, self._initial_capacity, 2 * self.capacity)
 
         def grow(t: torch.Tensor, fill: int | bool) -> torch.Tensor:
@@ -160,7 +175,8 @@ class StrandDecoder:
 
     def _write(self, store: Optional[tuple[torch.Tensor, torch.Tensor]], k_new: torch.Tensor,
                v_new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Write (rows, H, n, Dh) keys and values into slots [length, length + n) of a (rows, H, cap, Dh) store."""
+        """Write (rows, H, n, Dh) keys and values into the current slots (``_slots``) of a (rows, H, cap, Dh)
+        store."""
         if store is None or store[0].dtype != k_new.dtype:
             shape = (k_new.shape[0], k_new.shape[1], self.capacity, k_new.shape[3])
             old = store
@@ -168,9 +184,8 @@ class StrandDecoder:
             if old is not None:
                 store[0][:, :, : self.length] = old[0][:, :, : self.length].to(k_new.dtype)
                 store[1][:, :, : self.length] = old[1][:, :, : self.length].to(v_new.dtype)
-        s, n = self.length, k_new.shape[2]
-        store[0][:, :, s:s + n] = k_new
-        store[1][:, :, s:s + n] = v_new
+        store[0].index_copy_(2, self._slots, k_new.to(store[0].dtype))
+        store[1].index_copy_(2, self._slots, v_new.to(store[1].dtype))
         return store
 
     # ── one step ──────────────────────────────────────────────────────────────
@@ -201,8 +216,11 @@ class StrandDecoder:
         cols = self.next_col[:, None] + valid.long().cumsum(1) - 1
         cols = torch.where(valid, cols, torch.full_like(cols, -1))
         ticks = torch.where(valid, ticks, torch.full_like(ticks, PAD_TICK))
-        s0 = self.length
-        self.col[:, s0:s0 + n], self.tick[:, s0:s0 + n], self.valid[:, s0:s0 + n] = cols, ticks, valid
+        self._slots = torch.arange(self.length, self.length + n, device=dev)
+        self.col.index_copy_(1, self._slots, cols)
+        self.tick.index_copy_(1, self._slots, ticks)
+        self.valid.index_copy_(1, self._slots, valid)
+        self._keep = self._present_keep(dev)
 
         deltas = getattr(model, "_strand_delta_linears", [])
         saved = [lin.strand_active for lin in deltas]
@@ -214,8 +232,123 @@ class StrandDecoder:
             for lin, a in zip(deltas, saved):
                 lin.strand_active = a
         self.length += n
-        self.next_col = self.next_col + valid.long().sum(1)
+        self.next_col.add_(valid.long().sum(1))
+        if "pos" in self._g:
+            self._g["pos"].fill_(self.length)
         return out
+
+    def _present_keep(self, dev: torch.device) -> Optional[torch.Tensor]:
+        merge = getattr(self.model, "strand_merge", None)
+        present = None if (merge is None or not self.merge_at) else merge._present(None)
+        if present is None:
+            return None
+        keep = torch.zeros(self.k, device=dev)
+        keep[present] = 1.0
+        return keep
+
+    # ── single-slot steps as a CUDA graph ─────────────────────────────────────
+
+    def _graph_ok(self, dev: torch.device) -> bool:
+        model = self.model
+        merge = getattr(model, "strand_merge", None)
+        hear = model.strand_hear
+        return (dev.type == "cuda" and self.length > 0
+                and (not self.merge_at or (merge.present is None and merge.mix is None))
+                and (hear is None or hear.device == dev)
+                and not any(link.value_off or link.value_mask is not None for link in model.strand_links.values()))
+
+    def _static_step(self) -> StepOutput:
+        """One slot from the static inputs in ``_g``; all state moves on the device (no host round trip)."""
+        g = self._g
+        valid = g["valid"]
+        cols = torch.where(valid, self.next_col[:, None], torch.full_like(g["ids"], -1))
+        ticks = torch.where(valid, g["ticks"], torch.full_like(g["ticks"], PAD_TICK))
+        self._slots = g["pos"]
+        self.col.index_copy_(1, g["pos"], cols)
+        self.tick.index_copy_(1, g["pos"], ticks)
+        self.valid.index_copy_(1, g["pos"], valid)
+        out = self._forward(g["ids"], cols, ticks, valid, g.get("mix"))
+        self.next_col.add_(valid[:, 0].long())
+        g["pos"].add_(1)
+        return out
+
+    def _capture(self, merged_mix: bool) -> None:
+        dev = self.col.device
+        n = self.n_rows
+        self._g = {"ids": torch.zeros(n, 1, dtype=torch.long, device=dev),
+                   "ticks": torch.zeros(n, 1, dtype=torch.long, device=dev),
+                   "valid": torch.zeros(n, 1, dtype=torch.bool, device=dev),
+                   "pos": torch.full((1,), self.length, dtype=torch.long, device=dev)}
+        if merged_mix:
+            self._g["mix"] = torch.ones(self.b, 1, self.k, device=dev)
+        self._keep = None
+        self._capturing = True
+        try:
+            # warm-up on a side stream with every slot invalid: it writes one invalid slot and moves nothing else
+            side = torch.cuda.Stream(dev)
+            side.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    self._static_step()
+                    self._g["pos"].fill_(self.length)
+            torch.cuda.current_stream(dev).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._g_out = self._static_step()
+            self._g["pos"].fill_(self.length)
+            self._graph = graph
+        finally:
+            self._capturing = False
+
+    @torch.no_grad()
+    def step(self, ids: torch.Tensor, ticks: Optional[torch.Tensor] = None, valid: Optional[torch.Tensor] = None,
+             merge_mix: Optional[torch.Tensor] = None) -> StepOutput:
+        """One slot of every row: (B*K, 1) inputs as for :meth:`feed`. On CUDA after a prefill, a CUDA graph replay
+        (captured at the first call; later calls must keep the same switches and the same use of ``merge_mix``);
+        elsewhere, :meth:`feed`. In merged mode the rows must agree (not checked on the graph path)."""
+        if ids.shape != (self.n_rows, 1):
+            raise ValueError(f"step takes ({self.n_rows}, 1) ids, got {tuple(ids.shape)}")
+        dev = ids.device
+        if not self._graph_ok(dev):
+            return self.feed(ids, ticks, valid, merge_mix)
+        if merge_mix is not None and (self.mode != "merged" or merge_mix.shape != (self.b, 1, self.k)):
+            raise ValueError(f"merge_mix must be ({self.b}, 1, {self.k}) in merged mode")
+        if self.length + 1 > self.capacity:
+            raise ValueError(f"capacity {self.capacity} is full")
+        deltas = getattr(self.model, "_strand_delta_linears", [])
+        saved = [lin.strand_active for lin in deltas]
+        for lin in deltas:
+            lin.strand_active = not self.model.strand_delta_off
+        try:
+            if self._graph is None:
+                self._capture(merge_mix is not None)
+            elif ("mix" in self._g) != (merge_mix is not None):
+                raise ValueError("this decoder's graph was captured with" + ("" if "mix" in self._g else "out") +
+                                 " merge_mix; keep to it")
+            g = self._g
+            g["ids"].copy_(ids)
+            g["ticks"].copy_(torch.zeros_like(ids) if ticks is None else ticks)
+            g["valid"].copy_(torch.ones_like(ids, dtype=torch.bool) if valid is None else valid)
+            if merge_mix is not None:
+                g["mix"].copy_(merge_mix)
+            self._graph.replay()
+        finally:
+            for lin, a in zip(deltas, saved):
+                lin.strand_active = a
+        self.length += 1
+        out = self._g_out
+        return StepOutput(hidden=out.hidden.clone(), merge_w=None if out.merge_w is None else out.merge_w.clone())
+
+    def reset(self) -> None:
+        """Empty the decoder (every slot invalid, every row at column 0) and keep its buffers and graph."""
+        self.length = 0
+        if self.capacity:
+            self.col.fill_(-1)
+            self.tick.fill_(PAD_TICK)
+            self.valid.fill_(False)
+            self.next_col.zero_()
+        if "pos" in self._g:
+            self._g["pos"].fill_(0)
 
     def _forward(self, ids: torch.Tensor, cols: torch.Tensor, ticks: torch.Tensor, valid: torch.Tensor,
                  merge_mix: Optional[torch.Tensor] = None) -> StepOutput:
@@ -253,7 +386,7 @@ class StrandDecoder:
                 if merge_mix is None:
                     _, merge_w = model.strand_merge(state)
                 else:
-                    merge_w = _hand_mix(merge_mix, model.strand_merge._present(None))
+                    merge_w = _hand_mix(merge_mix, self._keep, check=self._graph is None and not self._capturing)
                 committed = [model.strand_merge.combine(merge_w, c) for c in committed]
                 partial = model.strand_merge.combine(merge_w, partial)
                 stack = torch.stack(committed, 0) if committed else None
@@ -312,14 +445,11 @@ class StrandDecoder:
         cos, sin = self.model.rope_cos[pos], self.model.rope_sin[pos]
         q, kk = apply_rope(q, cos, sin), apply_rope(kk, cos, sin)
         self.kv[i] = self._write(self.kv[i], kk, vv)
-        end = self.length + n
-        key_c, key_v = kcol[:, :end], kvalid[:, :end]
-        allow = key_v[:, None, :] & (key_c[:, None, :] <= cols[:, :, None])
-        own = torch.arange(end, device=x.device)[None, None, :] == (self.length + torch.arange(n, device=x.device))[
-            None, :, None]
+        # every slot of the capacity under the mask (unused slots are invalid): the shapes never change
+        allow = kvalid[:, None, :] & (kcol[:, None, :] <= cols[:, :, None])
+        own = torch.arange(self.capacity, device=x.device)[None, None, :] == self._slots[None, :, None]
         allow = allow | (own & ~valid[:, :, None])
-        k_all, v_all = self.kv[i][0][:, :, :end], self.kv[i][1][:, :, :end]
-        out = _sdpa(q, k_all, v_all, allow[:, None], gqa=True)
+        out = _sdpa(q, self.kv[i][0], self.kv[i][1], allow[:, None], gqa=True)
         return attn.o_proj(out.transpose(1, 2).contiguous().view(rows, n, H * Dh))
 
     # ── the joint link over the link cache ────────────────────────────────────
@@ -343,8 +473,8 @@ class StrandDecoder:
         g = torch.sigmoid((link._rms(x) * link.gate.weight[0]).sum(-1, keepdim=True) + link.gate.bias)
         v_own = (link.v(hk) * g).view(n_rows, n, H, Dh).transpose(1, 2)
         self.link_kv[i] = self._write(self.link_kv.get(i), k_own, v_own)
-        end = self.length + n
-        ck, cv = self.link_kv[i][0][:, :, :end], self.link_kv[i][1][:, :, :end]
+        end = self.capacity
+        ck, cv = self.link_kv[i]
         offs = torch.arange(1, k, device=x.device)
         reader = src
         srcs = (reader[:, None] + offs[None]) % k                                       # (rows, K-1) block -> source

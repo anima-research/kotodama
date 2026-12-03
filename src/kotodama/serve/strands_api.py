@@ -28,7 +28,8 @@ import contextlib
 import json
 import time
 from concurrent.futures import Executor
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Literal, Optional, Union
 
 import torch
@@ -78,8 +79,13 @@ class _State:
     executor: Executor
     max_len: int
     lock: asyncio.Lock
+    # decoders kept between requests (their buffers and CUDA graphs), keyed by mode and switches; oldest out first
+    pool: "OrderedDict[tuple, StrandDecoder]" = field(default_factory=OrderedDict)
+    # hearing masks as device tensors, one per distinct mask: a captured graph reads the tensor it was captured with
+    hear: dict[tuple, torch.Tensor] = field(default_factory=dict)
 
 
+POOL_SIZE = 4
 _state: Optional[_State] = None
 
 
@@ -119,8 +125,7 @@ def applied(model: KotodamaModel, req: StrandSwitches) -> Iterator[None]:
     try:
         model.strand_cut = bool(req.cut)
         model.strand_delta_off = bool(req.delta_off)
-        model.strand_hear = (None if req.hear is None else
-                             torch.tensor(req.hear, dtype=torch.float32, device=model.embed_tokens.weight.device))
+        model.strand_hear = None if req.hear is None else _hear_tensor(model, req.hear)
         if merge is not None:
             merge.present = req.present
             merge.mix = req.mix if isinstance(req.mix, list) else None
@@ -130,6 +135,31 @@ def applied(model: KotodamaModel, req: StrandSwitches) -> Iterator[None]:
         model.strand_cut, model.strand_hear, model.strand_delta_off = saved[0], saved[1], saved[2]
         if merge is not None and saved[3] is not None:
             merge.present, merge.mix = saved[3]
+
+
+def _hear_tensor(model: KotodamaModel, hear: list[list[float]]) -> torch.Tensor:
+    """One device tensor per distinct mask, kept for the server's life (a CUDA graph captured with it reads it)."""
+    key = tuple(tuple(float(x) for x in row) for row in hear)
+    cache = _state.hear if _state is not None else {}
+    if key not in cache:
+        cache[key] = torch.tensor(key, dtype=torch.float32, device=model.embed_tokens.weight.device)
+    return cache[key]
+
+
+def _decoder(st: _State, mode: str, req: StrandSwitches, role: str = "") -> StrandDecoder:
+    """A decoder for this mode and these switches, reset, from the pool (built at the server's context length)."""
+    key = (mode, role, bool(req.cut) or role == "cut", bool(req.delta_off),
+           None if req.hear is None else tuple(tuple(r) for r in req.hear),
+           None if req.present is None else tuple(sorted(req.present)),
+           req.mix if isinstance(req.mix, str) or req.mix is None else tuple(req.mix))
+    dec = st.pool.pop(key, None)
+    if dec is None:
+        dec = StrandDecoder(st.model, 1, mode, capacity=st.max_len + 8)
+        while len(st.pool) >= POOL_SIZE:
+            st.pool.popitem(last=False)
+    dec.reset()
+    st.pool[key] = dec
+    return dec
 
 
 def _autocast(device: torch.device) -> contextlib.AbstractContextManager:
@@ -226,7 +256,7 @@ def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: li
     model, dev = st.model, st.device
     k = model.config.strand_k
     t0 = time.perf_counter()
-    dec = StrandDecoder(model, 1, "rows", capacity=total + 8)
+    dec = _decoder(st, "rows", req)
     ids = torch.tensor([trunk] * k, device=dev)
     last = logits(_call(dev, dec.feed, ids, torch.full_like(ids, -1)).hidden[:, -1])
     queue = [list(p) for p in prefixes]
@@ -261,7 +291,7 @@ def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: li
                 stop_why[r] = "length"
             said.append({"row": r, "token_id": t, "text": delta})
         if bool(feed.any()):
-            out = _call(dev, dec.feed, step_ids.to(dev), torch.zeros(k, 1, dtype=torch.long, device=dev),
+            out = _call(dev, dec.step, step_ids.to(dev), torch.zeros(k, 1, dtype=torch.long, device=dev),
                         feed[:, None].to(dev))
             new = logits(out.hidden[:, 0])
             last = torch.where(feed[:, None].to(dev), new, last)
@@ -284,19 +314,20 @@ def _merged(st: _State, req: StrandGenerateRequest, trunk: list[int], logits, ge
     k = model.config.strand_k
     t0 = time.perf_counter()
     conf = req.mix == "confidence"
-    dec = StrandDecoder(model, 1, "merged", capacity=total + 8)
-    cut_dec = StrandDecoder(model, 1, "rows", capacity=total + 8) if conf else None
+    dec = _decoder(st, "merged", req)
+    cut_dec = _decoder(st, "rows", req, role="cut") if conf else None
 
     def feed(ids: torch.Tensor, ticks: torch.Tensor):
+        one = ids.shape[1] == 1                   # a decode step: the decoders' CUDA graphs; a prefill: eager
         mix = None
         if cut_dec is not None:
             live = model.strand_cut
             model.strand_cut = True
             try:
-                mix = confidence_weights(logits(_call(dev, cut_dec.feed, ids, ticks).hidden))
+                mix = confidence_weights(logits(_call(dev, cut_dec.step if one else cut_dec.feed, ids, ticks).hidden))
             finally:
                 model.strand_cut = live
-        return _call(dev, dec.feed, ids, ticks, merge_mix=mix)
+        return _call(dev, dec.step if one else dec.feed, ids, ticks, merge_mix=mix)
 
     ids = torch.tensor([trunk] * k, device=dev)
     out = feed(ids, torch.full_like(ids, -1))
