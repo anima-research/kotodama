@@ -268,3 +268,79 @@ def test_frozen_energy_sigmas_flags_a_dead_energy_path(ids):
     opt = torch.optim.AdamW([p for n, p in dead.named_parameters() if "res_energy" in n], lr=1e-3, weight_decay=0.0)
     dead(ids, labels=ids)["loss"].backward(); opt.step()
     assert len(frozen_energy_sigmas(dead)) == n_sig
+
+
+def test_negative_sigma_monotone_energy_descent_and_convergence():
+    """For strongly repulsive sigma < 0 (where undamped unit-step mirror descent oscillates
+    and increases E), damped mirror descent monotonically decreases E at every step and
+    converges to an exact stationary point on the simplex."""
+    g = torch.Generator().manual_seed(42)
+    S, N, r = 5, 12, 4
+    logits = torch.randn(S, N, generator=g, dtype=torch.float64)
+    logits[4, :4] = float("-inf")                                        # inactive sources
+    P = torch.randn(S, N, r, generator=g, dtype=torch.float64) * 1.5
+    sigma = torch.tensor([-4.0, -2.5, -1.5, -5.0], dtype=torch.float64)
+
+    # Confirm the undamped unit-step recurrence DOES diverge/oscillate (increases energy)
+    a_undamped = torch.softmax(logits, dim=0)
+    e_undamped_0 = er.energy(a_undamped, logits, P, sigma)
+    c0 = (a_undamped.unsqueeze(-1) * P).sum(0)
+    a_undamped_1 = torch.softmax(logits + (P * (sigma * c0).unsqueeze(0)).sum(-1), dim=0)
+    e_undamped_1 = er.energy(a_undamped_1, logits, P, sigma)
+    assert bool((e_undamped_1 > e_undamped_0 + 1e-3).any()), "expected undamped step to overshoot for strong sigma < 0"
+
+    # Damped mirror descent strictly decreases (never increases) energy on every token at every step
+    prev_e = e_undamped_0
+    for k in range(1, 31):
+        ak, _ = er.energy_weights(logits, P, sigma, steps=k)
+        assert torch.isfinite(ak).all()
+        assert torch.all(ak[~torch.isfinite(logits)] == 0)
+        ek = er.energy(ak, logits, P, sigma)
+        assert torch.all(ek <= prev_e + 1e-12), f"energy increased at step {k}: max delta={(ek - prev_e).max().item()}"
+        prev_e = ek
+
+    # Converges to an exact stationary point of E on the simplex
+    a_star, _ = er.energy_weights(logits, P, sigma, steps=1500)
+    grad = er.energy_grad(a_star, logits, P, sigma)
+    active = torch.isfinite(logits)
+    for t in range(N):
+        gt = grad[active[:, t], t]
+        assert (gt - gt.mean()).abs().max() < 1e-9
+
+
+def test_nonnegative_sigma_bit_identical_to_unit_step():
+    """When sigma >= 0 everywhere, energy_weights is bit-identical to undamped unit-step mirror descent."""
+    g = torch.Generator().manual_seed(99)
+    S, N, r = 5, 10, 4
+    logits = torch.randn(S, N, generator=g, dtype=torch.float32)
+    logits[4, :2] = float("-inf")
+    P = torch.randn(S, N, r, generator=g, dtype=torch.float32)
+    sigma = torch.tensor([0.0, 0.5, 2.0, 5.0], dtype=torch.float32)
+
+    a_ref = torch.softmax(logits, dim=0)
+    a0_ref = a_ref
+    for _ in range(5):
+        c = (a_ref.unsqueeze(-1) * P).sum(0)
+        a_ref = torch.softmax(logits + (P * (sigma * c).unsqueeze(0)).sum(-1), dim=0)
+
+    a_got, a0_got = er.energy_weights(logits, P, sigma, steps=5)
+    assert torch.equal(a_got, a_ref)
+    assert torch.equal(a0_got, a0_ref)
+
+
+def test_negative_sigma_autograd_finite():
+    """Gradients through damped mirror descent remain finite with sigma < 0 and -inf inactive logits."""
+    g = torch.Generator().manual_seed(7)
+    logits = torch.randn(4, 6, generator=g, dtype=torch.float32)
+    logits_in = logits.clone().requires_grad_(True)
+    # Mask one source via addition so grad on active sources stays clean
+    mask = torch.zeros(4, 6)
+    mask[3, :2] = float("-inf")
+    P = torch.randn(4, 6, 3, generator=g, dtype=torch.float32, requires_grad=True)
+    sigma = torch.tensor([-4.0, 0.5, -2.5], dtype=torch.float32, requires_grad=True)
+    a, _ = er.energy_weights(logits_in + mask, P, sigma, steps=3)
+    loss = (a * torch.arange(4, dtype=torch.float32)[:, None]).sum()
+    loss.backward()
+    assert torch.isfinite(sigma.grad).all() and sigma.grad.abs().sum() > 0
+    assert torch.isfinite(P.grad).all() and P.grad.abs().sum() > 0
+    assert torch.isfinite(logits_in.grad).all()
