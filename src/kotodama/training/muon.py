@@ -105,10 +105,47 @@ def _resolve_ns_coefficients(
     return coeffs[:num_iterations]
 
 
+def _select_ns_dtype(
+    device: torch.device,
+    ns_coefficients: Optional[str] = None,
+    compute_dtype: Optional[torch.dtype] = None,
+) -> torch.dtype:
+    """Choose a numerically safe compute dtype for Newton-Schulz iterations.
+
+    - ``polar_express`` uses aggressive initial coefficients that can overflow
+      fp16; it runs in bf16 on bf16-capable CUDA devices and fp32 otherwise.
+    - ``original`` and ``gram_ns`` use fp16 on CUDA (matching reference
+      checkpoints) and fall back to fp32 on CPU/MPS where half-precision matmul
+      is unsupported, emulated, or prone to overflow.
+    - An explicit ``compute_dtype`` is honored unless unsupported on the target
+      device (e.g. fp16 on CPU or bf16 on pre-Ampere CUDA), in which case it
+      falls back cleanly to fp32.
+    """
+    preset = ns_coefficients or "original"
+    dev_type = device.type
+
+    if compute_dtype is not None:
+        if compute_dtype == torch.float16 and dev_type == "cpu":
+            return torch.float32
+        if compute_dtype == torch.bfloat16 and dev_type == "cuda" and not torch.cuda.is_bf16_supported():
+            return torch.float32
+        return compute_dtype
+
+    if preset == "polar_express":
+        if dev_type == "cuda" and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return torch.float32
+
+    if dev_type == "cuda":
+        return torch.float16
+    return torch.float32
+
+
 def newton_schulz_orthogonalize(
     M: torch.Tensor,
     num_iterations: int = 5,
     ns_coefficients: Optional[str] = None,
+    compute_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """
     Approximate orthogonalization via Newton-Schulz iteration.
@@ -124,9 +161,13 @@ def newton_schulz_orthogonalize(
         num_iterations: Number of NS iterations
         ns_coefficients: Coefficient preset name ("original", "gram_ns",
             "polar_express"). None defaults to "original".
+        compute_dtype: Optional override for the iteration compute dtype. When
+            None, selects a device- and preset-safe dtype via
+            :func:`_select_ns_dtype` (bf16/fp32 for ``polar_express`` and
+            CPU/MPS fallback to fp32; fp16 on CUDA for ``original``/``gram_ns``).
 
     Optimizations from reference implementation (KellerJordan/Muon):
-    - fp16 iterations (after fp32 normalization) for ~2x speedup
+    - Low-precision iterations (after fp32 normalization) on CUDA
     - Tall-matrix transpose for faster convergence (NS converges
       faster when ncols >= nrows)
     """
@@ -134,10 +175,11 @@ def newton_schulz_orthogonalize(
 
     coeffs = _resolve_ns_coefficients(ns_coefficients, num_iterations)
     orig_dtype = M.dtype
-    # Normalize in fp32 BEFORE the fp16 cast: momentum entries (~1e-7..1e-5) are
+    ns_dtype = _select_ns_dtype(M.device, ns_coefficients, compute_dtype=compute_dtype)
+    # Normalize in fp32 BEFORE casting: momentum entries (~1e-7..1e-5) are
     # fp16 subnormals, and up to ~12% flush to zero if cast first.
     X = M.float()
-    X = (X / X.norm().clamp_min(1e-30)).half()
+    X = (X / X.norm().clamp_min(1e-30)).to(ns_dtype)
 
     # Transpose tall matrices: NS converges faster when ncols >= nrows
     transposed = False
@@ -160,6 +202,7 @@ def _batched_newton_schulz(
     M: torch.Tensor,
     num_iterations: int = 5,
     ns_coefficients: Optional[str] = None,
+    compute_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """
     Batched Newton-Schulz orthogonalization.
@@ -169,11 +212,12 @@ def _batched_newton_schulz(
     """
     coeffs = _resolve_ns_coefficients(ns_coefficients, num_iterations)
     orig_dtype = M.dtype
-    # Per-matrix normalization in fp32 before the fp16 cast (see
+    ns_dtype = _select_ns_dtype(M.device, ns_coefficients, compute_dtype=compute_dtype)
+    # Per-matrix normalization in fp32 before casting (see
     # newton_schulz_orthogonalize).
     X = M.float()
     norms = X.flatten(start_dim=-2).norm(dim=-1, keepdim=True).unsqueeze(-1)
-    X = (X / norms.clamp_min(1e-30)).half()
+    X = (X / norms.clamp_min(1e-30)).to(ns_dtype)
 
     # Transpose if tall
     transposed = False
@@ -285,19 +329,20 @@ def orthogonalize_sharded(
     orth = _orthogonalize_by_shape(full, num_iterations, ns_coefficients)
 
     # Scatter: to peer s, its rows of every matrix I own.
+    ret_dtype = _select_ns_dtype(device, ns_coefficients)
     back_parts: list[torch.Tensor] = []
     in2: list[int] = []
     for s in range(world):
         tot = 0
         for i in owned:
             start = sum(rows[i][:s])
-            part = orth[i][start:start + rows[i][s]].to(torch.float16).reshape(-1)
+            part = orth[i][start:start + rows[i][s]].to(ret_dtype).reshape(-1)
             back_parts.append(part)
             tot += part.numel()
         in2.append(tot)
-    send2 = torch.cat(back_parts) if back_parts else torch.empty(0, dtype=torch.float16, device=device)
+    send2 = torch.cat(back_parts) if back_parts else torch.empty(0, dtype=ret_dtype, device=device)
     out2 = [sum(rows[i][rank] * shapes[i][1] for i in range(n) if owner[i] == k) for k in range(world)]
-    recv2 = torch.empty(sum(out2), dtype=torch.float16, device=device)
+    recv2 = torch.empty(sum(out2), dtype=ret_dtype, device=device)
     dist.all_to_all_single(recv2, send2, out2, in2, group=group)
 
     result: list[Optional[torch.Tensor]] = [None] * n

@@ -14,7 +14,13 @@ import pytest
 import torch
 
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
-from kotodama.training.muon import Muon, build_hybrid_optimizer
+from kotodama.training.muon import (
+    Muon,
+    _batched_newton_schulz,
+    _select_ns_dtype,
+    build_hybrid_optimizer,
+    newton_schulz_orthogonalize,
+)
 
 LR, WD = 0.02, 0.01
 
@@ -122,3 +128,69 @@ def test_legacy_path_unchanged_bitwise():
     o2 = Muon([p2], lr=LR, weight_decay=WD, fp32_master=False)
     _steps(o1, [p1], grads); _steps(o2, [p2], grads)
     assert torch.equal(p1, p2)
+
+
+def test_select_ns_dtype_safety_across_presets_and_devices():
+    """polar_express avoids fp16; CPU and MPS safely fall back to fp32."""
+    cpu = torch.device("cpu")
+    mps = torch.device("mps")
+    cuda = torch.device("cuda")
+
+    for preset in (None, "original", "gram_ns", "polar_express"):
+        assert _select_ns_dtype(cpu, preset) == torch.float32
+        assert _select_ns_dtype(mps, preset) == torch.float32
+
+    # Explicit fp16 on CPU falls back to fp32; explicit bf16 on CPU is honored
+    assert _select_ns_dtype(cpu, "original", compute_dtype=torch.float16) == torch.float32
+    assert _select_ns_dtype(cpu, "polar_express", compute_dtype=torch.bfloat16) == torch.bfloat16
+
+    # On CUDA: original/gram_ns keep fp16, while polar_express NEVER uses fp16
+    assert _select_ns_dtype(cuda, "original") == torch.float16
+    assert _select_ns_dtype(cuda, "gram_ns") == torch.float16
+    assert _select_ns_dtype(cuda, "polar_express") in (torch.bfloat16, torch.float32)
+
+
+@pytest.mark.parametrize("preset", ["original", "gram_ns", "polar_express"])
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+def test_newton_schulz_and_muon_cpu_bf16_stability(preset, input_dtype):
+    """Single, batched NS, and Muon.step stay finite and well-conditioned across
+    all presets (including polar_express) on CPU/bf16 and ill-conditioned inputs."""
+    torch.manual_seed(17)
+    # Mix full-rank and near-rank-1 ill-conditioned matrices
+    u = torch.randn(48, 1)
+    v = torch.randn(1, 64)
+    M_ill = (u @ v + 1e-4 * torch.randn(48, 64)).to(input_dtype)
+    out = newton_schulz_orthogonalize(M_ill, num_iterations=5, ns_coefficients=preset)
+    assert out.dtype == input_dtype
+    assert torch.isfinite(out).all()
+    svals = torch.linalg.svdvals(out.float())
+    assert svals.max().item() < 2.0
+
+    # Explicit bf16 compute_dtype for polar_express never overflows
+    if preset == "polar_express":
+        out_bf16 = newton_schulz_orthogonalize(
+            M_ill, num_iterations=5, ns_coefficients=preset, compute_dtype=torch.bfloat16
+        )
+        assert out_bf16.dtype == input_dtype
+        assert torch.isfinite(out_bf16).all()
+
+    # Batched NS matches single NS
+    batch = torch.stack([M_ill, torch.randn(48, 64).to(input_dtype)], dim=0)
+    out_b = _batched_newton_schulz(batch, num_iterations=5, ns_coefficients=preset)
+    assert out_b.dtype == input_dtype
+    assert torch.isfinite(out_b).all()
+    torch.testing.assert_close(out_b[0].float(), out.float(), atol=1e-4, rtol=1e-4)
+
+    # Full Muon optimizer step with this preset
+    p = (torch.randn(32, 48) * 0.02).to(input_dtype)
+    opt = Muon([p], lr=LR, weight_decay=WD, ns_coefficients=preset, fp32_master=(input_dtype == torch.bfloat16))
+    p.grad = (torch.randn(32, 48) * 1e-2).to(input_dtype)
+    opt.step()
+    assert torch.isfinite(p.float()).all()
+
+    # If MPS is available, verify MPS path stays finite too
+    if torch.backends.mps.is_available():
+        M_mps = M_ill.to("mps")
+        out_mps = newton_schulz_orthogonalize(M_mps, num_iterations=5, ns_coefficients=preset)
+        assert out_mps.device.type == "mps"
+        assert torch.isfinite(out_mps.cpu()).all()
