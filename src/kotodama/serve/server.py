@@ -1765,7 +1765,8 @@ async def lifespan(app: FastAPI):
     if _strands_arg:
         from kotodama.serve import strands_api
 
-        strands_api.attach(_model, _tokenizer, _device, _generate_executor, _max_seq_len)
+        strands_api.attach(_model, _tokenizer, _device, _generate_executor, _max_seq_len,
+                           default_repetition_penalty=_default_repetition_penalty)
         logger.info("Serving strands: K=%d, /strands/generate, /strands/score, /strands/info",
                     _model.config.strand_k)
     sign_task = _start_signing()

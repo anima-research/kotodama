@@ -82,7 +82,17 @@ def _logits(m, h: torch.Tensor) -> torch.Tensor:
     return h.float() @ m.get_lm_head_weight().detach().float().T
 
 
-def _ref_rows_greedy(m, trunk: list[int], prefixes: list[list[int]], n_new: int) -> list[list[int]]:
+def _penalised(logits: torch.Tensor, ids: list[int], penalty: float) -> torch.Tensor:
+    """The server's /generate law: over the unique ids, positive logits / penalty, negative * penalty."""
+    out = logits.clone()
+    if penalty != 1.0 and ids:
+        u = torch.tensor(sorted(set(ids)))
+        out[u] = torch.where(out[u] > 0, out[u] / penalty, out[u] * penalty)
+    return out
+
+
+def _ref_rows_greedy(m, trunk: list[int], prefixes: list[list[int]], n_new: int, penalty: float = 1.0,
+                     scope: str = "generated") -> list[list[int]]:
     """Greedy rows decode by recomputing the uncached forward each step, rows advancing as the server orders them."""
     rows = [list(trunk) + list(p) for p in prefixes]
     ticks = [[-1] * len(trunk) + [0] * len(p) for p in prefixes]
@@ -107,7 +117,8 @@ def _ref_rows_greedy(m, trunk: list[int], prefixes: list[list[int]], n_new: int)
             if fed[r] < len(rows[r]):          # a prefix token: feed it, nothing generated
                 fed[r] += 1
                 continue
-            t = int(_logits(m, h[r, fed[r] - 1]).argmax())
+            counted = (rows[r][:len(trunk) + len(prefixes[r])] if scope == "row" else []) + out[r]
+            t = int(_penalised(_logits(m, h[r, fed[r] - 1]), counted, penalty).argmax())
             rows[r].append(t); ticks[r].append(0); out[r].append(t); fed[r] += 1
     return out
 
@@ -249,3 +260,53 @@ def test_pooled_decoders_are_reused_without_changing_results_and_the_pool_stays_
         hear = [[0.0 if (r == s or (r + s + j) % 2) else 1.0 for s in range(K)] for r in range(K)]
         assert client.post("/strands/generate", json={**body, "hear": hear}).status_code == 200
     assert len(strands_api._state.pool) <= strands_api.POOL_SIZE
+
+
+
+@pytest.mark.parametrize("scope", ["generated", "row"])
+def test_repetition_penalty_is_the_generate_law_per_row(scope: str) -> None:
+    """strands_api.sample's penalty per row equals the server's sample_next_token on that row (greedy), and min_p
+    drops every token below min_p times the likeliest."""
+    from kotodama.serve.server import sample_next_token
+
+    g = torch.Generator().manual_seed(3)
+    logits = torch.randn(K, V, generator=g) * 3
+    prompts = [[5, 6, 7], [8], [9, 9, 10]]
+    generated = [[11, 5], [], [10, 12, 13]]
+    seen = strands_api._seen(K, V, prompts, scope, torch.device("cpu"))
+    for r, ids in enumerate(generated):
+        if ids:
+            seen[r, ids] = True
+    got = strands_api.sample(logits, 0.0, 1.0, None, 1.7, seen)
+    for r in range(K):
+        counted = (prompts[r] if scope == "row" else []) + generated[r]
+        assert int(got[r]) == sample_next_token(logits[r].clone(), 0.0, 0, 0.0, 1.7, counted)
+    probs = torch.softmax(logits, -1)
+    draws = torch.stack([strands_api.sample(logits, 1.0, 1.0, torch.Generator().manual_seed(i), min_p=0.2)
+                         for i in range(64)])
+    for r in range(K):
+        assert bool((probs[r, draws[:, r]] >= 0.2 * probs[r].max() - 1e-6).all())
+
+
+@pytest.mark.parametrize("scope", ["generated", "row"])
+def test_rows_greedy_with_a_penalty_equals_the_uncached_loop(served, scope: str) -> None:
+    m, client = served
+    body = {"trunk": "Q: why why why?", "row_prefix": ["A: I", "Bee: I", ""], "mode": "rows", "max_new_tokens": 8,
+            "temperature": 0.0, "repetition_penalty": 1.8, "penalty_scope": scope}
+    got = [row["token_ids"] for row in client.post("/strands/generate", json=body).json()["rows"]]
+    ref = _ref_rows_greedy(m, TOK.encode(body["trunk"]), [TOK.encode(p) for p in body["row_prefix"]], 8, 1.8, scope)
+    for g_, r_ in zip(got, ref):
+        assert g_ == r_[:len(g_)] and (len(g_) == 8 or r_[len(g_)] == 0)
+    plain = [row["token_ids"] for row in client.post("/strands/generate", json={**body, "repetition_penalty": 1.0}
+                                                     ).json()["rows"]]
+    assert plain != got
+
+
+def test_a_request_without_a_penalty_takes_the_server_default(served) -> None:
+    _, client = served
+    body = {"trunk": "Q: why why why?", "mode": "merged", "max_new_tokens": 8, "temperature": 0.0}
+    strands_api._state.default_penalty = 1.8
+    default = client.post("/strands/generate", json=body).json()["token_ids"]
+    named = client.post("/strands/generate", json={**body, "repetition_penalty": 1.8}).json()["token_ids"]
+    off = client.post("/strands/generate", json={**body, "repetition_penalty": 1.0}).json()["token_ids"]
+    assert default == named and default != off

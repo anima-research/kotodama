@@ -60,6 +60,13 @@ class StrandGenerateRequest(StrandSwitches):
     max_new_tokens: int = Field(128, ge=1, le=4096)
     temperature: float = Field(0.8, ge=0.0)
     top_p: float = Field(0.9, gt=0.0, le=1.0)
+    min_p: float = Field(0.0, ge=0.0, lt=1.0, description="keep tokens at least min_p times the likeliest (0 = off)")
+    repetition_penalty: Optional[float] = Field(
+        None, ge=1.0, le=2.0, description="per row, the law of /generate (positive logits / p, negative * p) over the "
+                                          "tokens in penalty_scope; None = the server's default")
+    penalty_scope: Literal["generated", "row"] = Field(
+        "generated", description="the tokens a row's penalty counts: its own generated tokens, or ('row') its prompt "
+                                 "(the trunk and its prefix) too")
     seed: Optional[int] = None
     stop: list[str] = Field(default_factory=list, description="a row stops when its text contains one (trimmed)")
     stream: bool = False
@@ -83,19 +90,22 @@ class _State:
     pool: "OrderedDict[tuple, StrandDecoder]" = field(default_factory=OrderedDict)
     # hearing masks as device tensors, one per distinct mask: a captured graph reads the tensor it was captured with
     hear: dict[tuple, torch.Tensor] = field(default_factory=dict)
+    default_penalty: float = 1.0          # the server's repetition penalty for requests that name none
 
 
 POOL_SIZE = 4
 _state: Optional[_State] = None
 
 
-def attach(model: KotodamaModel, tokenizer: Any, device: torch.device, executor: Executor, max_len: int) -> None:
+def attach(model: KotodamaModel, tokenizer: Any, device: torch.device, executor: Executor, max_len: int,
+           default_repetition_penalty: float = 1.0) -> None:
     """Serve ``model`` (a strands model, eval mode) on this router; ``executor`` runs every model call (the server's
-    single generation thread)."""
+    single generation thread); ``default_repetition_penalty`` applies to requests that name none."""
     global _state
     if not model.config.strand_k:
         raise ValueError("strands serving needs a strands checkpoint (strand_k > 0)")
-    _state = _State(model, tokenizer, device, executor, int(max_len), asyncio.Lock())
+    _state = _State(model, tokenizer, device, executor, int(max_len), asyncio.Lock(),
+                    default_penalty=float(default_repetition_penalty))
 
 
 def detach() -> None:
@@ -166,16 +176,33 @@ def _autocast(device: torch.device) -> contextlib.AbstractContextManager:
     return torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
 
 
-def sample(logits: torch.Tensor, temperature: float, top_p: float, gen: Optional[torch.Generator]) -> torch.Tensor:
-    """(rows, V) -> (rows,) token ids: greedy at temperature 0, else nucleus sampling."""
+def sample(logits: torch.Tensor, temperature: float, top_p: float, gen: Optional[torch.Generator],
+           penalty: float = 1.0, seen: Optional[torch.Tensor] = None, min_p: float = 0.0) -> torch.Tensor:
+    """(rows, V) -> (rows,) token ids. The repetition penalty first, per row over ``seen`` (rows, V) bool, with the
+    law of the server's /generate (a positive logit divided by ``penalty``, a negative one multiplied); then greedy at
+    temperature 0, else temperature, nucleus (``top_p``) and ``min_p`` truncation, and a draw."""
     logits = logits.float()
+    if penalty != 1.0 and seen is not None:
+        logits = torch.where(seen, torch.where(logits > 0, logits / penalty, logits * penalty), logits)
     if temperature <= 0:
         return logits.argmax(-1)
     probs = torch.softmax(logits / temperature, -1)
     sp, si = probs.sort(-1, descending=True)
     sp = sp * ((sp.cumsum(-1) - sp) < top_p)
+    if min_p > 0:
+        sp = sp * (sp >= min_p * sp[:, :1])
     pick = torch.multinomial(sp / sp.sum(-1, keepdim=True), 1, generator=gen)
     return si.gather(-1, pick).squeeze(-1)
+
+
+def _seen(rows: int, vocab: int, prompts: list[list[int]], scope: str, dev: torch.device) -> torch.Tensor:
+    """(rows, V) bool: the tokens each row's repetition penalty counts so far (its prompt too when scope is 'row')."""
+    seen = torch.zeros(rows, vocab, dtype=torch.bool, device=dev)
+    if scope == "row":
+        for r, ids in enumerate(prompts):
+            if ids:
+                seen[r, torch.tensor(ids, device=dev)] = True
+    return seen
 
 
 def confidence_weights(logits: torch.Tensor) -> torch.Tensor:
@@ -259,6 +286,8 @@ def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: li
     dec = _decoder(st, "rows", req)
     ids = torch.tensor([trunk] * k, device=dev)
     last = logits(_call(dev, dec.feed, ids, torch.full_like(ids, -1)).hidden[:, -1])
+    penalty = st.default_penalty if req.repetition_penalty is None else req.repetition_penalty
+    seen = _seen(k, last.shape[-1], [trunk + p for p in prefixes], req.penalty_scope, dev)
     queue = [list(p) for p in prefixes]
     texts = [_Text(st.tokenizer) for _ in range(k)]
     stop_why: list[Optional[str]] = [None] * k
@@ -268,7 +297,7 @@ def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: li
     while any(w is None for w in stop_why):
         active = torch.tensor([w is None for w in stop_why])
         go = advance_mask(zero, dec.next_col.cpu(), active, k, coupled)
-        picks = sample(last, req.temperature, req.top_p, gen).tolist()
+        picks = sample(last, req.temperature, req.top_p, gen, penalty, seen, req.min_p).tolist()
         step_ids = torch.zeros(k, 1, dtype=torch.long)
         feed = torch.zeros(k, dtype=torch.bool)
         said = []
@@ -283,6 +312,7 @@ def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: li
                 stop_why[r] = "eos"
                 continue
             step_ids[r, 0], feed[r] = t, True
+            seen[r, t] = True
             delta = texts[r].add(t)
             cut_at = _stopped(texts[r].full(), req.stop)
             if cut_at is not None:
@@ -332,14 +362,17 @@ def _merged(st: _State, req: StrandGenerateRequest, trunk: list[int], logits, ge
     ids = torch.tensor([trunk] * k, device=dev)
     out = feed(ids, torch.full_like(ids, -1))
     last, last_w = logits(out.hidden[0, -1:]), out.merge_w[0, -1]
+    penalty = st.default_penalty if req.repetition_penalty is None else req.repetition_penalty
+    seen = _seen(1, last.shape[-1], [trunk], req.penalty_scope, dev)
     text = _Text(st.tokenizer)
     ws: list[list[float]] = []
     why = "length"
     for step in range(1, req.max_new_tokens + 1):
-        t = int(sample(last, req.temperature, req.top_p, gen)[0])
+        t = int(sample(last, req.temperature, req.top_p, gen, penalty, seen, req.min_p)[0])
         if t == eos:
             why = "eos"
             break
+        seen[0, t] = True
         w = [round(float(x), 5) for x in last_w.tolist()]
         ws.append(w)
         delta = text.add(t)
