@@ -144,7 +144,7 @@ def test_rows_greedy_equals_the_uncached_loop(served, switch: str) -> None:
         assert g == rr[:len(g)] and (len(g) == 6 or rr[len(g)] == 0)
 
 
-def _ref_merged_greedy(m, trunk: list[int], n_new: int, confidence: bool = False):
+def _ref_merged_greedy(m, trunk: list[int], n_new: int, confidence: bool = False, mix=None):
     seq, tk = list(trunk), [-1] * len(trunk)
     toks, ws = [], []
     for _ in range(n_new):
@@ -157,6 +157,8 @@ def _ref_merged_greedy(m, trunk: list[int], n_new: int, confidence: bool = False
                 m.strand_cut = False
                 mix = strands_api.confidence_weights(_logits(m, hc))[0, -1]
                 m.strand_merge.mix = mix.tolist()
+            if mix is not None:
+                m.strand_merge.mix = mix
             o = m(ids, strand_ticks=ticks, return_hidden=True, strand_merge_mid=True)
             m.strand_merge.mix = None
         t = int(_logits(m, o["hidden"][0, -1]).argmax())
@@ -449,3 +451,22 @@ def test_bad_batches_are_400(served) -> None:
     assert client.post("/strands/generate", json={"episodes": [{"trunk": "x", "row_prefix": ["a"]}]}).status_code == 400
     assert client.post("/strands/generate", json={"episodes": [{"trunk": "x"}] * (strands_api.MAX_EPISODES + 1)}
                        ).status_code == 422
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_merged_with_a_fixed_mix_equals_the_merge_with_that_mix(served, batched: bool) -> None:
+    """A fixed mix runs as decoder merge weights (so a CUDA step keeps its graph): the tokens and weights the merge
+    itself gives with that mix, alone and batched; the model's mix is restored."""
+    m, client = served
+    mix = [2.0, 0.5, 1.0]
+    trunks = ["Question: is it?\nRuling:", "Why so?"] if batched else ["Question: is it?\nRuling:"]
+    base = {"mode": "merged", "max_new_tokens": 6, "temperature": 0.0, "mix": mix}
+    body = {**base, "episodes": [{"trunk": t} for t in trunks]} if batched else {**base, "trunk": trunks[0]}
+    r = client.post("/strands/generate", json=body)
+    assert r.status_code == 200, r.text
+    got = r.json()["episodes"] if batched else [r.json()]
+    for t, g in zip(trunks, got):
+        toks, ws = _ref_merged_greedy(m, TOK.encode(t), 6, mix=mix)
+        assert g["token_ids"] == toks
+        assert torch.allclose(torch.tensor(g["merge_w"]), torch.tensor(ws, dtype=torch.float32), atol=1e-4)
+    assert m.strand_merge.mix is None

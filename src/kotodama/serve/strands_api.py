@@ -442,6 +442,12 @@ def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: l
     conf = req.mix == "confidence"
     dec = _decoder(st, "merged", req, n_episodes=b)
     cut_dec = _decoder(st, "rows", req, role="cut", n_episodes=b) if conf else None
+    merge = model.strand_merge
+    # a fixed mix goes to the decoder as merge weights (the same normalised weights the merge's own ``mix`` gives,
+    # checked here), so the merged steps keep to their CUDA graph; the merge's ``mix`` stays unset while they run
+    fixed = None
+    if isinstance(req.mix, list):
+        fixed = merge.fixed_weights(1, 1, dev, merge._present(None))[0, 0]
 
     def feed(ids: torch.Tensor, ticks: torch.Tensor, valid: Optional[torch.Tensor]):
         one = ids.shape[1] == 1                   # a decode step: the decoders' CUDA graphs; a prefill: eager
@@ -454,7 +460,14 @@ def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: l
                 mix = confidence_weights(logits(hc), k)
             finally:
                 model.strand_cut = live
-        return _call(dev, dec.step if one else dec.feed, ids, ticks, valid, merge_mix=mix)
+        elif fixed is not None:
+            mix = fixed.expand(b, ids.shape[1], k)
+        held = merge.mix
+        merge.mix = None if fixed is not None else held
+        try:
+            return _call(dev, dec.step if one else dec.feed, ids, ticks, valid, merge_mix=mix)
+        finally:
+            merge.mix = held
 
     ids, ticks, last_i, valid = _prefill_batch(eps, k, dev)
     out = feed(ids, ticks, valid)
