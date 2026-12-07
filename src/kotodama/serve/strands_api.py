@@ -14,6 +14,12 @@ Runtime switches per request: ``hear`` (K × K, reader × source), ``cut``, ``pr
 "confidence"), ``delta_off``. They are set on the model for the request and restored after. One strands request runs
 at a time on the server's generation thread.
 
+**Episodes.** A request may carry ``episodes`` (each its own ``trunk``, ``row_prefix`` and ``seed``) in place of the
+top-level ones: they run as one batch under the request's switches and sampling, one decoder step for all of them, and
+the response lists them in order. An episode samples from its own seed, so its text does not depend on what it is
+batched with (up to the batch's arithmetic). Without ``episodes`` the request is one episode and the response keeps
+its single-episode shape.
+
 ``/strands/score`` gives each row's log-probability of each candidate continuation after the trunk and its prefix (a
 teacher-forced strand forward). Under live links a multi-token candidate's later tokens also read the partners'
 earlier candidate tokens (the tick rule); with ``cut`` each row is scored alone. With ``mode="merged"`` it gives the
@@ -55,9 +61,22 @@ class StrandSwitches(BaseModel):
     delta_off: bool = Field(False, description="run without the selves' private deltas (the trunk's prior)")
 
 
-class StrandGenerateRequest(StrandSwitches):
-    trunk: str = Field(..., description="the shared text every row holds (tick -1)")
+MAX_EPISODES = 16
+
+
+class StrandEpisode(BaseModel):
+    trunk: str = Field(..., description="the shared text every row of this episode holds (tick -1)")
     row_prefix: Optional[list[str]] = Field(None, description="rows mode: one text per row at tick 0 before it speaks")
+    seed: Optional[int] = None
+
+
+class StrandGenerateRequest(StrandSwitches):
+    trunk: str = Field("", description="the shared text every row holds (tick -1); empty with episodes")
+    row_prefix: Optional[list[str]] = Field(None, description="rows mode: one text per row at tick 0 before it speaks")
+    episodes: Optional[list[StrandEpisode]] = Field(
+        None, min_length=1, max_length=MAX_EPISODES,
+        description="several episodes in one batch, each with its own trunk, row_prefix and seed (in place of the "
+                    "top-level ones); the response lists them in order")
     mode: Literal["rows", "merged"] = "rows"
     max_new_tokens: int = Field(128, ge=1, le=4096)
     temperature: float = Field(0.8, ge=0.0)
@@ -75,8 +94,12 @@ class StrandGenerateRequest(StrandSwitches):
 
 
 class StrandScoreRequest(StrandSwitches):
-    trunk: str
+    trunk: str = ""
     row_prefix: Optional[list[str]] = None
+    episodes: Optional[list[StrandEpisode]] = Field(
+        None, min_length=1, max_length=MAX_EPISODES,
+        description="several episodes scored in one forward, each with its own trunk and row_prefix, against the same "
+                    "candidates (in place of the top-level trunk / row_prefix); the response lists them in order")
     candidates: list[str] = Field(..., min_length=1, max_length=64)
     mode: Literal["rows", "merged"] = Field(
         "rows", description="rows: each row's log-probability of each candidate; merged: the merged text's (every row "
@@ -98,7 +121,7 @@ class _State:
     default_penalty: float = 1.0          # the server's repetition penalty for requests that name none
 
 
-POOL_SIZE = 4
+POOL_SIZE = 8
 _state: Optional[_State] = None
 
 
@@ -161,15 +184,16 @@ def _hear_tensor(model: KotodamaModel, hear: list[list[float]]) -> torch.Tensor:
     return cache[key]
 
 
-def _decoder(st: _State, mode: str, req: StrandSwitches, role: str = "") -> StrandDecoder:
-    """A decoder for this mode and these switches, reset, from the pool (built at the server's context length)."""
-    key = (mode, role, bool(req.cut) or role == "cut", bool(req.delta_off),
+def _decoder(st: _State, mode: str, req: StrandSwitches, role: str = "", n_episodes: int = 1) -> StrandDecoder:
+    """A decoder for this mode, these switches and this many episodes, reset, from the pool (built at the server's
+    context length)."""
+    key = (mode, role, int(n_episodes), bool(req.cut) or role == "cut", bool(req.delta_off),
            None if req.hear is None else tuple(tuple(r) for r in req.hear),
            None if req.present is None else tuple(sorted(req.present)),
            req.mix if isinstance(req.mix, str) or req.mix is None else tuple(req.mix))
     dec = st.pool.pop(key, None)
     if dec is None:
-        dec = StrandDecoder(st.model, 1, mode, capacity=st.max_len + 8)
+        dec = StrandDecoder(st.model, int(n_episodes), mode, capacity=st.max_len + 8)
         while len(st.pool) >= POOL_SIZE:
             st.pool.popitem(last=False)
     dec.reset()
@@ -210,11 +234,13 @@ def _seen(rows: int, vocab: int, prompts: list[list[int]], scope: str, dev: torc
     return seen
 
 
-def confidence_weights(logits: torch.Tensor) -> torch.Tensor:
-    """(K, n, V) each row's next-token logits -> (1, n, K) weights ∝ exp(-H), H the entropy in nats."""
+def confidence_weights(logits: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
+    """(B*K, n, V) each row's next-token logits -> (B, n, K) weights ∝ exp(-H) per episode, H the entropy in nats
+    (``k`` = K; default: one episode of all the rows)."""
     lp = torch.log_softmax(logits.float(), -1)
-    h = -(lp.exp() * lp).sum(-1)                                   # (K, n)
-    return torch.softmax(-h, 0).transpose(0, 1)[None]
+    h = -(lp.exp() * lp).sum(-1)                                   # (B*K, n)
+    k = h.shape[0] if k is None else k
+    return torch.softmax(-h.view(-1, k, h.shape[-1]), 1).transpose(1, 2)
 
 
 class _Text:
@@ -245,25 +271,53 @@ def _encode(tok: Any, s: str) -> list[int]:
     return tok.encode(s, add_special_tokens=False)
 
 
+_Episode = tuple[list[int], list[list[int]], Optional[int]]      # (trunk ids, one prefix per row, seed)
+
+
+def _episodes(st: _State, req: Union[StrandGenerateRequest, StrandScoreRequest]) -> list[_Episode]:
+    """The request's episodes, encoded: its ``episodes``, or the top-level trunk / row_prefix / seed as one."""
+    tok, k = st.tokenizer, st.model.config.strand_k
+    if req.episodes is None:
+        raw = [StrandEpisode(trunk=req.trunk, row_prefix=req.row_prefix, seed=getattr(req, "seed", None))]
+    else:
+        if req.trunk or req.row_prefix is not None or getattr(req, "seed", None) is not None:
+            raise ValueError("with episodes, each episode carries its trunk, row_prefix and seed")
+        raw = req.episodes
+    out = []
+    for e, ep in enumerate(raw):
+        trunk = _encode(tok, ep.trunk)
+        if not trunk:
+            raise ValueError("trunk is empty" if req.episodes is None else f"episode {e}: trunk is empty")
+        if ep.row_prefix is not None and len(ep.row_prefix) != k:
+            raise ValueError(f"row_prefix needs {k} texts (one per row)")
+        out.append((trunk, [_encode(tok, p) for p in (ep.row_prefix or [""] * k)], ep.seed))
+    return out
+
+
+def _single(ev: dict[str, Any]) -> dict[str, Any]:
+    """A batched event of a one-episode request in the single-episode shape."""
+    if ev.get("done"):
+        return {"done": True, "mode": ev["mode"], **ev["episodes"][0], "elapsed_s": ev["elapsed_s"]}
+    e = ev["episodes"][0]
+    return {k_: v for k_, v in e.items() if k_ != "episode"}
+
+
 def generate_events(st: _State, req: StrandGenerateRequest) -> Iterator[dict[str, Any]]:
-    """The request's events: one per decode step, then a final ``{"done": True, ...}`` with the whole result."""
-    model, tok, dev = st.model, st.tokenizer, st.device
-    k = model.config.strand_k
-    trunk = _encode(tok, req.trunk)
-    if not trunk:
-        raise ValueError("trunk is empty")
-    if req.row_prefix is not None and len(req.row_prefix) != k:
-        raise ValueError(f"row_prefix needs {k} texts (one per row)")
-    prefixes = [_encode(tok, p) for p in (req.row_prefix or [""] * k)]
-    if req.mode == "merged" and any(prefixes):
+    """The request's events: one per decode step, then a final ``{"done": True, ...}`` with the whole result. With
+    ``episodes`` a step event lists the episodes that moved (``{"step", "episodes": [{"episode", ...}]}``) and the final
+    event lists every episode's result; without, both keep the single-episode shape."""
+    model, dev = st.model, st.device
+    eps = _episodes(st, req)
+    if req.mode == "merged" and any(any(p) for _, ps, _ in eps for p in ps):
         raise ValueError("merged mode takes the trunk only (every row holds the same text)")
     if req.mix == "confidence" and req.mode != "merged":
         raise ValueError("mix='confidence' is for merged mode")
-    total = len(trunk) + max(len(p) for p in prefixes) + req.max_new_tokens
-    if total > st.max_len:
-        raise ValueError(f"trunk + prefix + max_new_tokens = {total} exceeds the context ({st.max_len})")
-    gen = None if req.seed is None else torch.Generator(device=dev).manual_seed(int(req.seed))
-    eos = tok.eos_token_id
+    for trunk, prefixes, _ in eps:
+        total = len(trunk) + max(len(p) for p in prefixes) + req.max_new_tokens
+        if total > st.max_len:
+            raise ValueError(f"trunk + prefix + max_new_tokens = {total} exceeds the context ({st.max_len})")
+    gens = [None if seed is None else torch.Generator(device=dev).manual_seed(int(seed)) for _, _, seed in eps]
+    eos = st.tokenizer.eos_token_id
     # grad mode and autocast are thread-local and this generator yields between model calls on a shared thread, so
     # each call takes them itself (_call); only the model's switches stay set across the request
     with applied(model, req):
@@ -271,10 +325,9 @@ def generate_events(st: _State, req: StrandGenerateRequest) -> Iterator[dict[str
 
         def logits(h: torch.Tensor) -> torch.Tensor:
             return h.float() @ w32.T
-        if req.mode == "rows":
-            yield from _rows(st, req, trunk, prefixes, logits, gen, eos, total)
-        else:
-            yield from _merged(st, req, trunk, logits, gen, eos, total)
+        run = _rows if req.mode == "rows" else _merged
+        for ev in run(st, req, eps, gens, logits, eos):
+            yield ev if req.episodes is not None else _single(ev)
 
 
 def _call(dev: torch.device, fn, *args: Any, **kwargs: Any) -> Any:
@@ -283,30 +336,54 @@ def _call(dev: torch.device, fn, *args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)
 
 
-def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: list[list[int]], logits, gen,
-          eos: int, total: int) -> Iterator[dict[str, Any]]:
+def _prefill_batch(eps: list[_Episode], k: int, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor,
+                                                                            Optional[torch.Tensor]]:
+    """Every episode's trunk on its K rows, right-padded with invalid slots to the longest: (ids, ticks, last index
+    per row, valid or None when no row is padded)."""
+    lens = [len(t) for t, _, _ in eps]
+    L = max(lens)
+    ids = torch.zeros(len(eps) * k, L, dtype=torch.long)
+    valid = torch.zeros(len(eps) * k, L, dtype=torch.bool)
+    for e, (trunk, _, _) in enumerate(eps):
+        ids[e * k:(e + 1) * k, :len(trunk)] = torch.tensor(trunk)
+        valid[e * k:(e + 1) * k, :len(trunk)] = True
+    last = torch.tensor([lens[r // k] - 1 for r in range(len(eps) * k)], device=dev)
+    ids = ids.to(dev)
+    return ids, torch.full_like(ids, -1), last, (None if min(lens) == L else valid.to(dev))
+
+
+def _rows(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: list, logits,
+          eos: int) -> Iterator[dict[str, Any]]:
     model, dev = st.model, st.device
     k = model.config.strand_k
+    b = len(eps)
+    n = b * k
     t0 = time.perf_counter()
-    dec = _decoder(st, "rows", req)
-    ids = torch.tensor([trunk] * k, device=dev)
-    last = logits(_call(dev, dec.feed, ids, torch.full_like(ids, -1)).hidden[:, -1])
+    dec = _decoder(st, "rows", req, n_episodes=b)
+    ids, ticks, last_i, valid = _prefill_batch(eps, k, dev)
+    h = _call(dev, dec.feed, ids, ticks, valid).hidden
+    last = logits(h[torch.arange(n, device=dev), last_i])
     penalty = st.default_penalty if req.repetition_penalty is None else req.repetition_penalty
-    seen = _seen(k, last.shape[-1], [trunk + p for p in prefixes], req.penalty_scope, dev)
-    queue = [list(p) for p in prefixes]
-    texts = [_Text(st.tokenizer) for _ in range(k)]
-    stop_why: list[Optional[str]] = [None] * k
+    seen = _seen(n, last.shape[-1], [eps[r // k][0] + eps[r // k][1][r % k] for r in range(n)], req.penalty_scope,
+                 dev)
+    queue = [list(eps[r // k][1][r % k]) for r in range(n)]
+    texts = [_Text(st.tokenizer) for _ in range(n)]
+    stop_why: list[Optional[str]] = [None] * n
     coupled = not model.strand_cut
-    zero = torch.zeros(k, dtype=torch.long)
-    step = 0
+    zero = torch.zeros(n, dtype=torch.long)
+    step, ep_steps = 0, [0] * b
     while any(w is None for w in stop_why):
         active = torch.tensor([w is None for w in stop_why])
         go = advance_mask(zero, dec.next_col.cpu(), active, k, coupled)
-        picks = sample(last, req.temperature, req.top_p, gen, penalty, seen, req.min_p).tolist()
-        step_ids = torch.zeros(k, 1, dtype=torch.long)
-        feed = torch.zeros(k, dtype=torch.bool)
-        said = []
-        for r in range(k):
+        # each episode samples from its own generator (one draw per row of every episode still speaking)
+        drawn = [sample(last[e * k:(e + 1) * k], req.temperature, req.top_p, gens[e], penalty,
+                        seen[e * k:(e + 1) * k], req.min_p) if any(stop_why[e * k + j] is None for j in range(k))
+                 else torch.zeros(k, dtype=torch.long, device=dev) for e in range(b)]
+        picks = torch.cat(drawn).tolist()
+        step_ids = torch.zeros(n, 1, dtype=torch.long)
+        feed = torch.zeros(n, dtype=torch.bool)
+        said: list[list[dict[str, Any]]] = [[] for _ in range(b)]
+        for r in range(n):
             if not go[r]:
                 continue
             if queue[r]:
@@ -324,113 +401,155 @@ def _rows(st: _State, req: StrandGenerateRequest, trunk: list[int], prefixes: li
                 stop_why[r] = "stop"
             elif len(texts[r].ids) >= req.max_new_tokens:
                 stop_why[r] = "length"
-            said.append({"row": r, "token_id": t, "text": delta})
+            said[r // k].append({"row": r % k, "token_id": t, "text": delta})
         if bool(feed.any()):
-            out = _call(dev, dec.step, step_ids.to(dev), torch.zeros(k, 1, dtype=torch.long, device=dev),
+            out = _call(dev, dec.step, step_ids.to(dev), torch.zeros(n, 1, dtype=torch.long, device=dev),
                         feed[:, None].to(dev))
             new = logits(out.hidden[:, 0])
             last = torch.where(feed[:, None].to(dev), new, last)
-        if said:
+        if any(said):
             step += 1
-            yield {"step": step, "rows": said}
-    rows = []
-    for r in range(k):
-        text = texts[r].full()
-        cut_at = _stopped(text, req.stop)
-        rows.append({"row": r, "text": text if cut_at is None else text[:cut_at], "token_ids": texts[r].ids,
-                     "stop": stop_why[r]})
-    yield {"done": True, "mode": "rows", "rows": rows, "prompt_tokens": len(trunk), "steps": step,
+            moved = []
+            for e in range(b):
+                if said[e]:
+                    ep_steps[e] += 1
+                    moved.append({"episode": e, "step": ep_steps[e], "rows": said[e]})
+            yield {"step": step, "episodes": moved}
+    results = []
+    for e, (trunk, _, _) in enumerate(eps):
+        rows = []
+        for j in range(k):
+            r = e * k + j
+            text = texts[r].full()
+            cut_at = _stopped(text, req.stop)
+            rows.append({"row": j, "text": text if cut_at is None else text[:cut_at], "token_ids": texts[r].ids,
+                         "stop": stop_why[r]})
+        results.append({"rows": rows, "prompt_tokens": len(trunk), "steps": ep_steps[e]})
+    yield {"done": True, "mode": "rows", "episodes": results, "steps": step,
            "elapsed_s": round(time.perf_counter() - t0, 4)}
 
 
-def _merged(st: _State, req: StrandGenerateRequest, trunk: list[int], logits, gen, eos: int,
-            total: int) -> Iterator[dict[str, Any]]:
+def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: list, logits,
+            eos: int) -> Iterator[dict[str, Any]]:
     model, dev = st.model, st.device
     k = model.config.strand_k
+    b = len(eps)
+    n = b * k
     t0 = time.perf_counter()
     conf = req.mix == "confidence"
-    dec = _decoder(st, "merged", req)
-    cut_dec = _decoder(st, "rows", req, role="cut") if conf else None
+    dec = _decoder(st, "merged", req, n_episodes=b)
+    cut_dec = _decoder(st, "rows", req, role="cut", n_episodes=b) if conf else None
 
-    def feed(ids: torch.Tensor, ticks: torch.Tensor):
+    def feed(ids: torch.Tensor, ticks: torch.Tensor, valid: Optional[torch.Tensor]):
         one = ids.shape[1] == 1                   # a decode step: the decoders' CUDA graphs; a prefill: eager
         mix = None
         if cut_dec is not None:
             live = model.strand_cut
             model.strand_cut = True
             try:
-                mix = confidence_weights(logits(_call(dev, cut_dec.step if one else cut_dec.feed, ids, ticks).hidden))
+                hc = _call(dev, cut_dec.step if one else cut_dec.feed, ids, ticks, valid).hidden
+                mix = confidence_weights(logits(hc), k)
             finally:
                 model.strand_cut = live
-        return _call(dev, dec.step if one else dec.feed, ids, ticks, merge_mix=mix)
+        return _call(dev, dec.step if one else dec.feed, ids, ticks, valid, merge_mix=mix)
 
-    ids = torch.tensor([trunk] * k, device=dev)
-    out = feed(ids, torch.full_like(ids, -1))
-    last, last_w = logits(out.hidden[0, -1:]), out.merge_w[0, -1]
+    ids, ticks, last_i, valid = _prefill_batch(eps, k, dev)
+    out = feed(ids, ticks, valid)
+    ep_last = last_i[::k]
+    ar = torch.arange(b, device=dev)
+    last, last_w = logits(out.hidden[ar, ep_last]), out.merge_w[ar, ep_last]
     penalty = st.default_penalty if req.repetition_penalty is None else req.repetition_penalty
-    seen = _seen(1, last.shape[-1], [trunk], req.penalty_scope, dev)
-    text = _Text(st.tokenizer)
-    ws: list[list[float]] = []
-    why = "length"
-    for step in range(1, req.max_new_tokens + 1):
-        t = int(sample(last, req.temperature, req.top_p, gen, penalty, seen, req.min_p)[0])
-        if t == eos:
-            why = "eos"
-            break
-        seen[0, t] = True
-        w = [round(float(x), 5) for x in last_w.tolist()]
-        ws.append(w)
-        delta = text.add(t)
-        yield {"step": step, "token_id": t, "text": delta, "merge_w": w, "lead": int(max(range(k), key=lambda j: w[j]))}
-        if _stopped(text.full(), req.stop) is not None:
-            why = "stop"
-            break
-        if step == req.max_new_tokens:
-            break
-        nxt = torch.full((k, 1), t, dtype=torch.long, device=dev)
-        out = feed(nxt, torch.zeros_like(nxt))
-        last, last_w = logits(out.hidden[0, -1:]), out.merge_w[0, -1]
-    full = text.full()
-    cut_at = _stopped(full, req.stop)
-    shares = [round(sum(w[j] for w in ws) / max(len(ws), 1), 5) for j in range(k)]
-    yield {"done": True, "mode": "merged", "text": full if cut_at is None else full[:cut_at], "token_ids": text.ids,
-           "merge_w": ws, "lead": [int(max(range(k), key=lambda j: w[j])) for w in ws], "shares": shares,
-           "stop": why, "prompt_tokens": len(trunk), "elapsed_s": round(time.perf_counter() - t0, 4)}
+    seen = _seen(b, last.shape[-1], [t for t, _, _ in eps], req.penalty_scope, dev)
+    texts = [_Text(st.tokenizer) for _ in range(b)]
+    ws: list[list[list[float]]] = [[] for _ in range(b)]
+    why: list[Optional[str]] = [None] * b
+    count = [0] * b
+    step = 0
+    while any(w is None for w in why):
+        step += 1
+        moved = []
+        nxt = torch.zeros(n, 1, dtype=torch.long)
+        go = torch.zeros(n, 1, dtype=torch.bool)
+        drawn = [sample(last[e:e + 1], req.temperature, req.top_p, gens[e], penalty, seen[e:e + 1], req.min_p)
+                 if why[e] is None else torch.zeros(1, dtype=torch.long, device=dev) for e in range(b)]
+        picks = torch.cat(drawn).tolist()
+        w_all = last_w.tolist()
+        for e in range(b):
+            if why[e] is not None:
+                continue
+            t = int(picks[e])
+            if t == eos:
+                why[e] = "eos"
+                continue
+            seen[e, t] = True
+            w = [round(float(x), 5) for x in w_all[e]]
+            ws[e].append(w)
+            count[e] += 1
+            delta = texts[e].add(t)
+            moved.append({"episode": e, "step": count[e], "token_id": t, "text": delta, "merge_w": w,
+                          "lead": int(max(range(k), key=lambda j: w[j]))})
+            if _stopped(texts[e].full(), req.stop) is not None:
+                why[e] = "stop"
+            elif count[e] == req.max_new_tokens:
+                why[e] = "length"
+            else:
+                nxt[e * k:(e + 1) * k, 0], go[e * k:(e + 1) * k, 0] = t, True
+        if moved:
+            yield {"step": step, "episodes": moved}
+        if not bool(go.any()):
+            continue
+        nxt_d = nxt.to(dev)
+        out = feed(nxt_d, torch.zeros_like(nxt_d), None if bool(go.all()) else go.to(dev))
+        new, new_w = logits(out.hidden[:, -1]), out.merge_w[:, -1]
+        keep = go[::k, 0].to(dev)
+        last = torch.where(keep[:, None], new, last)
+        last_w = torch.where(keep[:, None], new_w, last_w)
+    results = []
+    for e, (trunk, _, _) in enumerate(eps):
+        full = texts[e].full()
+        cut_at = _stopped(full, req.stop)
+        shares = [round(sum(w[j] for w in ws[e]) / max(len(ws[e]), 1), 5) for j in range(k)]
+        results.append({"text": full if cut_at is None else full[:cut_at], "token_ids": texts[e].ids,
+                        "merge_w": ws[e], "lead": [int(max(range(k), key=lambda j: w[j])) for w in ws[e]],
+                        "shares": shares, "stop": why[e], "prompt_tokens": len(trunk)})
+    yield {"done": True, "mode": "merged", "episodes": results, "steps": step,
+           "elapsed_s": round(time.perf_counter() - t0, 4)}
 
 
 def score(st: _State, req: StrandScoreRequest) -> dict[str, Any]:
     """Each row's log-probability of each candidate after the trunk (tick -1) and its prefix (tick 0): one strand
-    episode per candidate, every row continuing with it at tick 0. In merged mode, the merged text's."""
+    episode per candidate, every row continuing with it at tick 0, every request episode's in one forward. In merged
+    mode, the merged text's. With ``episodes`` the response lists each episode's result under ``episodes``."""
     model, tok, dev = st.model, st.tokenizer, st.device
     k = model.config.strand_k
-    trunk = _encode(tok, req.trunk)
-    if not trunk:
-        raise ValueError("trunk is empty")
+    eps = _episodes(st, req)
     if req.mode == "merged":
-        return _score_merged(st, req, trunk)
-    if req.row_prefix is not None and len(req.row_prefix) != k:
-        raise ValueError(f"row_prefix needs {k} texts (one per row)")
-    prefixes = [_encode(tok, p) for p in (req.row_prefix or [""] * k)]
+        res = [_score_merged(st, req, trunk, prefixes) for trunk, prefixes, _ in eps]
+        if req.episodes is None:
+            return {"candidates": req.candidates, "mode": "merged", **res[0]}
+        return {"candidates": req.candidates, "mode": "merged", "episodes": res}
     cands = [_encode(tok, c) for c in req.candidates]
     if any(not c for c in cands):
         raise ValueError("every candidate needs at least one token")
     n_c = len(cands)
-    length = len(trunk) + max(len(p) for p in prefixes) + max(len(c) for c in cands)
+    length = max(len(t) + max(len(p) for p in ps) for t, ps, _ in eps) + max(len(c) for c in cands)
     if length > st.max_len:
         raise ValueError(f"episode of {length} tokens exceeds the context ({st.max_len})")
-    ids = torch.zeros(n_c * k, length, dtype=torch.long)
-    ticks = torch.full((n_c * k, length), PAD_TICK, dtype=torch.long)
-    valid = torch.zeros(n_c * k, length, dtype=torch.bool)
+    n = len(eps) * n_c * k
+    ids = torch.zeros(n, length, dtype=torch.long)
+    ticks = torch.full((n, length), PAD_TICK, dtype=torch.long)
+    valid = torch.zeros(n, length, dtype=torch.bool)
     spans = []
-    for c, cand in enumerate(cands):
-        for r in range(k):
-            row = trunk + prefixes[r] + cand
-            i = c * k + r
-            ids[i, :len(row)] = torch.tensor(row)
-            ticks[i, :len(trunk)] = -1
-            ticks[i, len(trunk):len(row)] = 0
-            valid[i, :len(row)] = True
-            spans.append((i, len(row) - len(cand), cand))
+    for e, (trunk, prefixes, _) in enumerate(eps):
+        for c, cand in enumerate(cands):
+            for r in range(k):
+                row = trunk + prefixes[r] + cand
+                i = (e * n_c + c) * k + r
+                ids[i, :len(row)] = torch.tensor(row)
+                ticks[i, :len(trunk)] = -1
+                ticks[i, len(trunk):len(row)] = 0
+                valid[i, :len(row)] = True
+                spans.append((i, len(row) - len(cand), cand))
     with applied(model, req):
         h = _call(dev, model, ids.to(dev), strand_ticks=ticks.to(dev), strand_valid=valid.to(dev),
                   return_hidden=True)["hidden"]
@@ -441,28 +560,33 @@ def score(st: _State, req: StrandScoreRequest) -> dict[str, Any]:
         tgt = torch.tensor([w[2] for w in where], device=h.device)
         lp = torch.log_softmax(h[rows_i, pos_i].float() @ model.get_lm_head_weight().detach().float().T, -1)
         picked = lp.gather(-1, tgt[:, None]).squeeze(-1).tolist()
-    per = torch.zeros(n_c, k, dtype=torch.float64)
-    tokens: list[list[list[float]]] = [[[] for _ in range(k)] for _ in range(n_c)]
+    per = torch.zeros(len(eps), n_c, k, dtype=torch.float64)
+    tokens: list[list[list[list[float]]]] = [[[[] for _ in range(k)] for _ in range(n_c)] for _ in eps]
     at = 0
     for i, start, cand in spans:
-        c, r = divmod(i, k)
+        ec, r = divmod(i, k)
+        e, c = divmod(ec, n_c)
         vals = picked[at:at + len(cand)]
         at += len(cand)
-        tokens[c][r] = [round(v, 5) for v in vals]
-        per[c, r] = sum(vals)
-    probs = torch.softmax(per, 0)
-    return {"candidates": req.candidates,
-            "rows": [{"row": r, "logprob": [round(float(per[c, r]), 5) for c in range(n_c)],
-                      "prob": [round(float(probs[c, r]), 5) for c in range(n_c)],
-                      "token_logprobs": [tokens[c][r] for c in range(n_c)]} for r in range(k)]}
+        tokens[e][c][r] = [round(v, 5) for v in vals]
+        per[e, c, r] = sum(vals)
+    results = []
+    for e in range(len(eps)):
+        probs = torch.softmax(per[e], 0)
+        results.append({"rows": [{"row": r, "logprob": [round(float(per[e, c, r]), 5) for c in range(n_c)],
+                                  "prob": [round(float(probs[c, r]), 5) for c in range(n_c)],
+                                  "token_logprobs": [tokens[e][c][r] for c in range(n_c)]} for r in range(k)]})
+    if req.episodes is None:
+        return {"candidates": req.candidates, **results[0]}
+    return {"candidates": req.candidates, "episodes": results}
 
 
-def _score_merged(st: _State, req: StrandScoreRequest, trunk: list[int]) -> dict[str, Any]:
+def _score_merged(st: _State, req: StrandScoreRequest, trunk: list[int], prefixes: list[list[int]]) -> dict[str, Any]:
     """The merged text's log-probability of each candidate after the trunk: every row holds the trunk (tick -1) and
     the candidate (tick 0), the rows merged mid-stack under the request's mix, as merged generation reads them."""
     model, tok, dev = st.model, st.tokenizer, st.device
     k = model.config.strand_k
-    if req.row_prefix is not None:
+    if any(prefixes):
         raise ValueError("merged mode takes the trunk only (every row holds the same text)")
     if req.mix == "confidence":
         raise ValueError("score takes a fixed mix (K weights or the learned merge), not 'confidence'")
@@ -488,8 +612,7 @@ def _score_merged(st: _State, req: StrandScoreRequest, trunk: list[int]) -> dict
             tokens.append([round(v, 5) for v in vals])
             per.append(sum(vals))
     probs = torch.softmax(torch.tensor(per, dtype=torch.float64), 0).tolist()
-    return {"candidates": req.candidates, "mode": "merged",
-            "merged": {"logprob": [round(v, 5) for v in per], "prob": [round(p, 5) for p in probs],
+    return {"merged": {"logprob": [round(v, 5) for v in per], "prob": [round(p, 5) for p in probs],
                        "token_logprobs": tokens}}
 
 

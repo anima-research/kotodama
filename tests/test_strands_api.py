@@ -343,3 +343,109 @@ def test_a_request_without_a_penalty_takes_the_server_default(served) -> None:
     named = client.post("/strands/generate", json={**body, "repetition_penalty": 1.8}).json()["token_ids"]
     off = client.post("/strands/generate", json={**body, "repetition_penalty": 1.0}).json()["token_ids"]
     assert default == named and default != off
+
+
+# ── batched episodes: one decoder step for every episode; each episode as if it ran alone ──────────────────────────
+
+EPISODES = [{"trunk": "Q: why?", "row_prefix": ["A:", "Bee:", ""]},
+            {"trunk": "Is it so, then?", "row_prefix": ["", "No:", "Hm"]},
+            {"trunk": "Go.", "row_prefix": ["Yes", "", "C:"]}]
+
+
+@pytest.mark.parametrize("switch", ["live", "cut", "hear"])
+def test_batched_rows_greedy_equal_each_episode_alone(served, switch: str) -> None:
+    """Episodes of different trunk and prefix lengths in one batch: each episode's greedy rows equal the uncached loop
+    over that episode alone (the decoder pads the shorter trunks with invalid slots)."""
+    m, client = served
+    body = {"episodes": EPISODES, "mode": "rows", "max_new_tokens": 6, "temperature": 0.0}
+    if switch == "cut":
+        body["cut"] = True
+    if switch == "hear":
+        body["hear"] = [[0, 1, 0], [1, 0, 0], [1, 1, 0]]
+    r = client.post("/strands/generate", json=body)
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["done"] and len(res["episodes"]) == len(EPISODES)
+    m.strand_cut = switch == "cut"
+    m.strand_hear = torch.tensor(body["hear"], dtype=torch.float32) if switch == "hear" else None
+    for ep, got_ep in zip(EPISODES, res["episodes"]):
+        ref = _ref_rows_greedy(m, TOK.encode(ep["trunk"]), [TOK.encode(p) for p in ep["row_prefix"]], 6)
+        got = [row["token_ids"] for row in got_ep["rows"]]
+        for g, rr in zip(got, ref):
+            assert g == rr[:len(g)] and (len(g) == 6 or rr[len(g)] == 0)
+    m.strand_cut, m.strand_hear = False, None
+
+
+@pytest.mark.parametrize("confidence", [False, True])
+def test_batched_merged_greedy_equal_each_episode_alone_with_its_weights(served, confidence: bool) -> None:
+    m, client = served
+    trunks = ["Question: is it?\nRuling:", "Q: tea?\nSay:", "Why not?"]
+    body = {"episodes": [{"trunk": t} for t in trunks], "mode": "merged", "max_new_tokens": 6, "temperature": 0.0}
+    if confidence:
+        body["mix"] = "confidence"
+    r = client.post("/strands/generate", json=body)
+    assert r.status_code == 200, r.text
+    for t, got in zip(trunks, r.json()["episodes"]):
+        toks, ws = _ref_merged_greedy(m, TOK.encode(t), 6, confidence)
+        assert got["token_ids"] == toks
+        assert torch.allclose(torch.tensor(got["merge_w"]), torch.tensor(ws, dtype=torch.float32), atol=1e-4)
+
+
+def test_batched_score_equals_each_episode_alone(served) -> None:
+    _, client = served
+    cands = [" YES", " NO"]
+    eps = [{"trunk": "Vote on: tea.", "row_prefix": ["V:", "Vote:", "V:"]}, {"trunk": "Vote: go?"},
+           {"trunk": "Should we, then, vote?", "row_prefix": ["", "", "Me:"]}]
+    r = client.post("/strands/score", json={"episodes": eps, "candidates": cands})
+    assert r.status_code == 200, r.text
+    got = r.json()["episodes"]
+    for ep, g in zip(eps, got):
+        alone = client.post("/strands/score", json={**ep, "candidates": cands}).json()
+        for gr, ar in zip(g["rows"], alone["rows"]):
+            assert max(abs(x - y) for x, y in zip(gr["logprob"], ar["logprob"])) < 1e-6
+    merged = client.post("/strands/score", json={"episodes": [{"trunk": "Q: tea?"}, {"trunk": "Q: go?"}],
+                                                 "candidates": [" yes", " no"], "mode": "merged"}).json()
+    for t, g in zip(["Q: tea?", "Q: go?"], merged["episodes"]):
+        alone = client.post("/strands/score", json={"trunk": t, "candidates": [" yes", " no"], "mode": "merged"}).json()
+        assert g["merged"]["logprob"] == alone["merged"]["logprob"]
+
+
+@pytest.mark.parametrize("mode", ["rows", "merged"])
+def test_a_sampled_episode_is_the_same_batched_and_alone(served, mode: str) -> None:
+    """Each episode samples from its own seed: batched with others it says what it says alone."""
+    _, client = served
+    eps = ([{**e, "seed": 11 + i} for i, e in enumerate(EPISODES)] if mode == "rows"
+           else [{"trunk": t, "seed": 11 + i} for i, t in enumerate(["Q: is it?\nR:", "Say it:", "Why?"])])
+    base = {"mode": mode, "max_new_tokens": 6, "temperature": 0.9}
+    batched = client.post("/strands/generate", json={**base, "episodes": eps}).json()["episodes"]
+    for ep, b in zip(eps, batched):
+        alone = client.post("/strands/generate", json={**base, **ep}).json()
+        if mode == "rows":
+            assert [row["token_ids"] for row in b["rows"]] == [row["token_ids"] for row in alone["rows"]]
+        else:
+            assert b["token_ids"] == alone["token_ids"]
+
+
+def test_batched_stream_ends_with_every_episodes_result(served) -> None:
+    _, client = served
+    body = {"episodes": [{**e, "seed": 3} for e in EPISODES], "mode": "rows", "max_new_tokens": 5, "temperature": 0.9}
+    whole = client.post("/strands/generate", json=body).json()
+    with client.stream("POST", "/strands/generate", json={**body, "stream": True}) as r:
+        events = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+    assert events[-1]["done"] and events[-1]["episodes"] == whole["episodes"]
+    for e, ep in enumerate(whole["episodes"]):
+        for row in ep["rows"]:
+            said = "".join(s["text"] for ev in events[:-1] for m_ in ev["episodes"] if m_["episode"] == e
+                           for s in m_["rows"] if s["row"] == row["row"])
+            assert said == row["text"]
+
+
+def test_bad_batches_are_400(served) -> None:
+    _, client = served
+    assert client.post("/strands/generate", json={"trunk": "x", "episodes": [{"trunk": "y"}]}).status_code == 400
+    assert client.post("/strands/generate", json={"episodes": [{"trunk": "x"}, {"trunk": ""}]}).status_code == 400
+    assert client.post("/strands/generate", json={"episodes": [{"trunk": "x"}, {"trunk": "y" * 60}],
+                                                  "max_new_tokens": 10}).status_code == 400
+    assert client.post("/strands/generate", json={"episodes": [{"trunk": "x", "row_prefix": ["a"]}]}).status_code == 400
+    assert client.post("/strands/generate", json={"episodes": [{"trunk": "x"}] * (strands_api.MAX_EPISODES + 1)}
+                       ).status_code == 422
