@@ -61,7 +61,10 @@ class StrandSwitches(BaseModel):
     delta_off: bool = Field(False, description="run without the selves' private deltas (the trunk's prior)")
 
 
-MAX_EPISODES = 16
+# episodes per request: a generate holds a decoder's caches for every episode (B * K rows at the server's context
+# length); a score is one forward
+MAX_EPISODES = 32
+MAX_SCORE_EPISODES = 64
 
 
 class StrandEpisode(BaseModel):
@@ -97,7 +100,7 @@ class StrandScoreRequest(StrandSwitches):
     trunk: str = ""
     row_prefix: Optional[list[str]] = None
     episodes: Optional[list[StrandEpisode]] = Field(
-        None, min_length=1, max_length=MAX_EPISODES,
+        None, min_length=1, max_length=MAX_SCORE_EPISODES,
         description="several episodes scored in one forward, each with its own trunk and row_prefix, against the same "
                     "candidates (in place of the top-level trunk / row_prefix); the response lists them in order")
     candidates: list[str] = Field(..., min_length=1, max_length=64)
