@@ -62,9 +62,16 @@ class StrandSwitches(BaseModel):
 
 
 # episodes per request: a generate holds a decoder's caches for every episode (B * K rows at the server's context
-# length); a score is one forward
+# length); a score is one forward. The server's row budget (``max_rows``) bounds both further.
 MAX_EPISODES = 32
 MAX_SCORE_EPISODES = 64
+# a generate's batch is padded with idle episodes to the next of these sizes, so few decoders (and CUDA graphs) exist
+EPISODE_BUCKETS = (1, 2, 3, 6, 12, 24, 32)
+DEFAULT_MAX_ROWS = 72
+
+
+def _bucket(b: int) -> int:
+    return next(x for x in EPISODE_BUCKETS if x >= b)
 
 
 class StrandEpisode(BaseModel):
@@ -122,6 +129,9 @@ class _State:
     # hearing masks as device tensors, one per distinct mask: a captured graph reads the tensor it was captured with
     hear: dict[tuple, torch.Tensor] = field(default_factory=dict)
     default_penalty: float = 1.0          # the server's repetition penalty for requests that name none
+    # the row budget: the most strand rows (episodes x K) a request may decode at once and the pool may hold in all
+    # (a decoder's caches are ~0.5 GB a row on a 1B model at a 1.5K context)
+    max_rows: int = DEFAULT_MAX_ROWS
 
 
 POOL_SIZE = 8
@@ -129,14 +139,18 @@ _state: Optional[_State] = None
 
 
 def attach(model: KotodamaModel, tokenizer: Any, device: torch.device, executor: Executor, max_len: int,
-           default_repetition_penalty: float = 1.0) -> None:
+           default_repetition_penalty: float = 1.0, max_rows: int = DEFAULT_MAX_ROWS) -> None:
     """Serve ``model`` (a strands model, eval mode) on this router; ``executor`` runs every model call (the server's
-    single generation thread); ``default_repetition_penalty`` applies to requests that name none."""
+    single generation thread); ``default_repetition_penalty`` applies to requests that name none; ``max_rows`` is the
+    row budget (requests and the decoder pool)."""
     global _state
     if not model.config.strand_k:
         raise ValueError("strands serving needs a strands checkpoint (strand_k > 0)")
+    k = model.config.strand_k
+    if max_rows < k:
+        raise ValueError(f"max_rows={max_rows} is less than one episode ({k} rows)")
     _state = _State(model, tokenizer, device, executor, int(max_len), asyncio.Lock(),
-                    default_penalty=float(default_repetition_penalty))
+                    default_penalty=float(default_repetition_penalty), max_rows=int(max_rows))
 
 
 def detach() -> None:
@@ -187,19 +201,26 @@ def _hear_tensor(model: KotodamaModel, hear: list[list[float]]) -> torch.Tensor:
     return cache[key]
 
 
-def _decoder(st: _State, mode: str, req: StrandSwitches, role: str = "", n_episodes: int = 1) -> StrandDecoder:
+def _decoder(st: _State, mode: str, req: StrandSwitches, role: str = "", n_episodes: int = 1,
+             protect: tuple = ()) -> StrandDecoder:
     """A decoder for this mode, these switches and this many episodes, reset, from the pool (built at the server's
-    context length)."""
+    context length). The pool keeps at most POOL_SIZE decoders and ``max_rows`` rows in all: the least recently used
+    go first, never one in ``protect`` (another decoder the same request holds)."""
     key = (mode, role, int(n_episodes), bool(req.cut) or role == "cut", bool(req.delta_off),
            None if req.hear is None else tuple(tuple(r) for r in req.hear),
            None if req.present is None else tuple(sorted(req.present)),
            req.mix if isinstance(req.mix, str) or req.mix is None else tuple(req.mix))
     dec = st.pool.pop(key, None)
+    need = int(n_episodes) * st.model.config.strand_k
+    while st.pool and (len(st.pool) >= POOL_SIZE or sum(d.n_rows for d in st.pool.values()) + need > st.max_rows):
+        victim = next((k_ for k_ in st.pool if k_ not in protect), None)
+        if victim is None:
+            break
+        del st.pool[victim]
     if dec is None:
         dec = StrandDecoder(st.model, int(n_episodes), mode, capacity=st.max_len + 8)
-        while len(st.pool) >= POOL_SIZE:
-            st.pool.popitem(last=False)
     dec.reset()
+    dec.pool_key = key
     st.pool[key] = dec
     return dec
 
@@ -235,6 +256,17 @@ def _seen(rows: int, vocab: int, prompts: list[list[int]], scope: str, dev: torc
             if ids:
                 seen[r, torch.tensor(ids, device=dev)] = True
     return seen
+
+
+def _confidence(h: torch.Tensor, logits, k: int, chunk: int = 64) -> torch.Tensor:
+    """confidence_weights from hidden states (B*K, n, D), the entropies computed ``chunk`` positions at a time (a
+    prefill's full-vocabulary logits at once would be B*K * n * V floats)."""
+    hs = []
+    for i in range(0, h.shape[1], chunk):
+        lp = torch.log_softmax(logits(h[:, i:i + chunk]).float(), -1)
+        hs.append(-(lp.exp() * lp).sum(-1))
+    ent = torch.cat(hs, 1)                                         # (B*K, n)
+    return torch.softmax(-ent.view(-1, k, ent.shape[-1]), 1).transpose(1, 2)
 
 
 def confidence_weights(logits: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
@@ -319,7 +351,17 @@ def generate_events(st: _State, req: StrandGenerateRequest) -> Iterator[dict[str
         total = len(trunk) + max(len(p) for p in prefixes) + req.max_new_tokens
         if total > st.max_len:
             raise ValueError(f"trunk + prefix + max_new_tokens = {total} exceeds the context ({st.max_len})")
+    k = model.config.strand_k
+    b = _bucket(len(eps))
+    decoders = 2 if req.mix == "confidence" else 1
+    if decoders * b * k > st.max_rows:
+        raise ValueError(f"{len(eps)} episodes (a batch of {b}, {decoders} decoder(s)) need {decoders * b * k} rows; "
+                         f"the server's budget is {st.max_rows} (--strands-max-rows)")
     gens = [None if seed is None else torch.Generator(device=dev).manual_seed(int(seed)) for _, _, seed in eps]
+    n_real = len(eps)
+    # idle episodes pad the batch to its bucket: every slot invalid, they never speak and are not reported
+    eps = eps + [([], [[] for _ in range(k)], None)] * (b - n_real)
+    gens = gens + [None] * (b - n_real)
     eos = st.tokenizer.eos_token_id
     # grad mode and autocast are thread-local and this generator yields between model calls on a shared thread, so
     # each call takes them itself (_call); only the model's switches stay set across the request
@@ -329,7 +371,7 @@ def generate_events(st: _State, req: StrandGenerateRequest) -> Iterator[dict[str
         def logits(h: torch.Tensor) -> torch.Tensor:
             return h.float() @ w32.T
         run = _rows if req.mode == "rows" else _merged
-        for ev in run(st, req, eps, gens, logits, eos):
+        for ev in run(st, req, eps, gens, logits, eos, n_real):
             yield ev if req.episodes is not None else _single(ev)
 
 
@@ -350,13 +392,13 @@ def _prefill_batch(eps: list[_Episode], k: int, dev: torch.device) -> tuple[torc
     for e, (trunk, _, _) in enumerate(eps):
         ids[e * k:(e + 1) * k, :len(trunk)] = torch.tensor(trunk)
         valid[e * k:(e + 1) * k, :len(trunk)] = True
-    last = torch.tensor([lens[r // k] - 1 for r in range(len(eps) * k)], device=dev)
+    last = torch.tensor([max(lens[r // k] - 1, 0) for r in range(len(eps) * k)], device=dev)
     ids = ids.to(dev)
     return ids, torch.full_like(ids, -1), last, (None if min(lens) == L else valid.to(dev))
 
 
 def _rows(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: list, logits,
-          eos: int) -> Iterator[dict[str, Any]]:
+          eos: int, n_real: int) -> Iterator[dict[str, Any]]:
     model, dev = st.model, st.device
     k = model.config.strand_k
     b = len(eps)
@@ -371,7 +413,7 @@ def _rows(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: lis
                  dev)
     queue = [list(eps[r // k][1][r % k]) for r in range(n)]
     texts = [_Text(st.tokenizer) for _ in range(n)]
-    stop_why: list[Optional[str]] = [None] * n
+    stop_why: list[Optional[str]] = [None if r // k < n_real else "idle" for r in range(n)]
     coupled = not model.strand_cut
     zero = torch.zeros(n, dtype=torch.long)
     step, ep_steps = 0, [0] * b
@@ -419,7 +461,7 @@ def _rows(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: lis
                     moved.append({"episode": e, "step": ep_steps[e], "rows": said[e]})
             yield {"step": step, "episodes": moved}
     results = []
-    for e, (trunk, _, _) in enumerate(eps):
+    for e, (trunk, _, _) in enumerate(eps[:n_real]):
         rows = []
         for j in range(k):
             r = e * k + j
@@ -433,7 +475,7 @@ def _rows(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: lis
 
 
 def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: list, logits,
-            eos: int) -> Iterator[dict[str, Any]]:
+            eos: int, n_real: int) -> Iterator[dict[str, Any]]:
     model, dev = st.model, st.device
     k = model.config.strand_k
     b = len(eps)
@@ -441,7 +483,7 @@ def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: l
     t0 = time.perf_counter()
     conf = req.mix == "confidence"
     dec = _decoder(st, "merged", req, n_episodes=b)
-    cut_dec = _decoder(st, "rows", req, role="cut", n_episodes=b) if conf else None
+    cut_dec = _decoder(st, "rows", req, role="cut", n_episodes=b, protect=(dec.pool_key,)) if conf else None
     merge = model.strand_merge
     # a fixed mix goes to the decoder as merge weights (the same normalised weights the merge's own ``mix`` gives,
     # checked here), so the merged steps keep to their CUDA graph; the merge's ``mix`` stays unset while they run
@@ -457,7 +499,7 @@ def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: l
             model.strand_cut = True
             try:
                 hc = _call(dev, cut_dec.step if one else cut_dec.feed, ids, ticks, valid).hidden
-                mix = confidence_weights(logits(hc), k)
+                mix = _confidence(hc, logits, k)
             finally:
                 model.strand_cut = live
         elif fixed is not None:
@@ -478,7 +520,7 @@ def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: l
     seen = _seen(b, last.shape[-1], [t for t, _, _ in eps], req.penalty_scope, dev)
     texts = [_Text(st.tokenizer) for _ in range(b)]
     ws: list[list[list[float]]] = [[] for _ in range(b)]
-    why: list[Optional[str]] = [None] * b
+    why: list[Optional[str]] = [None if e < n_real else "idle" for e in range(b)]
     count = [0] * b
     step = 0
     while any(w is None for w in why):
@@ -521,7 +563,7 @@ def _merged(st: _State, req: StrandGenerateRequest, eps: list[_Episode], gens: l
         last = torch.where(keep[:, None], new, last)
         last_w = torch.where(keep[:, None], new_w, last_w)
     results = []
-    for e, (trunk, _, _) in enumerate(eps):
+    for e, (trunk, _, _) in enumerate(eps[:n_real]):
         full = texts[e].full()
         cut_at = _stopped(full, req.stop)
         shares = [round(sum(w[j] for w in ws[e]) / max(len(ws[e]), 1), 5) for j in range(k)]
@@ -552,6 +594,9 @@ def score(st: _State, req: StrandScoreRequest) -> dict[str, Any]:
     if length > st.max_len:
         raise ValueError(f"episode of {length} tokens exceeds the context ({st.max_len})")
     n = len(eps) * n_c * k
+    if n * length > st.max_rows * st.max_len:
+        raise ValueError(f"{len(eps)} episodes x {n_c} candidates x {k} rows x {length} tokens exceeds the server's "
+                         f"budget ({st.max_rows} rows x {st.max_len} tokens, --strands-max-rows)")
     ids = torch.zeros(n, length, dtype=torch.long)
     ticks = torch.full((n, length), PAD_TICK, dtype=torch.long)
     valid = torch.zeros(n, length, dtype=torch.bool)

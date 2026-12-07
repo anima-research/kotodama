@@ -1725,6 +1725,7 @@ def _record_startup() -> None:
         logger.info("startup: ready after %.0fs (budget %.0fs; %s)", seconds, _startup_budget_s_arg, _startup_info)
 _adapter_arg: str | None = None  # CLI --adapter: a LoRA adapter directory merged into the weights at load
 _strands_arg = False  # CLI --strands: the checkpoint is a strands model (kotodama.serve.strands_api)
+_strands_max_rows_arg = 72  # CLI --strands-max-rows: strands_api's row budget (per request and over its decoder pool)
 
 
 @asynccontextmanager
@@ -1766,7 +1767,7 @@ async def lifespan(app: FastAPI):
         from kotodama.serve import strands_api
 
         strands_api.attach(_model, _tokenizer, _device, _generate_executor, _max_seq_len,
-                           default_repetition_penalty=_default_repetition_penalty)
+                           default_repetition_penalty=_default_repetition_penalty, max_rows=_strands_max_rows_arg)
         logger.info("Serving strands: K=%d, /strands/generate, /strands/score, /strands/info",
                     _model.config.strand_k)
     sign_task = _start_signing()
@@ -3582,6 +3583,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="The checkpoint is a strands model (K selves over one trunk; its own saved config, not "
                              "--model_size): serves /strands/generate, /strands/score and /strands/info "
                              "(kotodama.serve.strands_api) on the reference path; the fast engine is off")
+    parser.add_argument("--strands-max-rows", type=int, default=72,
+                        help="--strands: the most strand rows (episodes x K) a request may decode at once and the "
+                             "cached decoders may hold in all (least recently used first out). Each row holds its "
+                             "caches at --max-seq-len (~0.5 GB a row on a 1B model at 1.5K); size it to the card")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=2222)
     parser.add_argument("--profile", default=None,
@@ -3614,6 +3619,7 @@ if __name__ == "__main__":
     _rope_fp32_override = args.rope_fp32
     _engine_arg = args.engine
     _strands_arg = args.strands
+    _strands_max_rows_arg = args.strands_max_rows
     if _strands_arg and _engine_arg == "fast":
         _engine_arg = "reference"   # strands decode on kotodama.model.strand_decode, not the static engine
     _max_seq_len_arg = args.max_seq_len

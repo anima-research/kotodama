@@ -470,3 +470,51 @@ def test_merged_with_a_fixed_mix_equals_the_merge_with_that_mix(served, batched:
         assert g["token_ids"] == toks
         assert torch.allclose(torch.tensor(g["merge_w"]), torch.tensor(ws, dtype=torch.float32), atol=1e-4)
     assert m.strand_merge.mix is None
+
+
+# ── the row budget and batch buckets ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_a_padded_batch_equals_each_episode_alone(served) -> None:
+    """5 episodes run in a batch of 6 (an idle episode pads it to its bucket): each equals itself alone; the idle one is
+    not reported."""
+    m, client = served
+    eps = EPISODES + [{"trunk": "And?", "row_prefix": ["", "A", ""]}, {"trunk": "Then go, now.", "row_prefix": None}]
+    r = client.post("/strands/generate", json={"episodes": eps, "mode": "rows", "max_new_tokens": 5,
+                                               "temperature": 0.0})
+    assert r.status_code == 200, r.text
+    got = r.json()["episodes"]
+    assert len(got) == 5
+    for ep, g in zip(eps, got):
+        alone = client.post("/strands/generate", json={**ep, "mode": "rows", "max_new_tokens": 5,
+                                                       "temperature": 0.0}).json()
+        assert [row["token_ids"] for row in g["rows"]] == [row["token_ids"] for row in alone["rows"]]
+    assert any(d.b == 6 for d in strands_api._state.pool.values())
+
+
+def test_the_row_budget_refuses_and_bounds_the_pool() -> None:
+    m = _model()
+    ex = ThreadPoolExecutor(max_workers=1)
+    strands_api.attach(m, TOK, torch.device("cpu"), ex, max_len=64, max_rows=4 * K)
+    app = FastAPI()
+    app.include_router(strands_api.router)
+    try:
+        with TestClient(app) as client:
+            base = {"mode": "rows", "max_new_tokens": 3, "temperature": 0.0}
+            # 5 episodes pad to 6 > the 4-episode budget; a 2-episode confidence merge needs 2 decoders x 2 x K
+            assert client.post("/strands/generate", json={**base, "episodes": [{"trunk": "x"}] * 5}).status_code == 400
+            assert client.post("/strands/generate", json={"mode": "merged", "mix": "confidence", "max_new_tokens": 2,
+                                                          "episodes": [{"trunk": "x"}] * 3}).status_code == 400
+            ok = client.post("/strands/generate", json={"mode": "merged", "mix": "confidence", "max_new_tokens": 2,
+                                                        "temperature": 0.0, "episodes": [{"trunk": "x"}] * 2})
+            assert ok.status_code == 200, ok.text
+            for b in (1, 2, 3, 1, 2):
+                assert client.post("/strands/generate", json={**base, "episodes": [{"trunk": "yo"}] * b}
+                                   ).status_code == 200
+                assert sum(d.n_rows for d in strands_api._state.pool.values()) <= 4 * K
+            # a score over the budget's rows x context
+            big = {"episodes": [{"trunk": "y" * 40}] * 20, "candidates": [" a", " b", " c"]}
+            assert client.post("/strands/score", json=big).status_code == 400
+    finally:
+        strands_api.detach()
+        ex.shutdown(wait=True)
