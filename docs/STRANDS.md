@@ -50,7 +50,7 @@ the uncached strand forward. The server answers three routes (`src/kotodama/serv
 |---|---|
 | `GET /strands/info` | the model's selves (`strand_k`), band, link layers, merge layer and the modes it serves |
 | `POST /strands/generate` | a continuation by every self at once (`mode: "rows"`) or by the merged voice (`mode: "merged"`) |
-| `POST /strands/score` | each self's log-probability of each of a list of candidate continuations |
+| `POST /strands/score` | each self's log-probability of each of a list of candidate continuations; with `mode: "merged"`, the merged voice's |
 
 A request names a **trunk**, the shared text every self holds. In rows mode, `row_prefix` adds one text per self before
 it speaks. The selves then write at the same time and hear one another as they go (the link's tick rule). Merged mode

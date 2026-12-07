@@ -212,6 +212,39 @@ def test_score_equals_the_forward_log_probs(served) -> None:
         assert abs(sum(row["prob"]) - 1.0) < 1e-4
 
 
+@pytest.mark.parametrize("mix", [None, [1.0, 1.0, 1.0], [2.0, 0.5, 1.0]])
+def test_merged_score_equals_the_merged_forward_log_probs(served, mix) -> None:
+    m, client = served
+    body = {"trunk": "Q: tea?\nRuling: the council says", "candidates": [" yes", " no!"], "mode": "merged"}
+    if mix is not None:
+        body["mix"] = mix
+    r = client.post("/strands/score", json=body)
+    assert r.status_code == 200, r.text
+    res = r.json()["merged"]
+    trunk = TOK.encode(body["trunk"])
+    for c, cand in enumerate(body["candidates"]):
+        ct = TOK.encode(cand)
+        row = trunk + ct
+        ids = torch.tensor([row] * K)
+        tk = torch.tensor([[-1] * len(trunk) + [0] * len(ct)] * K)
+        m.strand_merge.mix = mix
+        with torch.no_grad():
+            h = m(ids, strand_ticks=tk, return_hidden=True, strand_merge_mid=True)["hidden"]
+        m.strand_merge.mix = None
+        lp = torch.log_softmax(_logits(m, h[0]), -1)
+        want = sum(float(lp[len(trunk) - 1 + j, t]) for j, t in enumerate(ct))
+        assert abs(res["logprob"][c] - want) < 1e-4
+    assert abs(sum(res["prob"]) - 1.0) < 1e-4
+    assert m.strand_merge.mix is None and not m.strand_cut
+
+
+def test_merged_score_refuses_prefixes_and_the_confidence_mix(served) -> None:
+    _, client = served
+    base = {"trunk": "Q: tea?", "candidates": [" yes", " no"], "mode": "merged"}
+    assert client.post("/strands/score", json={**base, "row_prefix": ["A:", "B:", "C:"]}).status_code == 400
+    assert client.post("/strands/score", json={**base, "mix": "confidence"}).status_code == 400
+
+
 def test_stream_ends_with_the_whole_response_and_switches_are_restored(served) -> None:
     m, client = served
     body = {"trunk": "Say:", "mode": "rows", "max_new_tokens": 5, "temperature": 0.9, "seed": 7, "cut": True,
