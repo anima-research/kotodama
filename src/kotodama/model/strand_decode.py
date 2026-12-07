@@ -51,8 +51,21 @@ _SDPA_BACKENDS = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor, gqa: bool = False) -> torch.Tensor:
+    """Masked attention, q (rows, H, n, Dh) over k / v (rows, Hkv, S, Dh), mask (rows, 1, n, S). Grouped-query
+    attention runs as plain attention with each kv head's query heads folded into the query length (head h reads kv
+    head h // (H / Hkv), as ``enable_gqa`` has it): the memory-efficient kernel takes no ``enable_gqa`` with a mask, and
+    the math kernel it falls back to copies every key and value per query head and attends in fp32."""
+    rows, h, n, dh = q.shape
+    hkv = k.shape[1]
     with sdpa_kernel(_SDPA_BACKENDS):
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=gqa)
+        if not gqa or hkv == h:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=gqa)
+        g = h // hkv
+        qg = q.reshape(rows, hkv, g * n, dh)
+        mg = mask[:, :, None].expand(rows, mask.shape[1], g, n, mask.shape[-1]).reshape(rows, mask.shape[1], g * n,
+                                                                                        mask.shape[-1])
+        out = F.scaled_dot_product_attention(qg, k, v, attn_mask=mg)
+        return out.view(rows, hkv, g, n, dh).reshape(rows, h, n, dh)
 
 
 @dataclass
