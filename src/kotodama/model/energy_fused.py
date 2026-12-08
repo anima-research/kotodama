@@ -1,6 +1,8 @@
 """Fused energy routing: kotodama.model.energy_route.route_energy_split in five Triton kernels (CUDA, bf16 sources).
 
-Same op as the PyTorch path (``--attn_res_energy_impl torch``); every big tensor is read once per kernel:
+Same op as the PyTorch path (``--attn_res_energy_impl torch``), with the unit step or, under ``damped``, the damped
+step of ``energy_route._damped_eta`` (computed per token in registers, without a host sync); every big tensor is read
+once per kernel:
 - F-A ``_terms_kernel``: per source and token, ρ = rsqrt(mean(x²) + ε) and [P | ℓ] = ρ · x [nw ⊙ U | qw] (one tl.dot).
 - F-B ``_steps_mix_kernel``: the mirror-descent steps per token in registers, then h = Σ α_s x_s.
 - B-1 ``_g_kernel``: g_s = dh · x_s. B-S ``_steps_bwd_kernel``: the steps' closed-form backward per token (dℓ, dP, dσ,
@@ -98,11 +100,44 @@ if AVAILABLE:
 
 
     @triton.jit
+    def _logsoftmax0(z):
+        mx = tl.max(z, axis=0)
+        return z - mx[None, :] - tl.log(tl.sum(tl.exp(z - mx[None, :]), axis=0))[None, :]
+
+
+    @triton.jit
+    def _eta(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED: tl.constexpr, S: tl.constexpr,
+             R_: tl.constexpr, RW_: tl.constexpr):
+        """The damped step size 1 / max(L, 1) per token, (BLOCK_T,): energy_route._damped_eta over the sources whose
+        ℓ is finite."""
+        rr = tl.arange(0, R_)
+        pmax = tl.full((t.shape[0], R_), float("-inf"), dtype=tl.float32)
+        pmin = tl.full((t.shape[0], R_), float("inf"), dtype=tl.float32)
+        for s in tl.static_range(S):
+            Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
+            act = (_row(ell, sid, s) > float("-inf"))[:, None]
+            pmax = tl.where(act, tl.maximum(pmax, Ps), pmax)
+            pmin = tl.where(act, tl.minimum(pmin, Ps), pmin)
+        span = tl.where(pmax >= pmin, pmax - pmin, 0.0)
+        L = 0.25 * tl.sum(tl.maximum(-sig, 0.0)[None, :] * span * span, axis=1)
+        return 1.0 / tl.maximum(L, 1.0)
+
+
+    @triton.jit
+    def _damp(ell, z, la, eta):
+        """The damped step's softmax argument (1 - η) log a + η z on the sources with finite ℓ, ℓ elsewhere."""
+        return tl.where(ell > float("-inf"), (1.0 - eta)[None, :] * la + eta[None, :] * z, ell)
+
+
+    @triton.jit
     def _steps_fwd(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED: tl.constexpr,
-                   S: tl.constexpr, R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr):
+                   S: tl.constexpr, R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr, DAMPED: tl.constexpr):
         """a^K from ℓ (S_PAD, BLOCK_T; -inf on padding), P (loaded per source), σ (R,)."""
         rr = tl.arange(0, R_)
         a = _softmax0(ell)
+        if DAMPED:
+            eta = _eta(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED, S, R_, RW_)
+            la = _logsoftmax0(ell)
         for _k in tl.static_range(K):
             c = tl.zeros((t.shape[0], R_), dtype=tl.float32)
             for s in tl.static_range(S):
@@ -113,6 +148,9 @@ if AVAILABLE:
             for s in tl.static_range(S):
                 Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
                 z = tl.where(sid[:, None] == s, z + tl.sum(Ps * sc, axis=1)[None, :], z)
+            if DAMPED:
+                z = _damp(ell, z, la, eta)
+                la = _logsoftmax0(z)
             a = _softmax0(z)
         return a
 
@@ -120,15 +158,15 @@ if AVAILABLE:
     @triton.jit
     def _steps_mix_kernel(committed_ptr, partial_ptr, pc_ptr, pp_ptr, PC_STRIDE, sig_ptr, a_ptr, h_ptr, BT,
                           D: tl.constexpr, N_COMMITTED: tl.constexpr, S: tl.constexpr, S_PAD: tl.constexpr,
-                          R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr, BLOCK_T: tl.constexpr,
-                          BLOCK_D: tl.constexpr):
+                          R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr, DAMPED: tl.constexpr,
+                          BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):
         """F-B: the steps per token, store α (S, BT), then h = Σ α_s x_s."""
         t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
         sid = tl.arange(0, S_PAD)
         rr = tl.arange(0, R_)
         sig = tl.load(sig_ptr + rr).to(tl.float32)
         ell = _ell(pc_ptr, pp_ptr, sid, t, BT, PC_STRIDE, N_COMMITTED, S, R_, RW_)
-        a = _steps_fwd(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED, S, R_, RW_, K)
+        a = _steps_fwd(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED, S, R_, RW_, K, DAMPED)
         tl.store(a_ptr + sid[:, None] * BT + t[None, :], a, mask=sid[:, None] < S)
         dd = tl.arange(0, BLOCK_D)
         for d0 in range(0, D, BLOCK_D):
@@ -161,9 +199,12 @@ if AVAILABLE:
     @triton.jit
     def _steps_bwd_kernel(pc_ptr, pp_ptr, PC_STRIDE, rho_ptr, sig_ptr, g_ptr, dl_ptr, dp_ptr, coef_ptr, dsig_part_ptr,
                           BT, D: tl.constexpr, N_COMMITTED: tl.constexpr, S: tl.constexpr, S_PAD: tl.constexpr,
-                          R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr, BLOCK_T: tl.constexpr):
+                          R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr, DAMPED: tl.constexpr,
+                          BLOCK_T: tl.constexpr):
         """B-S: backward of the K steps per token (forward recomputed in registers). Writes dℓ (S, BT), dP (S, BT, R),
-        coef_s = dρ_s ρ_s³ / D (S, BT), and this program's dσ partial (R,)."""
+        coef_s = dρ_s ρ_s³ / D (S, BT), and this program's dσ partial (R,). Under DAMPED each step is
+        a' = softmax((1 - η) log a + η z) with η held constant (energy_route._damped_eta): its backward sends
+        (1 - η) du to log a and η du to z, and log a = u - logsumexp(u) feeds back into the previous step's u."""
         pid = tl.program_id(0)
         t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
         sid = tl.arange(0, S_PAD)
@@ -178,6 +219,9 @@ if AVAILABLE:
         a1 = a0
         a2 = a0
         a3 = a0
+        if DAMPED:
+            eta = _eta(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED, S, R_, RW_)
+            la_prev = _logsoftmax0(ell)
         for k in tl.static_range(K):
             c = tl.zeros((BLOCK_T, R_), dtype=tl.float32)
             for s in tl.static_range(S):
@@ -188,6 +232,9 @@ if AVAILABLE:
             for s in tl.static_range(S):
                 Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
                 z = tl.where(sid[:, None] == s, z + tl.sum(Ps * sc, axis=1)[None, :], z)
+            if DAMPED:
+                z = _damp(ell, z, la_prev, eta)
+                la_prev = _logsoftmax0(z)
             a_new = _softmax0(z)
             if k == 0:
                 a1 = a_new
@@ -203,6 +250,7 @@ if AVAILABLE:
         da = g
         dl = tl.zeros((S_PAD, BLOCK_T), dtype=tl.float32)
         dsig = tl.zeros((R_,), dtype=tl.float32)
+        dla = tl.zeros((S_PAD, BLOCK_T), dtype=tl.float32)   # DAMPED: the gradient on log a of the step's output a
         for kk in tl.static_range(K):
             k = K - 1 - kk                       # step k maps a^k -> a^(k+1)
             if k == 0:
@@ -215,7 +263,12 @@ if AVAILABLE:
                 a_in = a2
                 a_out = a3
             dz = a_out * (da - tl.sum(a_out * da, axis=0)[None, :])
+            if DAMPED:
+                dz += dla - a_out * tl.sum(dla, axis=0)[None, :]
             dz = tl.where(smask, dz, 0.0)
+            if DAMPED:
+                dla = (1.0 - eta)[None, :] * dz
+                dz = eta[None, :] * dz
             dl += dz
             c = tl.zeros((BLOCK_T, R_), dtype=tl.float32)
             for s in tl.static_range(S):
@@ -238,6 +291,8 @@ if AVAILABLE:
                 tl.store(dp_addr, tl.load(dp_addr) + _row(a_in, sid, s)[:, None] * dc)
             da = da_new
         dz0 = a_list_0 * (da - tl.sum(a_list_0 * da, axis=0)[None, :])
+        if DAMPED:
+            dz0 += dla - a_list_0 * tl.sum(dla, axis=0)[None, :]
         dl += tl.where(smask, dz0, 0.0)
         tl.store(dl_ptr + sid[:, None] * BT + t[None, :], dl, mask=smask)
         rho = tl.load(rho_ptr + sid[:, None] * BT + t[None, :], mask=smask, other=1.0)
@@ -344,7 +399,7 @@ def fused_supported(committed: torch.Tensor, partial: torch.Tensor, U: torch.Ten
 
 @torch.library.custom_op("kotodama::energy_split_fwd", mutates_args=())
 def energy_split_fwd(committed: torch.Tensor, partial: torch.Tensor, qw: torch.Tensor, nw: torch.Tensor,
-                     U: torch.Tensor, sigma: torch.Tensor, eps: float, steps: int
+                     U: torch.Tensor, sigma: torch.Tensor, eps: float, steps: int, damped: bool
                      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(h, ρ (S, BT), [P | ℓ] (S, BT, RW), α (S, BT)) for one energy-routed site."""
     n = committed.shape[0]
@@ -368,12 +423,12 @@ def energy_split_fwd(committed: torch.Tensor, partial: torch.Tensor, qw: torch.T
     a = torch.empty(S, BT, device=dev, dtype=torch.float32)
     h = torch.empty(BT, D, device=dev, dtype=part.dtype)
     _steps_mix_kernel[(BT // 16,)](committed, part, pl, pl[n], RW, sigma, a, h, BT, D=D, N_COMMITTED=n, S=S,
-                                   S_PAD=S_PAD, R_=R, RW_=RW, K=steps, BLOCK_T=16, BLOCK_D=128)
+                                   S_PAD=S_PAD, R_=R, RW_=RW, K=steps, DAMPED=damped, BLOCK_T=16, BLOCK_D=128)
     return h.reshape(partial.shape), rho, pl, a
 
 
 @energy_split_fwd.register_fake
-def _(committed, partial, qw, nw, U, sigma, eps, steps):
+def _(committed, partial, qw, nw, U, sigma, eps, steps, damped):
     S = committed.shape[0] + 1
     BT = partial.numel() // partial.shape[-1]
     RW = 1 << (U.shape[1]).bit_length()
@@ -385,7 +440,7 @@ def _(committed, partial, qw, nw, U, sigma, eps, steps):
 @torch.library.custom_op("kotodama::energy_split_bwd", mutates_args=())
 def energy_split_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.Tensor, qw: torch.Tensor,
                      nw: torch.Tensor, U: torch.Tensor, sigma: torch.Tensor, rho: torch.Tensor, pl: torch.Tensor,
-                     a: torch.Tensor, steps: int
+                     a: torch.Tensor, steps: int, damped: bool
                      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gradients of energy_split_fwd's h for committed, partial, qw, nw, U and sigma."""
     n = committed.shape[0]
@@ -407,7 +462,7 @@ def energy_split_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.T
     coef = torch.empty(S, BT, device=dev, dtype=torch.float32)
     dsig_part = torch.empty(BT // 16, R, device=dev, dtype=torch.float32)
     _steps_bwd_kernel[(BT // 16,)](pl, pl[n], RW, rho, sigma, g, dl, dp, coef, dsig_part, BT, D=D, N_COMMITTED=n, S=S,
-                                   S_PAD=S_PAD, R_=R, RW_=RW, K=steps, BLOCK_T=16)
+                                   S_PAD=S_PAD, R_=R, RW_=RW, K=steps, DAMPED=damped, BLOCK_T=16)
     W = (nw.float().unsqueeze(-1) * U.float())
     cfg = DX_CFG
     bt_dx, bd_dx = cfg["BLOCK_T"], cfg["BLOCK_D"]
@@ -430,22 +485,23 @@ def energy_split_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.T
 
 
 @energy_split_bwd.register_fake
-def _(dh, committed, partial, qw, nw, U, sigma, rho, pl, a, steps):
+def _(dh, committed, partial, qw, nw, U, sigma, rho, pl, a, steps, damped):
     return (committed.new_empty(committed.shape), partial.new_empty(partial.shape), qw.new_empty(qw.shape),
             nw.new_empty(nw.shape), U.new_empty(U.shape), sigma.new_empty(sigma.shape))
 
 
 def _setup_context(ctx: Any, inputs: tuple, output: tuple) -> None:
-    committed, partial, qw, nw, U, sigma, _eps, steps = inputs
+    committed, partial, qw, nw, U, sigma, _eps, steps, damped = inputs
     _h, rho, pl, a = output
     ctx.save_for_backward(committed, partial, qw, nw, U, sigma, rho, pl, a)
     ctx.steps = steps
+    ctx.damped = damped
 
 
 def _backward(ctx: Any, dh: torch.Tensor, _drho: Any, _dpl: Any, _da: Any) -> tuple:
     committed, partial, qw, nw, U, sigma, rho, pl, a = ctx.saved_tensors
-    grads = energy_split_bwd(dh, committed, partial, qw, nw, U, sigma, rho, pl, a, ctx.steps)
-    return (*grads, None, None)
+    grads = energy_split_bwd(dh, committed, partial, qw, nw, U, sigma, rho, pl, a, ctx.steps, ctx.damped)
+    return (*grads, None, None, None)
 
 
 energy_split_fwd.register_autograd(_backward, setup_context=_setup_context)
@@ -453,14 +509,14 @@ energy_split_fwd.register_autograd(_backward, setup_context=_setup_context)
 
 def route_energy_split_fused(committed: torch.Tensor, partial: torch.Tensor, qw: torch.Tensor,
                              norm_weight: torch.Tensor, eps: float, U: torch.Tensor, sigma: torch.Tensor,
-                             steps: int) -> torch.Tensor:
+                             steps: int, damped: bool = False) -> torch.Tensor:
     """kotodama.model.energy_route.route_energy_split on the fused kernels when ``fused_supported``; otherwise the
     PyTorch path (same op)."""
     if not fused_supported(committed, partial, U, steps):
         from kotodama.model.energy_route import route_energy_split
 
-        return route_energy_split(committed, partial, qw, norm_weight, eps, U, sigma, steps)
-    return energy_split_fwd(committed, partial, qw, norm_weight, U, sigma, float(eps), int(steps))[0]
+        return route_energy_split(committed, partial, qw, norm_weight, eps, U, sigma, steps, damped)
+    return energy_split_fwd(committed, partial, qw, norm_weight, U, sigma, float(eps), int(steps), bool(damped))[0]
 
 
 # ── Per-block batching ────────────────────────────────────────────────────────────────────────────────────────────
@@ -506,8 +562,8 @@ def _cache_stride(plc: torch.Tensor) -> tuple[torch.Tensor, int]:
 
 @torch.library.custom_op("kotodama::energy_cached_fwd", mutates_args=())
 def energy_cached_fwd(committed: torch.Tensor, partial: torch.Tensor, plc: torch.Tensor, dacc: torch.Tensor,
-                      qw: torch.Tensor, nw: torch.Tensor, U: torch.Tensor, sigma: torch.Tensor, eps: float, steps: int
-                      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                      qw: torch.Tensor, nw: torch.Tensor, U: torch.Tensor, sigma: torch.Tensor, eps: float, steps: int,
+                      damped: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(h, the partial's ρ (1, BT) and [P | ℓ] (1, BT, RW), α (S, BT)) for one site whose committed [P | ℓ]
     (n, BT, R + 1) is ``plc`` and whose block's committed-gradient accumulator is ``dacc`` (both from
     energy_block_terms; dacc is only written, in backward)."""
@@ -531,12 +587,12 @@ def energy_cached_fwd(committed: torch.Tensor, partial: torch.Tensor, plc: torch
     a = torch.empty(S, BT, device=dev, dtype=torch.float32)
     h = torch.empty(BT, D, device=dev, dtype=part.dtype)
     _steps_mix_kernel[(BT // 16,)](committed, part, plc, pl_p, pc_stride, sigma, a, h, BT, D=D, N_COMMITTED=n, S=S,
-                                   S_PAD=S_PAD, R_=R, RW_=RW, K=steps, BLOCK_T=16, BLOCK_D=128)
+                                   S_PAD=S_PAD, R_=R, RW_=RW, K=steps, DAMPED=damped, BLOCK_T=16, BLOCK_D=128)
     return h.reshape(partial.shape), rho_p, pl_p, a
 
 
 @energy_cached_fwd.register_fake
-def _(committed, partial, plc, dacc, qw, nw, U, sigma, eps, steps):
+def _(committed, partial, plc, dacc, qw, nw, U, sigma, eps, steps, damped):
     S = committed.shape[0] + 1
     BT = partial.numel() // partial.shape[-1]
     RW = 1 << (U.shape[1]).bit_length()
@@ -552,7 +608,7 @@ def _(committed, partial, plc, dacc, qw, nw, U, sigma, eps, steps):
 @torch.library.custom_op("kotodama::energy_cached_bwd", mutates_args=())
 def energy_cached_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.Tensor, plc: torch.Tensor,
                       dacc: torch.Tensor, qw: torch.Tensor, nw: torch.Tensor, U: torch.Tensor, sigma: torch.Tensor,
-                      rho_p: torch.Tensor, pl_p: torch.Tensor, a: torch.Tensor, steps: int
+                      rho_p: torch.Tensor, pl_p: torch.Tensor, a: torch.Tensor, steps: int, damped: bool
                       ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gradients of energy_cached_fwd's h for partial, plc, qw, nw, U and sigma (qw / nw / U through the partial's
     terms only: the committed terms' share is the block op's); the committed sources' mixture gradient α dh is added
@@ -583,7 +639,7 @@ def energy_cached_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.
     coef = torch.empty(S, BT, device=dev, dtype=torch.float32)
     dsig_part = torch.empty(BT // 16, R, device=dev, dtype=torch.float32)
     _steps_bwd_kernel[(BT // 16,)](plc, pl_p, pc_stride, rho, sigma, g, dl, dp, coef, dsig_part, BT, D=D,
-                                   N_COMMITTED=n, S=S, S_PAD=S_PAD, R_=R, RW_=RW, K=steps, BLOCK_T=16)
+                                   N_COMMITTED=n, S=S, S_PAD=S_PAD, R_=R, RW_=RW, K=steps, DAMPED=damped, BLOCK_T=16)
     W = (nw.float().unsqueeze(-1) * U.float())
     cfg = DX_CFG
     bt_dx, bd_dx = cfg["BLOCK_T"], cfg["BLOCK_D"]
@@ -606,7 +662,7 @@ def energy_cached_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.
 
 
 @energy_cached_bwd.register_fake
-def _(dh, committed, partial, plc, dacc, qw, nw, U, sigma, rho_p, pl_p, a, steps):
+def _(dh, committed, partial, plc, dacc, qw, nw, U, sigma, rho_p, pl_p, a, steps, damped):
     n = committed.shape[0]
     BT = partial.numel() // partial.shape[-1]
     return (partial.new_empty(partial.shape),
@@ -615,18 +671,19 @@ def _(dh, committed, partial, plc, dacc, qw, nw, U, sigma, rho_p, pl_p, a, steps
 
 
 def _cached_setup_context(ctx: Any, inputs: tuple, output: tuple) -> None:
-    committed, partial, plc, dacc, qw, nw, U, sigma, _eps, steps = inputs
+    committed, partial, plc, dacc, qw, nw, U, sigma, _eps, steps, damped = inputs
     _h, rho_p, pl_p, a = output
     ctx.save_for_backward(committed, partial, plc, dacc, qw, nw, U, sigma, rho_p, pl_p, a)
     ctx.steps = steps
+    ctx.damped = damped
 
 
 def _cached_backward(ctx: Any, dh: torch.Tensor, _drho: Any, _dpl: Any, _da: Any) -> tuple:
     committed, partial, plc, dacc, qw, nw, U, sigma, rho_p, pl_p, a = ctx.saved_tensors
     dpartial, dplc, dqw, dnw, dU, dsigma = energy_cached_bwd(dh, committed, partial, plc, dacc, qw, nw, U, sigma,
-                                                             rho_p, pl_p, a, ctx.steps)
+                                                             rho_p, pl_p, a, ctx.steps, ctx.damped)
     # committed: its gradient from this site went into dacc, which the block op returns
-    return None, dpartial, dplc, None, dqw, dnw, dU, dsigma, None, None
+    return None, dpartial, dplc, None, dqw, dnw, dU, dsigma, None, None, None
 
 
 energy_cached_fwd.register_autograd(_cached_backward, setup_context=_cached_setup_context)
@@ -711,8 +768,9 @@ def energy_block_terms(committed: torch.Tensor, nws: list[torch.Tensor], qws: li
 
 def route_energy_cached(committed: torch.Tensor, partial: torch.Tensor, plc: torch.Tensor, dacc: torch.Tensor,
                         qw: torch.Tensor, norm_weight: torch.Tensor, eps: float, U: torch.Tensor, sigma: torch.Tensor,
-                        steps: int) -> torch.Tensor:
+                        steps: int, damped: bool = False) -> torch.Tensor:
     """route_energy_split_fused with the committed [P | ℓ] precomputed (``plc``) and the committed sources' gradient
     going into the block's accumulator ``dacc`` (both from energy_block_terms over the same ``committed``). Same op;
     needs ``fused_supported``."""
-    return energy_cached_fwd(committed, partial, plc, dacc, qw, norm_weight, U, sigma, float(eps), int(steps))[0]
+    return energy_cached_fwd(committed, partial, plc, dacc, qw, norm_weight, U, sigma, float(eps), int(steps),
+                             bool(damped))[0]

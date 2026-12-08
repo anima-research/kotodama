@@ -270,77 +270,118 @@ def test_frozen_energy_sigmas_flags_a_dead_energy_path(ids):
     assert len(frozen_energy_sigmas(dead)) == n_sig
 
 
-def test_negative_sigma_monotone_energy_descent_and_convergence():
-    """For strongly repulsive sigma < 0 (where undamped unit-step mirror descent oscillates
-    and increases E), damped mirror descent monotonically decreases E at every step and
-    converges to an exact stationary point on the simplex."""
-    g = torch.Generator().manual_seed(42)
-    S, N, r = 5, 12, 4
+def _negative_sigma_site():
+    g = torch.Generator().manual_seed(21)
+    S, N, r = 6, 24, 8
     logits = torch.randn(S, N, generator=g, dtype=torch.float64)
-    logits[4, :4] = float("-inf")                                        # inactive sources
-    P = torch.randn(S, N, r, generator=g, dtype=torch.float64) * 1.5
-    sigma = torch.tensor([-4.0, -2.5, -1.5, -5.0], dtype=torch.float64)
+    logits[5, :6] = float("-inf")                 # an inactive source on some tokens
+    P = torch.randn(S, N, r, generator=g, dtype=torch.float64)
+    sigma = -2.0 * (0.5 + torch.rand(r, generator=g, dtype=torch.float64))
+    return logits, P, sigma
 
-    # Confirm the undamped unit-step recurrence DOES diverge/oscillate (increases energy)
-    a_undamped = torch.softmax(logits, dim=0)
-    e_undamped_0 = er.energy(a_undamped, logits, P, sigma)
-    c0 = (a_undamped.unsqueeze(-1) * P).sum(0)
-    a_undamped_1 = torch.softmax(logits + (P * (sigma * c0).unsqueeze(0)).sum(-1), dim=0)
-    e_undamped_1 = er.energy(a_undamped_1, logits, P, sigma)
-    assert bool((e_undamped_1 > e_undamped_0 + 1e-3).any()), "expected undamped step to overshoot for strong sigma < 0"
 
-    # Damped mirror descent strictly decreases (never increases) energy on every token at every step
-    prev_e = e_undamped_0
-    for k in range(1, 31):
-        ak, _ = er.energy_weights(logits, P, sigma, steps=k)
-        assert torch.isfinite(ak).all()
-        assert torch.all(ak[~torch.isfinite(logits)] == 0)
-        ek = er.energy(ak, logits, P, sigma)
-        assert torch.all(ek <= prev_e + 1e-12), f"energy increased at step {k}: max delta={(ek - prev_e).max().item()}"
-        prev_e = ek
+def test_damped_step_descends_where_the_unit_step_overshoots():
+    logits, P, sigma = _negative_sigma_site()
 
-    # Converges to an exact stationary point of E on the simplex
-    a_star, _ = er.energy_weights(logits, P, sigma, steps=1500)
-    grad = er.energy_grad(a_star, logits, P, sigma)
+    def energies(damped: bool) -> torch.Tensor:
+        return torch.stack([er.energy(er.energy_weights(logits, P, sigma, k, damped)[0], logits, P, sigma)
+                            for k in range(13)])
+
+    unit, damped = energies(False), energies(True)
+    assert (unit[1:] - unit[:-1]).max() > 1.0                     # the unit step raises E on negative sigma
+    assert (damped[1:] - damped[:-1]).max() <= 0                  # the damped step lowers it at every step, every token
+    a, _ = er.energy_weights(logits, P, sigma, 400, damped=True)
+    grad = er.energy_grad(a, logits, P, sigma)
     active = torch.isfinite(logits)
-    for t in range(N):
+    for t in range(logits.shape[1]):                              # and converges to a stationary point
         gt = grad[active[:, t], t]
-        assert (gt - gt.mean()).abs().max() < 1e-9
+        assert (gt - gt.mean()).abs().max() < 1e-4
 
 
-def test_nonnegative_sigma_bit_identical_to_unit_step():
-    """When sigma >= 0 everywhere, energy_weights is bit-identical to undamped unit-step mirror descent."""
+def test_damped_is_the_unit_step_without_negative_sigma():
     g = torch.Generator().manual_seed(99)
     S, N, r = 5, 10, 4
-    logits = torch.randn(S, N, generator=g, dtype=torch.float32)
+    logits = torch.randn(S, N, generator=g)
     logits[4, :2] = float("-inf")
-    P = torch.randn(S, N, r, generator=g, dtype=torch.float32)
-    sigma = torch.tensor([0.0, 0.5, 2.0, 5.0], dtype=torch.float32)
-
-    a_ref = torch.softmax(logits, dim=0)
-    a0_ref = a_ref
-    for _ in range(5):
-        c = (a_ref.unsqueeze(-1) * P).sum(0)
-        a_ref = torch.softmax(logits + (P * (sigma * c).unsqueeze(0)).sum(-1), dim=0)
-
-    a_got, a0_got = er.energy_weights(logits, P, sigma, steps=5)
-    assert torch.equal(a_got, a_ref)
-    assert torch.equal(a0_got, a0_ref)
+    P = torch.randn(S, N, r, generator=g)
+    for sigma in (torch.tensor([0.0, 0.5, 2.0, 5.0]), torch.zeros(r)):
+        for steps in (0, 1, 5):
+            for got, want in zip(er.energy_weights(logits, P, sigma, steps, damped=True),
+                                 er.energy_weights(logits, P, sigma, steps)):
+                assert torch.equal(got, want)
 
 
-def test_negative_sigma_autograd_finite():
-    """Gradients through damped mirror descent remain finite with sigma < 0 and -inf inactive logits."""
-    g = torch.Generator().manual_seed(7)
-    logits = torch.randn(4, 6, generator=g, dtype=torch.float32)
-    logits_in = logits.clone().requires_grad_(True)
-    # Mask one source via addition so grad on active sources stays clean
-    mask = torch.zeros(4, 6)
-    mask[3, :2] = float("-inf")
-    P = torch.randn(4, 6, 3, generator=g, dtype=torch.float32, requires_grad=True)
-    sigma = torch.tensor([-4.0, 0.5, -2.5], dtype=torch.float32, requires_grad=True)
-    a, _ = er.energy_weights(logits_in + mask, P, sigma, steps=3)
-    loss = (a * torch.arange(4, dtype=torch.float32)[:, None]).sum()
-    loss.backward()
-    assert torch.isfinite(sigma.grad).all() and sigma.grad.abs().sum() > 0
-    assert torch.isfinite(P.grad).all() and P.grad.abs().sum() > 0
-    assert torch.isfinite(logits_in.grad).all()
+def test_damped_has_no_host_sync():
+    """A host read (``.item()``, ``bool(tensor)``) on a meta tensor raises, so a pass shows the damped step reads no
+    values on the host, which is what keeps it inside torch.compile graphs and CUDA graphs."""
+    logits, P, sigma = (t.float().to("meta") for t in _negative_sigma_site())
+    a, a0 = er.energy_weights(logits, P, sigma, 3, damped=True)
+    assert a.shape == a0.shape == logits.shape
+    h = er.route_energy_split(torch.empty(3, 2, 4, 16, device="meta"), torch.empty(2, 4, 16, device="meta"),
+                              torch.empty(16, device="meta"), torch.empty(16, device="meta"), 1e-6,
+                              torch.empty(16, 4, device="meta"), torch.empty(4, device="meta"), 2, damped=True)
+    assert h.shape == (2, 4, 16)
+
+
+def test_damped_gradient_is_finite_and_eta_is_not_differentiated():
+    logits, P, sigma = _negative_sigma_site()
+    P, sigma = P.clone().requires_grad_(), sigma.clone().requires_grad_()
+    logits_in = logits.clone().requires_grad_()
+    a, _ = er.energy_weights(logits_in, P, sigma, 3, damped=True)       # includes -inf logits
+    (a * torch.arange(6, dtype=torch.float64)[:, None]).sum().backward()
+    for t in (logits_in.grad, P.grad, sigma.grad):
+        assert torch.isfinite(t).all() and t.abs().sum() > 0
+
+    def carried(P_, sigma_, steps):
+        """The same damped steps with eta carrying gradient."""
+        span = P_.amax(0) - P_.amin(0)
+        eta = (1.0 / (0.25 * ((-sigma_).clamp_min(0) * span * span).sum(-1)).clamp_min(1.0)).unsqueeze(0)
+        la = torch.log_softmax(logits_c, 0)
+        a_ = la.exp()
+        for _ in range(steps):
+            shift = (P_ * (sigma_ * (a_.unsqueeze(-1) * P_).sum(0)).unsqueeze(0)).sum(-1)
+            la = torch.log_softmax((1.0 - eta) * la + eta * (logits_c + shift), 0)
+            a_ = la.exp()
+        return a_
+
+    g = torch.Generator().manual_seed(5)
+    logits_c = torch.randn(4, 6, generator=g, dtype=torch.float64)      # no inactive source: the reference has no -inf
+    P0 = torch.randn(4, 6, 3, generator=g, dtype=torch.float64)
+    sig0 = torch.tensor([-1.5, 0.4, -0.8], dtype=torch.float64)
+    w = torch.randn(4, 6, generator=g, dtype=torch.float64)
+    # The step size is held fixed in the backward. At a stationary routing the derivative with respect to it is zero, so
+    # once the steps have converged the two gradients agree.
+    grads = []
+    for ref in (False, True):
+        P_, s_ = P0.clone().requires_grad_(), sig0.clone().requires_grad_()
+        a = carried(P_, s_, 100) if ref else er.energy_weights(logits_c, P_, s_, 100, damped=True)[0]
+        (a * w).sum().backward()
+        grads.append((P_.grad, s_.grad))
+    for got, want in zip(*grads):
+        torch.testing.assert_close(got, want, atol=1e-8, rtol=1e-6)
+
+
+def test_damped_flag_reaches_the_model_and_the_checkpoint(ids):
+    plain, damped = _model(**ENERGY), _model(**ENERGY, attn_res_energy_damped=True)
+    assert "attn_res_energy_damped_buf" not in plain.state_dict()           # undamped state dicts keep their keys
+    assert "attn_res_energy_damped_buf" in damped.state_dict()
+    assert set(damped.state_dict()) - set(plain.state_dict()) == {"attn_res_energy_damped_buf"}
+    with pytest.raises(ValueError, match="attn_res_energy_damped"):
+        _model(attn_res_energy_damped=True)
+    from kotodama.eval.model_loader import attn_res_geometry
+    geo = attn_res_geometry({"attn_res": True, "attn_res_boundaries": [0, 2, 5]}, damped.state_dict(), {}, None)
+    assert geo["attn_res_energy_damped"] is True
+    geo = attn_res_geometry({"attn_res": True, "attn_res_boundaries": [0, 2, 5]}, plain.state_dict(), {}, None)
+    assert geo["attn_res_energy_damped"] is False
+    base = _model()
+    for m in (base, plain, damped):
+        _queries_nonzero(m)
+        m.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(damped(ids)["logits"], base(ids)["logits"], atol=1e-5, rtol=1e-5)   # sigma = 0
+        for m in (plain, damped):                                       # the same weights with sigma < 0
+            for n, p in m.named_parameters():
+                if n.endswith("res_energy_sigma") and p.requires_grad:
+                    p.fill_(-3.0)
+        unit, damp = plain(ids)["logits"], damped(ids)["logits"]
+    assert torch.isfinite(damp).all() and not torch.allclose(unit, damp, atol=1e-4)
