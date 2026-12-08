@@ -582,7 +582,7 @@ def score(st: _State, req: StrandScoreRequest) -> dict[str, Any]:
     k = model.config.strand_k
     eps = _episodes(st, req)
     if req.mode == "merged":
-        res = [_score_merged(st, req, trunk, prefixes) for trunk, prefixes, _ in eps]
+        res = _score_merged(st, req, eps)
         if req.episodes is None:
             return {"candidates": req.candidates, "mode": "merged", **res[0]}
         return {"candidates": req.candidates, "mode": "merged", "episodes": res}
@@ -642,39 +642,69 @@ def score(st: _State, req: StrandScoreRequest) -> dict[str, Any]:
     return {"candidates": req.candidates, "episodes": results}
 
 
-def _score_merged(st: _State, req: StrandScoreRequest, trunk: list[int], prefixes: list[list[int]]) -> dict[str, Any]:
-    """The merged text's log-probability of each candidate after the trunk: every row holds the trunk (tick -1) and
-    the candidate (tick 0), the rows merged mid-stack under the request's mix, as merged generation reads them."""
+def _score_merged(st: _State, req: StrandScoreRequest, eps: list[_Episode]) -> list[dict[str, Any]]:
+    """The merged text's log-probability of each candidate after each episode's trunk: every row holds the trunk
+    (tick -1) and the candidate (tick 0), the rows merged mid-stack under the request's mix, as merged generation reads
+    them. Every (episode, candidate) pair is one episode of a single merged prefill (a decoder sized to the request)."""
     model, tok, dev = st.model, st.tokenizer, st.device
     k = model.config.strand_k
-    if any(prefixes):
+    if any(any(p) for _, ps, _ in eps for p in ps):
         raise ValueError("merged mode takes the trunk only (every row holds the same text)")
     if req.mix == "confidence":
         raise ValueError("score takes a fixed mix (K weights or the learned merge), not 'confidence'")
-    if getattr(model, "strand_merge", None) is None:
+    merge = getattr(model, "strand_merge", None)
+    if merge is None:
         raise ValueError("merged mode needs a model with a merge (strand_team)")
     cands = [_encode(tok, c) for c in req.candidates]
     if any(not c for c in cands):
         raise ValueError("every candidate needs at least one token")
-    length = len(trunk) + max(len(c) for c in cands)
+    n_c = len(cands)
+    pairs = [(trunk, cand) for trunk, _, _ in eps for cand in cands]
+    length = max(len(t) + len(c) for t, c in pairs)
     if length > st.max_len:
         raise ValueError(f"episode of {length} tokens exceeds the context ({st.max_len})")
-    per, tokens = [], []
+    b = len(pairs)
+    if b * k * length > st.max_rows * st.max_len:
+        raise ValueError(f"{len(eps)} episodes x {n_c} candidates x {k} rows x {length} tokens exceeds the server's "
+                         f"budget ({st.max_rows} rows x {st.max_len} tokens, --strands-max-rows)")
+    ids = torch.zeros(b * k, length, dtype=torch.long)
+    ticks = torch.full((b * k, length), PAD_TICK, dtype=torch.long)
+    valid = torch.zeros(b * k, length, dtype=torch.bool)
+    for p, (trunk, cand) in enumerate(pairs):
+        row = trunk + cand
+        rs = slice(p * k, (p + 1) * k)
+        ids[rs, :len(row)] = torch.tensor(row)
+        ticks[rs, :len(trunk)] = -1
+        ticks[rs, len(trunk):len(row)] = 0
+        valid[rs, :len(row)] = True
     with applied(model, req):
+        fixed = None
+        if isinstance(req.mix, list):
+            fixed = merge.fixed_weights(1, 1, dev, merge._present(None))[0, 0].expand(b, length, k)
+        dec = StrandDecoder(model, b, "merged", capacity=length)
+        held = merge.mix
+        merge.mix = None if fixed is not None else held
+        try:
+            h = _call(dev, dec.feed, ids.to(dev), ticks.to(dev), valid.to(dev), merge_mix=fixed).hidden
+        finally:
+            merge.mix = held
         w32 = model.get_lm_head_weight().detach().float()
-        for cand in cands:
-            row = trunk + cand
-            ids = torch.tensor([row] * k, device=dev)
-            ticks = torch.tensor([[-1] * len(trunk) + [0] * len(cand)] * k, device=dev)
-            h = _call(dev, model, ids, strand_ticks=ticks, return_hidden=True, strand_merge_mid=True)["hidden"]
-            pos = torch.arange(len(trunk) - 1, len(row) - 1, device=dev)
-            lp = torch.log_softmax(h[0, pos].float() @ w32.T, -1)
-            vals = lp.gather(-1, torch.tensor(cand, device=dev)[:, None]).squeeze(-1).tolist()
+        where = [(p, len(t) - 1 + j, tt) for p, (t, c) in enumerate(pairs) for j, tt in enumerate(c)]
+        lp = torch.log_softmax(h[torch.tensor([w[0] for w in where], device=dev),
+                                 torch.tensor([w[1] for w in where], device=dev)].float() @ w32.T, -1)
+        picked = lp.gather(-1, torch.tensor([w[2] for w in where], device=dev)[:, None]).squeeze(-1).tolist()
+    out, at = [], 0
+    for e in range(len(eps)):
+        per, tokens = [], []
+        for c in range(n_c):
+            vals = picked[at:at + len(cands[c])]
+            at += len(cands[c])
             tokens.append([round(v, 5) for v in vals])
             per.append(sum(vals))
-    probs = torch.softmax(torch.tensor(per, dtype=torch.float64), 0).tolist()
-    return {"merged": {"logprob": [round(v, 5) for v in per], "prob": [round(p, 5) for p in probs],
-                       "token_logprobs": tokens}}
+        probs = torch.softmax(torch.tensor(per, dtype=torch.float64), 0).tolist()
+        out.append({"merged": {"logprob": [round(v, 5) for v in per], "prob": [round(p_, 5) for p_ in probs],
+                               "token_logprobs": tokens}})
+    return out
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────
