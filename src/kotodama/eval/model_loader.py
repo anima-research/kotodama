@@ -71,6 +71,7 @@ def attn_res_geometry(stated: dict[str, Any] | None, state: dict[str, Any], publ
         # An energy-routed checkpoint describes itself: steps from its saved buffer, rank from U's width.
         out["attn_res_energy_steps"] = int(state["attn_res_energy_steps_buf"])
         out["attn_res_energy_rank"] = int(state["attn_res_energy_U"].shape[1])
+        out["attn_res_energy_damped"] = "attn_res_energy_damped_buf" in state
     if out["attn_res"] and "attn_res_boundaries" not in out and "attn_res_n_blocks" not in out:
         bounds = published.get("attn_res_boundaries")
         source = "the published config"

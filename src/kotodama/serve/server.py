@@ -484,6 +484,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # An energy-routed checkpoint describes itself: steps from its saved buffer, rank from U's width.
         model_cfg["attn_res_energy_steps"] = int(state_dict["attn_res_energy_steps_buf"])
         model_cfg["attn_res_energy_rank"] = int(state_dict["attn_res_energy_U"].shape[1])
+        model_cfg["attn_res_energy_damped"] = "attn_res_energy_damped_buf" in state_dict
         config = KotodamaModelConfig(**model_cfg)
         logger.info("Energy-routed checkpoint: %d steps, rank %d", config.attn_res_energy_steps,
                     config.attn_res_energy_rank)

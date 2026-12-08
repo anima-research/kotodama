@@ -568,6 +568,7 @@ def build_model_config(args: argparse.Namespace) -> KotodamaModelConfig:
     model_kwargs["attn_res_freeze_unused"] = getattr(args, "attn_res_freeze_unused", True)
     model_kwargs["attn_res_energy_steps"] = getattr(args, "attn_res_energy_steps", 0)
     model_kwargs["attn_res_energy_rank"] = getattr(args, "attn_res_energy_rank", 32)
+    model_kwargs["attn_res_energy_damped"] = getattr(args, "attn_res_energy_damped", False)
     model_kwargs["attn_res_energy_impl"] = getattr(args, "attn_res_energy_impl", "torch")
     if args.attn_res_boundaries:
         model_kwargs["attn_res_boundaries"] = [int(x) for x in args.attn_res_boundaries.split(",")]
@@ -2600,6 +2601,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--attn_res_energy_rank", type=int, default=32,
         help="Energy routing: width of the shared source projection U",
+    )
+    p.add_argument(
+        "--attn_res_energy_damped", action="store_true", default=False,
+        help="Energy routing: take each mirror-descent step with the per-token size 1 / max(L, 1) "
+             "(kotodama.model.energy_route), which keeps the energy decreasing when a sigma is negative. Off: the "
+             "unit step. The checkpoint records the choice, and loaders enable it from the weights",
     )
     p.add_argument(
         "--attn_res_energy_impl", choices=["torch", "fused", "fused_block"], default="torch",
