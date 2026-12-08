@@ -20,9 +20,9 @@ BASE = dict(hidden_size=64, num_layers=7, num_attention_heads=4, num_kv_heads=2,
             loop_start=1, loop_len=2, loop_times=2, attn_res_energy_steps=2, attn_res_energy_rank=8)
 
 
-def _model(impl: str) -> KotodamaModel:
+def _model(impl: str, damped: bool = False) -> KotodamaModel:
     torch.manual_seed(20261119)
-    m = KotodamaModel(KotodamaModelConfig(**BASE, attn_res_energy_impl=impl))
+    m = KotodamaModel(KotodamaModelConfig(**BASE, attn_res_energy_impl=impl, attn_res_energy_damped=damped))
     g = torch.Generator().manual_seed(7)
     with torch.no_grad():
         for name, p in m.named_parameters():
@@ -52,10 +52,12 @@ def test_flag_reaches_the_config():
         sys.argv = old
 
 
-def test_energy_for_carries_the_impl():
-    m = _model("fused")
-    U, sigma, steps, impl, cache = m._energy_for(m.layers[2], "attn")
-    assert impl == "fused" and steps == 2 and U.shape == (64, 8) and sigma.shape == (8,) and cache is None
+def test_energy_for_carries_the_impl_and_the_damped_flag():
+    for damped in (False, True):
+        m = _model("fused", damped)
+        U, sigma, steps, impl, cache, flag = m._energy_for(m.layers[2], "attn")
+        assert impl == "fused" and steps == 2 and U.shape == (64, 8) and sigma.shape == (8,) and cache is None
+        assert flag is damped
 
 
 def test_cpu_call_falls_back_to_the_torch_op():
@@ -64,14 +66,16 @@ def test_cpu_call_falls_back_to_the_torch_op():
     qw, nw = torch.randn(64, generator=g), 1 + 0.1 * torch.randn(64, generator=g)
     U, sigma = torch.randn(64, 8, generator=g) / 8, torch.randn(8, generator=g)
     assert not ef.fused_supported(c, p, U, 2)
-    assert torch.equal(ef.route_energy_split_fused(c, p, qw, nw, 1e-5, U, sigma, 2),
-                       er.route_energy_split(c, p, qw, nw, 1e-5, U, sigma, 2))
+    for damped in (False, True):
+        assert torch.equal(ef.route_energy_split_fused(c, p, qw, nw, 1e-5, U, sigma, 2, damped),
+                           er.route_energy_split(c, p, qw, nw, 1e-5, U, sigma, 2, damped))
 
 
+@pytest.mark.parametrize("damped", [False, True])
 @pytest.mark.parametrize("impl", ["fused", "fused_block"])
-def test_cpu_model_is_the_same_with_either_impl(impl):
+def test_cpu_model_is_the_same_with_either_impl(impl, damped):
     ids = torch.randint(3, 199, (2, 24), generator=torch.Generator().manual_seed(3))
-    a, b = _model("torch").eval(), _model(impl).eval()
+    a, b = _model("torch", damped).eval(), _model(impl, damped).eval()
     with torch.no_grad():
         assert torch.equal(a(ids)["logits"], b(ids)["logits"])
     a.train(), b.train()
@@ -118,6 +122,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("damped", [False, True])
 @pytest.mark.parametrize("n,sigma_scale,B,T", [(1, 0.0, 2, 128), (3, 0.0, 2, 128), (3, 0.3, 2, 128), (5, 0.3, 2, 128),
                                                # BT = 6912 and 26624: token counts whose BT // n_chunks is not a
                                                # multiple of the dx kernel's BLOCK_T (an out-of-bounds read before)
@@ -125,7 +130,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
                                                # BT = 8384 = 64 x 131: 88 chunks of 96 tokens, the last one 32 tokens
                                                # long (its other BLOCK_T steps are masked out)
                                                (3, 0.3, 64, 131)])
-def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T):
+def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T, damped):
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(100 * n + int(10 * sigma_scale))
     D, r = 256, 32
@@ -137,11 +142,14 @@ def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T):
 
     def run(fn, leaves, grad):
         xs = [t.detach().clone().requires_grad_() for t in leaves]
-        h = fn(xs[0], xs[1], xs[2], xs[3], 1e-5, xs[4], xs[5], 2)
+        h = fn(xs[0], xs[1], xs[2], xs[3], 1e-5, xs[4], xs[5], 2, damped)
         h.backward(grad.to(h.dtype))
         return [h.detach()] + [x.grad for x in xs]
 
     truth = run(er.route_energy_split, [v.double() for v in bf], dh.double())
+    if damped and sigma_scale > 0:             # a negative sigma damps the step: the damped route is not the unit one
+        unit = er.route_energy_split(*[v.double() for v in bf[:4]], 1e-5, bf[4].double(), bf[5].double(), 2)
+        assert _rel(unit, truth[0]) > 1e-3
     ref = run(er.route_energy_split, bf, dh.to(torch.bfloat16))
     assert ef.fused_supported(bf[0], bf[1], bf[4], 2)
     fused = run(ef.route_energy_split_fused, bf, dh.to(torch.bfloat16))
@@ -153,8 +161,9 @@ def test_fused_matches_the_torch_op_within_its_own_error(n, sigma_scale, B, T):
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("damped", [False, True])
 @pytest.mark.parametrize("n,sigma_scale,Q", [(1, 0.3, 2), (3, 0.0, 3), (3, 0.3, 3), (6, 0.3, 4)])
-def test_block_batched_matches_the_torch_op_within_its_own_error(n, sigma_scale, Q):
+def test_block_batched_matches_the_torch_op_within_its_own_error(n, sigma_scale, Q, damped):
     """energy_block_terms + route_energy_cached over Q sites (own partial, qw, norm weight, σ; shared committed and U)
     against the PyTorch op per site in fp64: every site's h and the block's gradients."""
     dev = torch.device("cuda")
@@ -172,10 +181,10 @@ def test_block_batched_matches_the_torch_op_within_its_own_error(n, sigma_scale,
         lv = [[cv(t) for t in site] for site in sites]
         if batched:
             caches, dacc = ef.energy_block_terms(c, [s[2] for s in lv], [s[1] for s in lv], U, 1e-5)
-            hs = [ef.route_energy_cached(c, p, caches[j], dacc, qw, nw, 1e-5, U, sig, 2)
+            hs = [ef.route_energy_cached(c, p, caches[j], dacc, qw, nw, 1e-5, U, sig, 2, damped)
                   for j, (p, qw, nw, sig) in enumerate(lv)]
         else:
-            hs = [er.route_energy_split(c, p, qw, nw, 1e-5, U, sig, 2) for p, qw, nw, sig in lv]
+            hs = [er.route_energy_split(c, p, qw, nw, 1e-5, U, sig, 2, damped) for p, qw, nw, sig in lv]
         torch.autograd.backward(hs, grad_tensors=[d.to(h.dtype) for d, h in zip(dhs, hs)])
         return ([torch.cat([h.detach().flatten() for h in hs]), c.grad, U.grad]
                 + [torch.cat([s[i].grad.flatten() for s in lv]) for i in range(4)])
@@ -233,16 +242,17 @@ def test_fused_block_model_is_within_the_bf16_floor_and_never_routes_per_site(re
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
-def test_fused_runs_under_torch_compile():
+@pytest.mark.parametrize("damped", [False, True])
+def test_fused_runs_under_torch_compile(damped):
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(5)
     D, B, T, r = 256, 1, 128, 32
     bf = lambda *s, sc=1.0: (torch.randn(*s, device=dev, generator=g) * sc).to(torch.bfloat16)
     leaves = [bf(2, B, T, D).requires_grad_(), bf(B, T, D).requires_grad_(), bf(D, sc=0.02).requires_grad_(),
               (1 + 0.1 * bf(D)).requires_grad_(), bf(D, r, sc=D ** -0.5).requires_grad_(), bf(r, sc=0.3).requires_grad_()]
-    eager = ef.route_energy_split_fused(leaves[0], leaves[1], leaves[2], leaves[3], 1e-5, leaves[4], leaves[5], 2)
+    eager = ef.route_energy_split_fused(leaves[0], leaves[1], leaves[2], leaves[3], 1e-5, leaves[4], leaves[5], 2, damped)
     comp = torch.compile(ef.route_energy_split_fused, fullgraph=True)(
-        leaves[0], leaves[1], leaves[2], leaves[3], 1e-5, leaves[4], leaves[5], 2)
+        leaves[0], leaves[1], leaves[2], leaves[3], 1e-5, leaves[4], leaves[5], 2, damped)
     assert torch.equal(eager, comp)
     comp.float().sum().backward()
     assert all(x.grad is not None and torch.isfinite(x.grad.float()).all() for x in leaves)
