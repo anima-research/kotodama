@@ -480,15 +480,22 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         loaded = _load_checkpoint(ckpt_path)
 
     state_dict = loaded.get("model", loaded)
-    if "attn_res_energy_U" in state_dict and config.attn_res_energy_steps == 0:
-        # An energy-routed checkpoint describes itself: steps from its saved buffer, rank from U's width.
-        model_cfg["attn_res_energy_steps"] = int(state_dict["attn_res_energy_steps_buf"])
-        model_cfg["attn_res_energy_rank"] = int(state_dict["attn_res_energy_U"].shape[1])
-        model_cfg["attn_res_energy_damped"] = "attn_res_energy_damped_buf" in state_dict
-        config = KotodamaModelConfig(**model_cfg)
-        logger.info("Energy-routed checkpoint: %d steps, rank %d", config.attn_res_energy_steps,
-                    config.attn_res_energy_rank)
-        model = KotodamaModel(config, init_weights=False)
+    if "attn_res_energy_U" in state_dict:
+        # An energy-routed checkpoint describes itself: steps from its saved buffer, rank from U's width (unless the
+        # config states steps), and the damped step from its buffer (unless the config states it).
+        inferred: dict[str, int | bool] = {}
+        if config.attn_res_energy_steps == 0:
+            inferred["attn_res_energy_steps"] = int(state_dict["attn_res_energy_steps_buf"])
+            inferred["attn_res_energy_rank"] = int(state_dict["attn_res_energy_U"].shape[1])
+        damped = "attn_res_energy_damped_buf" in state_dict
+        if "attn_res_energy_damped" not in model_cfg and damped != config.attn_res_energy_damped:
+            inferred["attn_res_energy_damped"] = damped
+        if inferred:
+            model_cfg.update(inferred)
+            config = KotodamaModelConfig(**model_cfg)
+            logger.info("Energy-routed checkpoint: %d steps, rank %d, damped %s", config.attn_res_energy_steps,
+                        config.attn_res_energy_rank, config.attn_res_energy_damped)
+            model = KotodamaModel(config, init_weights=False)
     model.load_state_dict(state_dict, strict=True)
     if config.attn_res_energy_steps > 0 and os.environ.get("KOTODAMA_ENERGY_OFF") == "1":
         # Ablation: the same weights served with the one-softmax router (the energy's steps set to 0).

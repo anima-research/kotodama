@@ -15,11 +15,23 @@ complementary ones. ``steps`` rounds of mirror descent with unit step on the sim
 whose fixed point is a stationary point of E. The gradient of E is analytic, so training needs no second-order
 autodiff. With sigma = 0 (its initialisation) the weights are exactly the default softmax.
 
-The unit step is a majorisation step only while no sigma_j is negative. A negative sigma_j makes its term of E convex
-in a, and the unit step can then overshoot and raise E. ``damped=True`` takes the step in log space with size
-eta = 1 / max(L, 1) per token, where L = 1/4 * sum_{sigma_j < 0} (-sigma_j) (max_s P_sj - min_s P_sj)^2 over the active
-sources bounds the l1-smoothness of that convex part, so E decreases at every step. eta is exactly 1 when no sigma is
-negative, and the damped step is then the unit step. The fixed points are the same with or without damping.
+The unit step is guaranteed to lower E only while the convex part of E is smooth enough (L <= 1 below). A negative
+sigma_j makes its term of E convex in a, and with large enough P the unit step can then overshoot and raise E.
+``damped=True`` takes the step
+
+    log a^(k+1) = log_softmax((1 - eta) log a^(k) + eta (l + P (sigma * c^(k)))),
+
+with eta = 1 / max(L, 1) per token, where L = 1/4 * sum_{sigma_j < 0} (-sigma_j) (max_s P_sj - min_s P_sj)^2 over the
+active sources. It is a Bregman proximal step: write E = g + H with H(a) = sum_s a_s log a_s; then a^(k+1) minimises
+<grad g(a^(k)), b> + H(b) + (1/eta - 1) KL(b || a^(k)) over the simplex. g's terms with sigma_j >= 0 are concave and its
+convex part has l1-smoothness at most L (``_damped_eta``), so the three-point inequality of that minimisation, with
+Pinsker's inequality on both KL directions, gives
+
+    E(a^(k+1)) - E(a^(k)) <= 1/2 ||a^(k+1) - a^(k)||_1^2 (L + 1 - 2/eta).
+
+Every eta <= 2 / (1 + L) therefore lowers E, and 1 / max(L, 1) is within that bound. eta is exactly 1 when L <= 1 (in
+particular when no sigma is negative), and the damped step is then the unit step. The fixed points are the same with
+or without damping. eta is a function of P and sigma, and gradients flow through it.
 """
 from __future__ import annotations
 
@@ -77,21 +89,19 @@ def _damped_eta(lf: torch.Tensor, Pf: torch.Tensor, sig: torch.Tensor) -> torch.
 
     For a, a' on the simplex, sum_s (a'_s - a_s) = 0 gives |c'_j - c_j| <= 1/2 span_j ||a' - a||_1, with span_j the
     range of P_.j over the active sources. The convex part 1/2 sum_{sigma_j<0} (-sigma_j) c_j^2 of E therefore has
-    l1-smoothness at most L = 1/4 sum_{sigma_j<0} (-sigma_j) span_j^2, and mirror descent with step 1 / L on it is
-    monotone. eta = 1 whenever L <= 1, in particular when no sigma is negative.
+    l1-smoothness at most L = 1/4 sum_{sigma_j<0} (-sigma_j) span_j^2, and the module docstring's bound makes every
+    step with eta <= 2 / (1 + L) lower E. eta = 1 whenever L <= 1, in particular when no sigma is negative.
 
-    eta is a step-size rule and carries no gradient (``detach``). The damped map has the unit step's fixed points,
-    so a converged routing does not depend on eta, and the derivative of a step with respect to eta vanishes at a
-    stationary a: the step's softmax argument moves by eta * (l + shift - log a), which is constant across sources
-    there, and the softmax ignores a constant. A gradient through eta would add only the subgradient of max / min over
-    sources (and a matching term in every fused backward kernel) to a backward that already equals the exact one in
-    the converged limit. At the few steps used in training the two differ by a few percent."""
+    eta carries gradient to P and sigma: the routing after a finite number of steps depends on it (only the fixed
+    points do not). At the kinks the gradient is autograd's subgradient: a max or min tied across sources splits its
+    gradient evenly between them, and the gradient passes at L = 1 and at sigma_j = 0. The fused backward
+    (kotodama.model.energy_fused) takes the same subgradient."""
     finite = torch.isfinite(lf).unsqueeze(-1)                                  # (S, ..., 1)
     p_max = Pf.masked_fill(~finite, float("-inf")).amax(dim=0)
     p_min = Pf.masked_fill(~finite, float("inf")).amin(dim=0)
     span = (p_max - p_min).clamp_min(0.0)                                      # 0 for a token with no active source
     L = 0.25 * ((-sig).clamp_min(0.0) * span * span).sum(dim=-1)               # (...)
-    return (1.0 / L.clamp_min(1.0)).detach()
+    return 1.0 / L.clamp_min(1.0)
 
 
 def energy(a: torch.Tensor, logits: torch.Tensor, P: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:

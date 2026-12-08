@@ -6,8 +6,8 @@ once per kernel:
 - F-A ``_terms_kernel``: per source and token, ρ = rsqrt(mean(x²) + ε) and [P | ℓ] = ρ · x [nw ⊙ U | qw] (one tl.dot).
 - F-B ``_steps_mix_kernel``: the mirror-descent steps per token in registers, then h = Σ α_s x_s.
 - B-1 ``_g_kernel``: g_s = dh · x_s. B-S ``_steps_bwd_kernel``: the steps' closed-form backward per token (dℓ, dP, dσ,
-  the dρ coefficient). B-2 ``_dx_kernel``: dx for every source with split-K partials of dW = Σ ρ x ⊗ dP and
-  dq = Σ ρ dℓ x.
+  the dρ coefficient; under ``damped``, the gradient through the step size η as well). B-2 ``_dx_kernel``: dx for
+  every source with split-K partials of dW = Σ ρ x ⊗ dP and dq = Σ ρ dℓ x.
 Saved for backward: ρ, [P | ℓ] and α per site (small fp32), never the per-step tensors. Registered as
 ``kotodama::energy_split_fwd`` / ``energy_split_bwd`` custom ops, so compiled regions treat them as opaque.
 ``fused_supported`` says when a call can run here; ``route_energy_split_fused`` falls back to the PyTorch path otherwise.
@@ -106,10 +106,10 @@ if AVAILABLE:
 
 
     @triton.jit
-    def _eta(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED: tl.constexpr, S: tl.constexpr,
-             R_: tl.constexpr, RW_: tl.constexpr):
-        """The damped step size 1 / max(L, 1) per token, (BLOCK_T,): energy_route._damped_eta over the sources whose
-        ℓ is finite."""
+    def _span(pc_ptr, pp_ptr, PC_STRIDE, ell, t, BT, sid, N_COMMITTED: tl.constexpr, S: tl.constexpr,
+              R_: tl.constexpr, RW_: tl.constexpr):
+        """(max_s P, min_s P, their span) per token and rank column, each (BLOCK_T, R), over the sources whose ℓ is
+        finite (span 0 for a token with none)."""
         rr = tl.arange(0, R_)
         pmax = tl.full((t.shape[0], R_), float("-inf"), dtype=tl.float32)
         pmin = tl.full((t.shape[0], R_), float("inf"), dtype=tl.float32)
@@ -118,9 +118,22 @@ if AVAILABLE:
             act = (_row(ell, sid, s) > float("-inf"))[:, None]
             pmax = tl.where(act, tl.maximum(pmax, Ps), pmax)
             pmin = tl.where(act, tl.minimum(pmin, Ps), pmin)
-        span = tl.where(pmax >= pmin, pmax - pmin, 0.0)
-        L = 0.25 * tl.sum(tl.maximum(-sig, 0.0)[None, :] * span * span, axis=1)
-        return 1.0 / tl.maximum(L, 1.0)
+        return pmax, pmin, tl.where(pmax >= pmin, pmax - pmin, 0.0)
+
+
+    @triton.jit
+    def _lip(sig, span):
+        """L = 1/4 Σ_{σ_j < 0} (−σ_j) span_j² per token, (BLOCK_T,)."""
+        return 0.25 * tl.sum(tl.maximum(-sig, 0.0)[None, :] * span * span, axis=1)
+
+
+    @triton.jit
+    def _eta(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED: tl.constexpr, S: tl.constexpr,
+             R_: tl.constexpr, RW_: tl.constexpr):
+        """The damped step size 1 / max(L, 1) per token, (BLOCK_T,): energy_route._damped_eta over the sources whose
+        ℓ is finite."""
+        _pmax, _pmin, span = _span(pc_ptr, pp_ptr, PC_STRIDE, ell, t, BT, sid, N_COMMITTED, S, R_, RW_)
+        return 1.0 / tl.maximum(_lip(sig, span), 1.0)
 
 
     @triton.jit
@@ -202,9 +215,15 @@ if AVAILABLE:
                           R_: tl.constexpr, RW_: tl.constexpr, K: tl.constexpr, DAMPED: tl.constexpr,
                           BLOCK_T: tl.constexpr):
         """B-S: backward of the K steps per token (forward recomputed in registers). Writes dℓ (S, BT), dP (S, BT, R),
-        coef_s = dρ_s ρ_s³ / D (S, BT), and this program's dσ partial (R,). Under DAMPED each step is
-        a' = softmax((1 - η) log a + η z) with η held constant (energy_route._damped_eta): its backward sends
-        (1 - η) du to log a and η du to z, and log a = u - logsumexp(u) feeds back into the previous step's u."""
+        coef_s = dρ_s ρ_s³ / D (S, BT), and this program's dσ partial (R,).
+
+        Under DAMPED step k is a^(k+1) = softmax(u_k), u_k = (1 - η) log a^k + η z_k on the active sources, with
+        z_k = ℓ + P (σ ⊙ c^k) and η = 1 / max(L, 1) (energy_route._damped_eta). Its backward sends (1 - η) du_k to
+        log a^k, which log a^k = u_(k-1) - logsumexp(u_(k-1)) feeds back into the previous step, and η du_k to z_k.
+        η depends on P and σ, and its gradient dη = Σ_k Σ_s du_k,s (z_k,s - log a^k_s) reaches them through
+        L = 1/4 Σ_j relu(−σ_j) span_j², span_j = max_s P_sj − min_s P_sj, with dL = −η² dη where L ≥ 1 (0 below):
+        dσ_j += −1/4 dL span_j² where σ_j ≤ 0, and dspan_j = 1/2 dL relu(−σ_j) span_j goes to P_sj with +1 at the
+        column's max and −1 at its min, split evenly over ties: autograd's subgradient of the torch op."""
         pid = tl.program_id(0)
         t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
         sid = tl.arange(0, S_PAD)
@@ -222,6 +241,9 @@ if AVAILABLE:
         if DAMPED:
             eta = _eta(pc_ptr, pp_ptr, PC_STRIDE, sig, ell, t, BT, sid, N_COMMITTED, S, R_, RW_)
             la_prev = _logsoftmax0(ell)
+            la0 = la_prev                        # log a^0..log a^2, the steps' log a inputs (dη needs them)
+            la1 = la_prev
+            la2 = la_prev
         for k in tl.static_range(K):
             c = tl.zeros((BLOCK_T, R_), dtype=tl.float32)
             for s in tl.static_range(S):
@@ -235,6 +257,10 @@ if AVAILABLE:
             if DAMPED:
                 z = _damp(ell, z, la_prev, eta)
                 la_prev = _logsoftmax0(z)
+                if k == 0:
+                    la1 = la_prev
+                elif k == 1:
+                    la2 = la_prev
             a_new = _softmax0(z)
             if k == 0:
                 a1 = a_new
@@ -251,6 +277,7 @@ if AVAILABLE:
         dl = tl.zeros((S_PAD, BLOCK_T), dtype=tl.float32)
         dsig = tl.zeros((R_,), dtype=tl.float32)
         dla = tl.zeros((S_PAD, BLOCK_T), dtype=tl.float32)   # DAMPED: the gradient on log a of the step's output a
+        deta = tl.zeros((BLOCK_T,), dtype=tl.float32)        # DAMPED: the gradient on η
         for kk in tl.static_range(K):
             k = K - 1 - kk                       # step k maps a^k -> a^(k+1)
             if k == 0:
@@ -267,6 +294,7 @@ if AVAILABLE:
                 dz += dla - a_out * tl.sum(dla, axis=0)[None, :]
             dz = tl.where(smask, dz, 0.0)
             if DAMPED:
+                du = dz                          # the gradient on the step's softmax argument u_k
                 dla = (1.0 - eta)[None, :] * dz
                 dz = eta[None, :] * dz
             dl += dz
@@ -275,6 +303,18 @@ if AVAILABLE:
                 Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
                 c += _row(a_in, sid, s)[:, None] * Ps
             sc = c * sig[None, :]
+            if DAMPED:
+                if k == 0:
+                    la_in = la0
+                elif k == 1:
+                    la_in = la1
+                else:
+                    la_in = la2
+                zk = ell                         # z_k = ℓ + P (σ ⊙ c^k)
+                for s in tl.static_range(S):
+                    Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
+                    zk = tl.where(sid[:, None] == s, zk + tl.sum(Ps * sc, axis=1)[None, :], zk)
+                deta += tl.sum(tl.where(ell > float("-inf"), du * (zk - la_in), 0.0), axis=0)
             dc = tl.zeros((BLOCK_T, R_), dtype=tl.float32)
             for s in tl.static_range(S):
                 Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
@@ -293,6 +333,25 @@ if AVAILABLE:
         dz0 = a_list_0 * (da - tl.sum(a_list_0 * da, axis=0)[None, :])
         if DAMPED:
             dz0 += dla - a_list_0 * tl.sum(dla, axis=0)[None, :]
+            # η = 1 / max(L, 1): dL = −η² dη where L ≥ 1, and L's gradient to σ and (through the span) to P
+            pmax, pmin, span = _span(pc_ptr, pp_ptr, PC_STRIDE, ell, t, BT, sid, N_COMMITTED, S, R_, RW_)
+            dL = tl.where(_lip(sig, span) >= 1.0, -deta * eta * eta, 0.0)
+            dsig += tl.sum(tl.where((sig <= 0.0)[None, :], -0.25 * dL[:, None] * span * span, 0.0), axis=0)
+            dspan = tl.where(pmax >= pmin, 0.5 * dL[:, None] * tl.maximum(-sig, 0.0)[None, :] * span, 0.0)
+            n_max = tl.zeros((BLOCK_T, R_), dtype=tl.float32)
+            n_min = tl.zeros((BLOCK_T, R_), dtype=tl.float32)
+            for s in tl.static_range(S):
+                Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
+                act = (_row(ell, sid, s) > float("-inf"))[:, None]
+                n_max += tl.where(act & (Ps == pmax), 1.0, 0.0)
+                n_min += tl.where(act & (Ps == pmin), 1.0, 0.0)
+            for s in tl.static_range(S):
+                Ps = tl.load(_pl(pc_ptr, pp_ptr, s, t, BT, PC_STRIDE, N_COMMITTED, RW_) + rr[None, :])
+                act = (_row(ell, sid, s) > float("-inf"))[:, None]
+                share = (tl.where(act & (Ps == pmax), 1.0, 0.0) / tl.maximum(n_max, 1.0)
+                         - tl.where(act & (Ps == pmin), 1.0, 0.0) / tl.maximum(n_min, 1.0))
+                dp_addr = dp_ptr + (s * BT + t[:, None].to(tl.int64)) * R_ + rr[None, :]
+                tl.store(dp_addr, tl.load(dp_addr) + dspan * share)
         dl += tl.where(smask, dz0, 0.0)
         tl.store(dl_ptr + sid[:, None] * BT + t[None, :], dl, mask=smask)
         rho = tl.load(rho_ptr + sid[:, None] * BT + t[None, :], mask=smask, other=1.0)
