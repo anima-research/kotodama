@@ -195,6 +195,7 @@ _tokenizer: AutoTokenizer | None = None
 _attn_res_override: str = "config"   # config | on | off (CLI --attn_res)
 _attn_res_boundaries_override: str | None = None
 _rope_fp32_override: bool = False   # CLI --rope_fp32 (1B ladder arms)
+_attn_impl_override: str | None = None   # CLI --attn_impl: the attention backend, over the checkpoint's or preset's
 _device: torch.device = torch.device("cpu")
 _serve_mode: str = "base"
 _stop_token_ids: frozenset[int] = BASE_STOP_TOKEN_IDS
@@ -460,6 +461,9 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
                 int(x) for x in _attn_res_boundaries_override.split(",")]
         if _rope_fp32_override:
             model_cfg["rope_fp32"] = True
+    if _attn_impl_override:
+        # a checkpoint trained with an attention backend this GPU lacks (fa4 is Blackwell-only) serves on another
+        model_cfg = {**model_cfg, "attn_impl": _attn_impl_override}
     config = KotodamaModelConfig(**model_cfg)
     _max_seq_len = config.max_position_embeddings if max_seq_len is None else max_seq_len
     if not 16 <= _max_seq_len <= config.max_position_embeddings:
@@ -3438,6 +3442,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Override boundaries, comma ints (proxy DD-v1: 0,3,7,12,21,25)")
     parser.add_argument("--rope_fp32", action=argparse.BooleanOptionalAction, default=False,
                         help="Model config rope_fp32=True (the 1B ladder arms trained with it)")
+    parser.add_argument("--attn_impl", default=None, choices=["auto", "sdpa", "fa2", "fa4", "flex"],
+                        help="Attention backend over the checkpoint's or preset's (e.g. sdpa on a GPU without "
+                             "FlashAttention 4, which is Blackwell-only); default: the model config's")
     parser.add_argument("--default_repetition_penalty", type=float,
                         default=DEFAULT_REPETITION_PENALTY,
                         help="Repetition penalty used when a request does not set one "
@@ -3625,6 +3632,7 @@ if __name__ == "__main__":
     _attn_res_override = args.attn_res
     _attn_res_boundaries_override = args.attn_res_boundaries
     _rope_fp32_override = args.rope_fp32
+    _attn_impl_override = args.attn_impl
     _engine_arg = args.engine
     _strands_arg = args.strands
     _strands_max_rows_arg = args.strands_max_rows

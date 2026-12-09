@@ -66,6 +66,31 @@ def test_strands_checkpoint_loads_with_its_own_config(tmp_path, monkeypatch):
         server.load_model(str(tmp_path / "plain.pt"), device="cpu", engine="reference", strands=True)
 
 
+def test_attn_impl_override_replaces_the_checkpoint_config_backend(tmp_path, monkeypatch):
+    """--attn_impl: a strands checkpoint saved with one attention backend loads with another (fa4 is Blackwell-only),
+    with the same weights; without the flag the checkpoint's own backend stands."""
+    import types
+
+    from kotodama.serve import server
+
+    for name in server.load_model.__code__.co_names:
+        value = getattr(server, name, None)
+        if hasattr(server, name) and not callable(value) and not isinstance(value, types.ModuleType):
+            monkeypatch.setattr(server, name, value)
+    monkeypatch.setattr(server.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
+    ref = _tiny_strands_checkpoint(tmp_path / "strands.pt")
+    saved = torch.load(tmp_path / "strands.pt", weights_only=False)
+    saved["config"]["attn_impl"] = "fa4"
+    torch.save(saved, tmp_path / "strands-fa4.pt")
+    monkeypatch.setattr(server, "_attn_impl_override", "sdpa")
+    model, _ = server.load_model(str(tmp_path / "strands-fa4.pt"), device="cpu", engine="reference", strands=True)
+    assert model.config.attn_impl == "sdpa"
+    assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), ref.state_dict().values()))
+    monkeypatch.setattr(server, "_attn_impl_override", None)
+    model, _ = server.load_model(str(tmp_path / "strands.pt"), device="cpu", engine="reference", strands=True)
+    assert model.config.attn_impl == ref.config.attn_impl
+
+
 def test_strands_published_weights_load_with_release_keys_in_their_config(tmp_path, monkeypatch):
     """Published weights (model.safetensors + aliases.json + config.json, as on the Hub) of a looped strands model:
     config.json carries release keys beside the model config (name, step, tokenizer, tokens_consumed); --strands
