@@ -701,11 +701,11 @@ def train(args: argparse.Namespace) -> None:
                         weight_state.get("step", -1),
                         weight_state.get("tokens_consumed", 0) / 1e9)
 
-    # -- Warm resume (model + optimizer, reset step/data) -------------------------
+    # -- Warm resume (model weights only; step, data and schedule reset) ----------
     if getattr(args, "resume_warm", None):
         resume_path = Path(args.resume_warm)
         if is_main:
-            logger.info("Warm resume (model + optimizer): %s", resume_path)
+            logger.info("Warm resume (model weights only; fresh optimizer): %s", resume_path)
         load_path = resume_path
         if resume_path.name.endswith(".pt.zst"):
             import subprocess as _sp
