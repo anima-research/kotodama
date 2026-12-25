@@ -38,8 +38,10 @@ DATED = check_timelessness.DATED_RULE
 MARKER = check_timelessness.MARKER_RULE
 
 #: The surfaces a case can be written on. `data` is the control: the same sentence
-#: as a value in a payload, which no rule may read.
-SURFACES = ("comment", "docstring", "raise", "log", "data")
+#: as a value in a payload, which no rule may read. `shell` and `yaml` are a `#`
+#: comment in a launcher and in a config; `shell-data` and `yaml-data` are the same
+#: sentence as a quoted value there, which is data.
+SURFACES = ("comment", "docstring", "raise", "log", "data", "shell", "yaml", "shell-data", "yaml-data")
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,23 @@ class Case:
             )
         if self.surface == "data":
             return f"PAYLOAD = {{'note': {literal}}}\n"
+        if self.surface == "shell":
+            return f"#!/bin/bash\n# {self.text}\nset -euo pipefail\n"
+        if self.surface == "yaml":
+            return f"# {self.text}\nsteps: 10  # {self.text}\n"
+        if self.surface == "shell-data":
+            return f"#!/bin/bash\nNOTE={literal}\n"
+        if self.surface == "yaml-data":
+            return f"note: {literal}\n"
         raise AssertionError(f"unknown surface {self.surface!r}; expected one of {SURFACES}")
+
+    def suffix(self) -> str:
+        """The file extension the case is scanned under."""
+        if self.surface.startswith("shell"):
+            return ".sh"
+        if self.surface.startswith("yaml"):
+            return ".yaml"
+        return ".py"
 
     def label(self) -> str:
         return f"{self.surface}:{self.text[:60]}"
@@ -156,6 +174,11 @@ MUST_CATCH: tuple[Case, ...] = (
     ),
     Case("falling back to src/kotodama/analysis/absent.py", "log", frozenset({PATH})),
     Case("TODO: tighten this", "comment", frozenset({MARKER})),
+    # The same rules in a launcher's and a config's `#` comments.
+    Case("measured 2026-07-12 on the 3B corpus", "shell", frozenset({DATED})),
+    Case("See research/notes/v3-delta-memo for the cut.", "shell", frozenset({PRIVATE})),
+    Case("FIXME: raise the batch", "yaml", frozenset({MARKER})),
+    Case("the schedule of record, per prereg", "yaml", frozenset({CITATION})),
 )
 
 MUST_NOT_CATCH: tuple[Case, ...] = (
@@ -202,6 +225,11 @@ MUST_NOT_CATCH: tuple[Case, ...] = (
     # The same sentences as data: a payload value is not a claim.
     Case("the reason is in research/notes/some-memo.md, banked 2026-07-12", "data"),
     Case("we now cache the matrix; the split is no longer identical", "data"),
+    # Quoted values in a launcher or a config, and a `#` that does not open a comment.
+    Case("the reason is in research/notes/some-memo.md, banked 2026-07-12", "shell-data"),
+    Case("the reason is in research/notes/some-memo.md # banked 2026-07-12", "yaml-data"),
+    Case("The launcher reads the site profile before it starts the run.", "shell"),
+    Case("Constant learning rate after a 2,000-step warmup.", "yaml"),
 )
 
 EXEMPTED: tuple[Case, ...] = (
@@ -235,7 +263,7 @@ def run_case(
     date_allowlist: list,
 ) -> tuple[set[str], int]:
     """Both checkers over one case; returns (rules fired, dates exempted)."""
-    path = Path("case.py")
+    path = Path("case" + case.suffix())
     source = case.source()
     timeless, exempted = check_timelessness.scan_source(path, source, date_allowlist)
     referents = check_referents.scan_source(path, source, index, referent_allowlist)

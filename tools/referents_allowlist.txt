@@ -87,6 +87,13 @@ https?://[^\s`'"<>)\]]+
 \banalysis/lm_eval\w*/\S*
 \boutputs/[A-Za-z0-9_.<>/*=-]*
 
+# `/path/to/…` is the conventional placeholder for a path the operator fills in, in example configs and usage lines.
+(?<![\w.])/path/to/\S+
+
+# A path rooted at a site.env variable (`${KOTODAMA_DATA_ROOT}/…`) resolves on the operator's machine; the variable is
+# what this repository defines (site.env.example), and the rest names where that run writes.
+\$\{KOTODAMA_[A-Z_]+\}/\S*
+
 # A path rooted at a placeholder (`<checkpoint_dir>/inloop/step_<N>.jsonl`) is a schema
 # for where a run writes, the same as a path carrying `<` anywhere; the checker reads
 # the part after the placeholder as an absolute path, so the whole schema is masked.

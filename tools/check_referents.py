@@ -80,7 +80,7 @@ from tools.check_timelessness import (
     SKIP_DIRS,
     TimelessnessError,
     documentation_text,
-    iter_python_files,
+    iter_documented_files,
 )
 
 DEFAULT_ALLOWLIST = Path(__file__).resolve().parent / "referents_allowlist.txt"
@@ -522,7 +522,7 @@ def build_report(
     repo: Path = DEFAULT_REPO,
     allowlist_path: Path = DEFAULT_ALLOWLIST,
 ) -> ReferentReport:
-    """Run the check over every `.py` file under the given roots."""
+    """Run the check over every documented file (``check_timelessness.DOCUMENTED_SUFFIXES``) under the given roots."""
     resolved: list[Path] = []
     for root in roots:
         candidate = root.resolve()
@@ -546,7 +546,7 @@ def build_report(
 
     seen: set[Path] = set()
     for root in resolved:
-        for path in iter_python_files(root):
+        for path in iter_documented_files(root):
             if path in seen:
                 continue
             seen.add(path)

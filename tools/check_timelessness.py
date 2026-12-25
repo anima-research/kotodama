@@ -12,6 +12,9 @@ The gate targets prose a reader is meant to believe. Three surfaces carry it, an
     goes wrong, which is the worst moment to hand them a pointer they cannot
     follow or a date that explains nothing.
 
+Shell launchers and YAML configs (``HASH_COMMENT_SUFFIXES``) carry prose on one
+surface only, their `#` comments; their quoted values are data.
+
 Every other string literal is data — a fixture, a dict key, a filename, a JSON
 payload, a report line a run writes — and data is free to carry a date or a
 phrase that prose may not; a checker that policed it would cry wolf on ported
@@ -44,7 +47,7 @@ left behind, which does not.
 
 Usage
 -----
-    python tools/check_timelessness.py --root src/kotodama scripts tools tests --json g3.json
+    python tools/check_timelessness.py --root src/kotodama scripts tools tests configs --json g3.json
 """
 
 from __future__ import annotations
@@ -166,12 +169,20 @@ def load_allowlist(path: Path) -> list[re.Pattern[str]]:
     return patterns
 
 
-def iter_python_files(root: Path) -> list[Path]:
-    """Every `.py` file under `root`, excluding caches and virtual environments."""
+#: Files whose prose is their `#` comments: shell launchers and YAML configs. Their quoted strings are data.
+HASH_COMMENT_SUFFIXES = frozenset({".sh", ".yaml", ".yml"})
+#: Every file the documentation rules read: Python, plus the `#`-comment formats.
+DOCUMENTED_SUFFIXES = frozenset({".py"}) | HASH_COMMENT_SUFFIXES
+
+
+def iter_documented_files(root: Path) -> list[Path]:
+    """Every `.py`, `.sh`, `.yaml` and `.yml` file under `root`, excluding caches and virtual environments."""
     if root.is_file():
         return [root]
     out: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in DOCUMENTED_SUFFIXES or not path.is_file():
+            continue
         if any(part in SKIP_DIRS for part in path.parts):
             continue
         out.append(path)
@@ -316,6 +327,33 @@ def _blank_substitutions(chars: list[str], start: int, end: int) -> None:
         index += 1
 
 
+def _hash_comment_spans(source: str) -> list[Span]:
+    """The `#` comments of a shell or YAML file: a `#` at the start of a line or after whitespace, outside quotes, runs
+    to the end of the line. A shebang is not a comment. Quotes are tracked within one line, so a `#` inside a quoted
+    string (data) is not read as prose."""
+    spans: list[Span] = []
+    for number, line in enumerate(source.splitlines(), start=1):
+        if number == 1 and line.startswith("#!"):
+            continue
+        quote: str | None = None
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if quote is not None:
+                if char == "\\" and quote == '"':
+                    index += 2
+                    continue
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == "#" and (index == 0 or line[index - 1] in " \t"):
+                spans.append(Span(line=number, start=index, end=len(line)))
+                break
+            index += 1
+    return spans
+
+
 def documentation_text(path: Path, source: str) -> dict[int, str]:
     """Each prose-bearing line, with every column that is not prose blanked out.
 
@@ -324,12 +362,16 @@ def documentation_text(path: Path, source: str) -> dict[int, str]:
     extracting keeps every column where it was, so a reported line number and a
     match still land on what the reader sees.
 
+    In a shell or YAML file the prose is its `#` comments.
+
     Every other string literal is data: a fixture, a dict key, a filename, a JSON
     payload, a line a run writes into a report. Data may legitimately contain a
     date or a phrase this checker forbids in prose, so the rules stop at this
     boundary.
     """
     lines = source.splitlines()
+    if path.suffix in HASH_COMMENT_SUFFIXES:
+        return _mask(lines, _hash_comment_spans(source))
     spans: list[Span] = []
     try:
         tokens = tokenize.generate_tokens(iter(source.splitlines(keepends=True)).__next__)
@@ -344,7 +386,11 @@ def documentation_text(path: Path, source: str) -> dict[int, str]:
         raise TimelessnessError(f"{path}: syntax error at line {exc.lineno} ({exc.msg})") from exc
     for node in _prose_nodes(tree):
         spans.extend(_node_spans(node, lines))
+    return _mask(lines, spans)
 
+
+def _mask(lines: Sequence[str], spans: Sequence[Span]) -> dict[int, str]:
+    """Each line that holds a span, with every column outside the spans blanked."""
     masked: dict[int, list[str]] = {}
     for span in spans:
         if span.line - 1 >= len(lines):
@@ -416,7 +462,7 @@ def build_report(
     roots: Sequence[Path],
     allowlist_path: Path = DEFAULT_ALLOWLIST,
 ) -> TimelessnessReport:
-    """Run the check over every `.py` file under the given roots."""
+    """Run the check over every documented file (``DOCUMENTED_SUFFIXES``) under the given roots."""
     resolved: list[Path] = []
     for root in roots:
         candidate = root.resolve()
@@ -435,7 +481,7 @@ def build_report(
 
     seen: set[Path] = set()
     for root in resolved:
-        for path in iter_python_files(root):
+        for path in iter_documented_files(root):
             if path in seen:
                 continue
             seen.add(path)

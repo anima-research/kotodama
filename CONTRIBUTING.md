@@ -39,7 +39,8 @@ status value, a filename, a banked tag — which is content the program keys on,
 would break reading what is already banked. They do apply to prose a run writes for a human: a
 `note`, a `description` or a table caption in a report is read the way a comment is read, so it
 states the standing fact and cites nothing. The checkers see the first three surfaces; the fourth
-is a reviewer's catch. Inside an f-string, the substitutions are code and are read as such.
+is a reviewer's catch. Inside an f-string, the substitutions are code and are read as such. In a shell
+launcher or a YAML config, the prose is its `#` comments; a quoted value there is data.
 
 ### 1. State what is true now
 
@@ -154,7 +155,7 @@ A change merges when these pass. Each is a command you can run from the reposito
 |---|---|---|
 | tests | the CPU suite, across all cores (pytest-xdist, from the `dev` extra; `-n 0` runs it serially) | `.venv/bin/python -m pytest tests/` |
 | G2 test retention | a change that shrinks the suite shrinks the code by at least as many lines | `python -m tools.check_test_retention --base origin/main` |
-| G3 documentation | the two rules above | `python -m tools.check_timelessness --root src/kotodama scripts tools tests` and `python -m tools.check_referents --root src/kotodama scripts tools tests` |
+| G3 documentation | the two rules above, in Python and in the `#` comments of shell launchers and YAML configs | `python -m tools.check_timelessness --root src/kotodama scripts tools tests configs` and `python -m tools.check_referents --root src/kotodama scripts tools tests configs` |
 | G4 import closure | every module reachable from a script, a tool or a test; no orphans | `python -m tools.check_import_closure --package src/kotodama --roots scripts tests tools` |
 | parity | a change to model, serve or train code ships with a test or a parity check | the test beside it; the GPU parity scripts, in `scripts/utils/` and `scripts/benchmark/`, are listed by what they cover under "GPU receipts" in docs/USAGE.md |
 
