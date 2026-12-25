@@ -1114,9 +1114,7 @@ def train(args: argparse.Namespace) -> None:
     balance_windows = bool(getattr(args, "balance_windows", False))
     if balance_windows and not doc_masking:
         raise ValueError("--balance_windows deals document-masked windows; it needs --doc_masking")
-    varlen_dynamic = bool(getattr(args, "varlen_dynamic", False) and args.compile and doc_masking)
-    if is_main and getattr(args, "varlen_dynamic", False) and not varlen_dynamic:
-        logger.warning("--varlen_dynamic ignored: it needs --compile and --doc_masking")
+    varlen_dynamic = bool(getattr(args, "varlen_dynamic", True) and args.compile and doc_masking)
     data_seed = training_data_seed(args)
     if is_main and data_seed != args.seed:
         logger.info("Data order seed %d (init seed %d)", data_seed, args.seed)
@@ -2781,11 +2779,12 @@ def parse_args() -> argparse.Namespace:
         help="Use random tokens (for testing)",
     )
     p.add_argument(
-        "--manual_gc_interval", type=int, default=0,
-        help="N > 0: turn the automatic garbage collector off and run a full collection on every rank at the same "
-             "step boundary every N steps, so one rank's collection never stalls the others' collectives mid-step "
-             "(gc/gen2_* in the telemetry show the passes). After the first step every object alive is frozen "
-             "(gc.freeze), so those collections scan only objects made since.",
+        "--manual_gc_interval", type=int, default=50,
+        help="N > 0 (default 50): turn the automatic garbage collector off and run a full collection on every rank "
+             "at the same step boundary every N steps, so one rank's collection never stalls the others' "
+             "collectives mid-step (gc/gen2_* in the telemetry show the passes). After the first step every object "
+             "alive is frozen (gc.freeze), so those collections scan only objects made since. 0: the automatic "
+             "collector.",
     )
     p.add_argument(
         "--balance_windows", action="store_true",
@@ -3280,10 +3279,15 @@ def parse_args() -> argparse.Namespace:
                    help="At most this many spike captures per run (each is a full weights-only save).")
     p.add_argument(
         "--varlen_dynamic",
-        action="store_true",
-        help="With --compile --doc_masking: mark cu_seqlens' length dynamic from the first trace and pass "
-             "max_seqlen = --sequence_length (an exact upper bound) — one compile at startup instead of "
-             "per-rank recompiles on the first new doc count / max doc length.",
+        action="store_true", default=True,
+        help="On by default; applies with --compile --doc_masking: mark cu_seqlens' length dynamic from the first "
+             "trace and pass max_seqlen = --sequence_length (an exact upper bound), so there is one compile at "
+             "startup. Without it each rank recompiles on its first new document count and max length, at a "
+             "different step, and the other ranks wait in their next collective.",
+    )
+    p.add_argument(
+        "--no_varlen_dynamic", dest="varlen_dynamic", action="store_false",
+        help="Static varlen shapes: the per-batch max_seqlen and a recompile per new shape.",
     )
     p.add_argument(
         "--ac_budget",

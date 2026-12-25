@@ -27,7 +27,6 @@ mix_fraction: 0.0067
 seed: 17
 data_seed: 42
 inloop_evals: riders,induction
-varlen_dynamic: true
 
 save_schedule: "250M:1B,500M:end"
 anchor_tokens: ""
