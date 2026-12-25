@@ -348,3 +348,26 @@ tests/         CPU test suite
 The suite runs on CPU; GPU-only tests skip without CUDA. Kernel parity checks
 (`scripts/utils/*_parity.py`) and serving batteries
 (`scripts/benchmark/check_*.py`) run standalone on a GPU.
+
+### GPU receipts
+
+The GPU checks behind the shipped kernels, the decode engine, the serving stack and the FSDP2 trainer. Each one runs
+standalone on a GPU (the Python ones through `tools/run_py.sh`), its docstring or header comment gives its usage, and
+its output is the receipt that a change to the code it covers carries.
+
+| covers | script | what it checks |
+|---|---|---|
+| AttnRes Phase-1 kernels | `scripts/benchmark/attnres_p1_bench.py {variants,compiled,configs,roofline}` | forward and backward variants' parity and cost at a model's routing shapes; Triton-runtime vs inductor launch; every autotune config alone and the autotuner's pick; the cold-cache backward roofline |
+| AttnRes backward kernels | `scripts/utils/phase1_bwd_parity.py`, `scripts/utils/phase2_bwd_parity.py` | the v2 backward kernels against v1 and an fp64 autograd reference |
+| AttnRes kernel arguments | `scripts/utils/attnres_bt_runtime_parity.py`, `scripts/utils/attnres_eps_compat_parity.py` | the token count as a runtime argument, and the fp64-epsilon compat path, each bitwise against a kernel revision loaded from a directory |
+| batched Phase 1 | `scripts/utils/batch_p1_parity.py` | `KOTODAMA_BATCH_P1` against the per-sublayer path: loss and every gradient within the run-to-run floor |
+| AttnRes stack-gradient chain | `scripts/utils/stack_grad_chain_model_parity.py`, `scripts/benchmark/attnres_stack_grad.py` | `--attnres_stack_grad_chain`: whole-model gradients against an fp32 reference; one block's routing backward timed and compared bitwise across two source trees |
+| decode engine | `scripts/benchmark/validate_engine.py` | push-button: `decode_parity.py` against the eager-routing and Triton-routing references, then `bench_engine.py`, gated on the noise floor from `parity_noise_floor.py` |
+| decode cost | `scripts/benchmark/decode_waterfall.py`, `scripts/benchmark/profile_engine.py` | the eager reference loop's per-token cost by kernel bucket and context length; the engine's decode, prefill, extend and top-p cost |
+| regional compile | `scripts/benchmark/check_regional_engine.py`, `scripts/benchmark/check_regional_compile.py` | the regionally compiled engine and row decoders: compile cost, step cost, logits against the eager and whole-step paths |
+| row decoders | `scripts/benchmark/multi_decode_bench.py`, `scripts/benchmark/check_row_truncation.py` | batched rows against the single-stream engine, the cross-request batcher under load; compiled top-p / min-p truncation against the eager filter |
+| attention statistics | `scripts/benchmark/check_stats_kernel.py` | the fused attention-stats kernel against the torch reference, bitwise replay, step cost |
+| act lever | `scripts/benchmark/check_act_lever.py` | the act lever in the compiled engine against reference logits from an eager forward with the same rewrite |
+| a running server | `scripts/benchmark/serve_smoke.py`, `scripts/benchmark/ttft.py {context,multiturn,decompose,steady}` | the request surface a client relies on and a concurrent burst; time to first token by prompt length and turn, server-side prefill timing, decode rate on a prefix-cache hit vs a miss |
+| a gateway fleet | `scripts/benchmark/check_gateway_affinity.py` | a conversation's later turns hit the prefix cache of the replica that served its first turn, through the gateway |
+| FSDP2 trainer | `scripts/utils/fsdp2_gate.sh` with `scripts/utils/fsdp2_parity.py`; `scripts/utils/fsdp2_resume_gate.sh`; `scripts/utils/fsdp2_g9.sh`; `scripts/utils/fsdp2_throughput.sh` | parity against DDP; a sharded-checkpoint resume bitwise against an uninterrupted run; the parity gate across nodes under HSDP; FSDP2 vs DDP throughput at the production recipe |

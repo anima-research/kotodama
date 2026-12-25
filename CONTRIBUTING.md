@@ -156,7 +156,7 @@ A change merges when these pass. Each is a command you can run from the reposito
 | G2 test retention | a change that shrinks the suite shrinks the code by at least as many lines | `python -m tools.check_test_retention --base origin/main` |
 | G3 documentation | the two rules above | `python -m tools.check_timelessness --root src/kotodama scripts tools tests` and `python -m tools.check_referents --root src/kotodama scripts tools tests` |
 | G4 import closure | every module reachable from a script, a tool or a test; no orphans | `python -m tools.check_import_closure --package src/kotodama --roots scripts tests tools` |
-| parity | a change to model, serve or train code ships with a test or a parity check | the test beside it; GPU parity scripts live in `scripts/utils/` and `scripts/benchmark/` |
+| parity | a change to model, serve or train code ships with a test or a parity check | the test beside it; the GPU parity scripts, in `scripts/utils/` and `scripts/benchmark/`, are listed by what they cover under "GPU receipts" in docs/USAGE.md |
 
 G2 counts physical lines of Python under `tests/` (the suite) and everywhere else (the code), at
 the branch and at the point it left `main`. Adding tests, adding code, or deleting a module together

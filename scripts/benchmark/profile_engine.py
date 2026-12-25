@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step-0 serving profile: decode + prefill + extend, kernel-bucketed.
+"""Serving profile of DecodeEngine: decode + prefill + extend, kernel-bucketed.
 
 Ranks the serving cost centres by measuring, on one idle GPU:
 
@@ -21,9 +21,9 @@ Emits PROFILE_SUMMARY: {...} on the last line for machine parsing; full JSON
 via --output. Read-only wrt the server — builds its own engine.
 
 Canonical invocation (gpu-host, via run_py.sh for warm caches + unbuffered logs):
-    CUDA_VISIBLE_DEVICES=0 bash tools/run_py.sh scripts/benchmark/profile_engine_v2.py \
+    CUDA_VISIBLE_DEVICES=0 bash tools/run_py.sh scripts/benchmark/profile_engine.py \
         --checkpoint <checkpoint.pt> \
-        --output scripts/benchmark/results/profiles/engine_v2_baseline.json
+        --output scripts/benchmark/results/profiles/engine_baseline.json
 """
 
 from __future__ import annotations

@@ -13,6 +13,10 @@ Measures the serving decode loop the way the server's reference path
   4. Prefill latency at several prompt lengths
   5. Sampling-side microbench (the server's sample_next_token cost vs seq len)
 
+CPU threading follows OMP_NUM_THREADS (default 2, which also sets torch's intra-op threads), so a thread sweep is
+one run per value; --context-lens and --prefill-lens set the length sweeps; --trace exports the profiler window as a
+Chrome trace.
+
 Usage (gpu-host, scratch GPU):
     # Eager routing
     KOTODAMA_NO_TRITON_ATTNRES=1 CUDA_VISIBLE_DEVICES=3 \

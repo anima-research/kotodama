@@ -8,6 +8,9 @@ Two comparisons per prompt:
   2. Free greedy agreement: each implementation decodes greedily on its own;
      report first divergence step and the reference top1-top2 margin there
      (divergence at a near-tie is expected bf16 behavior, not a bug).
+Beside them, a no-cache oracle: each path's greedy tokens against the argmax of one full forward over prompt +
+that path's own trajectory, so the reference cached path is itself checked against a full forward. --compile
+compiles the engine's step (DecodeEngine.compile_step with --compile-mode) before the comparisons.
 
 Run with KOTODAMA_NO_TRITON_ATTNRES=1 so the reference uses the same PyTorch
 routing math the engine replicates.
