@@ -102,6 +102,7 @@ DDV1_BOUNDARIES = list(presets.DDV1)
 DD3B_BOUNDARIES = list(presets.DD3B)
 
 from kotodama.serve import compile_cache  # noqa: E402
+from kotodama.serve.strands_api import DEFAULT_MAX_ROWS as _STRANDS_DEFAULT_MAX_ROWS  # noqa: E402
 from kotodama.serve.strands_api import router as _strands_router  # noqa: E402
 from kotodama.serve.steering import (  # noqa: E402
     STEER_DEFAULT_ALPHA,
@@ -111,6 +112,7 @@ from kotodama.serve.steering import (  # noqa: E402
     load_steer_banks,
     writes_to_plan,
 )
+from kotodama.serve import laws  # noqa: E402
 from kotodama.serve.chatml import (  # noqa: E402
     BASE_STOP_TOKEN_IDS,
     CHAT_STOP_TOKEN_IDS,
@@ -118,12 +120,14 @@ from kotodama.serve.chatml import (  # noqa: E402
 )
 
 # Sampling defaults — shared by the native /generate and the OpenAI-compatible
-# endpoints so every entrypoint agrees on the server's default behavior.
+# endpoints so every entrypoint agrees on the server's default behavior. The law is
+# serve/laws.py's "chat".
+_DEFAULT_LAW = laws.law("chat")
 DEFAULT_MAX_NEW_TOKENS = 256
-DEFAULT_TEMPERATURE = 0.9
-DEFAULT_TOP_K = 0
-DEFAULT_TOP_P = 0.0
-DEFAULT_REPETITION_PENALTY = 1.2
+DEFAULT_TEMPERATURE = _DEFAULT_LAW["temperature"]
+DEFAULT_TOP_K = int(_DEFAULT_LAW["top_k"])
+DEFAULT_TOP_P = _DEFAULT_LAW["top_p"]
+DEFAULT_REPETITION_PENALTY = _DEFAULT_LAW["repetition_penalty"]
 
 # Architecture-size label that goes into the served model id
 # (e.g. "kotodama-3b-instruct"). Falls back to the raw --model_size string.
@@ -1737,7 +1741,7 @@ def _record_startup() -> None:
         logger.info("startup: ready after %.0fs (budget %.0fs; %s)", seconds, _startup_budget_s_arg, _startup_info)
 _adapter_arg: str | None = None  # CLI --adapter: a LoRA adapter directory merged into the weights at load
 _strands_arg = False  # CLI --strands: the checkpoint is a strands model (kotodama.serve.strands_api)
-_strands_max_rows_arg = 72  # CLI --strands-max-rows: strands_api's row budget (per request and over its decoder pool)
+_strands_max_rows_arg = _STRANDS_DEFAULT_MAX_ROWS  # CLI --strands-max-rows: strands_api's row budget (per request and over its decoder pool)
 
 
 @asynccontextmanager
@@ -3598,7 +3602,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="The checkpoint is a strands model (K selves over one trunk; its own saved config, not "
                              "--model_size): serves /strands/generate, /strands/score and /strands/info "
                              "(kotodama.serve.strands_api) on the reference path; the fast engine is off")
-    parser.add_argument("--strands-max-rows", type=int, default=72,
+    parser.add_argument("--strands-max-rows", type=int, default=_STRANDS_DEFAULT_MAX_ROWS,
                         help="--strands: the most strand rows (episodes x K) a request may decode at once and the "
                              "cached decoders may hold in all (least recently used first out). Each row holds its "
                              "caches at --max-seq-len (~0.5 GB a row on a 1B model at 1.5K); size it to the card")

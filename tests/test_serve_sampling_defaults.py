@@ -88,3 +88,23 @@ def test_score_token_nll_batch_limits():
     with pytest.raises(LogprobLimitError):
         score_token_nll_batch(f, [{"id": "x", "prompt_ids": [1, 2], "completion_ids": [3]}], "cpu",
                               max_seq_len=2)
+
+
+def test_sampler_defaults_are_the_chat_law():
+    """Every entrypoint's default sampling reads serve/laws.py's "chat" law (one table per fact)."""
+    from kotodama.model.decode_engine import SamplingParams
+    from kotodama.serve.chat import Sampling
+    from kotodama.serve.laws import law
+
+    chat = law("chat")
+    c = Sampling()
+    assert (c.temperature, c.top_k, c.top_p, c.rep_penalty) == (
+        chat["temperature"], chat["top_k"], chat["top_p"], chat["repetition_penalty"])
+    sp = SamplingParams()
+    assert (sp.temperature, sp.top_k, sp.top_p, sp.repetition_penalty) == (
+        chat["temperature"], chat["top_k"], chat["top_p"], chat["repetition_penalty"])
+    pytest.importorskip("fastapi")
+    from kotodama.serve import server
+    assert (server.DEFAULT_TEMPERATURE, server.DEFAULT_TOP_K, server.DEFAULT_TOP_P,
+            server.DEFAULT_REPETITION_PENALTY) == (
+        chat["temperature"], chat["top_k"], chat["top_p"], chat["repetition_penalty"])

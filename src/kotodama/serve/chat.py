@@ -76,13 +76,16 @@ class C:
 
 # ── sampling state ───────────────────────────────────────────────────────────
 
+_CHAT_LAW = law("chat")
+
+
 @dataclass
 class Sampling:
-    temperature: float = 0.9
+    temperature: float = _CHAT_LAW["temperature"]
     max_tokens: int = 256
-    top_p: float = 0.0          # 0.0 = disabled — pure temperature (kotodama law)
-    top_k: int = 0              # 0 = no truncation (k50 reads the same as none)
-    rep_penalty: float = 1.2    # chat law (clears the i-don't-know collapse)
+    top_p: float = _CHAT_LAW["top_p"]                 # 0.0 = disabled: pure temperature
+    top_k: int = int(_CHAT_LAW["top_k"])              # 0 = no truncation
+    rep_penalty: float = _CHAT_LAW["repetition_penalty"]
     n: int = 1
     stop: list[str] = field(default_factory=list)
 

@@ -49,8 +49,11 @@ from kotodama.model.levers import LeverTables
 from kotodama.model.llama import KotodamaModel, apply_rope
 from kotodama.model.regional import (StepGraph, block_attend, build_regions, cache_attend, check_norms,
                                      layer_signatures, region_options, run_regions)
+from kotodama.serve.laws import law
 
 logger = logging.getLogger(__name__)
+
+_CHAT_LAW = law("chat")   # the sampler's defaults (serve/laws.py)
 
 
 @dataclass(frozen=True)
@@ -96,10 +99,10 @@ class SamplingParams:
 
     def __init__(
         self,
-        temperature: float = 0.9,
-        repetition_penalty: float = 1.2,
-        top_k: int = 0,
-        top_p: float = 0.0,
+        temperature: float = _CHAT_LAW["temperature"],
+        repetition_penalty: float = _CHAT_LAW["repetition_penalty"],
+        top_k: int = int(_CHAT_LAW["top_k"]),
+        top_p: float = _CHAT_LAW["top_p"],
         penalty_scope: str = "generated",
         min_p: float = 0.0,
     ) -> None:
