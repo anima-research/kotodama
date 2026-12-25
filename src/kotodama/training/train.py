@@ -203,6 +203,15 @@ def unwrap_ddp(model: torch.nn.Module) -> torch.nn.Module:
     return model.module if isinstance(model, DDP) else model
 
 
+def freeze_long_lived_objects() -> int:
+    """Collect once, then move every object still alive into the collector's permanent generation (``gc.freeze``),
+    so later full collections scan only what was made since. Run after the first step, when the model, the compiled
+    graphs and the data index exist: a full pass over them takes seconds. Returns the number of frozen objects."""
+    gc.collect()
+    gc.freeze()
+    return gc.get_freeze_count()
+
+
 def batch_digest(ids: torch.Tensor) -> int:
     """64-bit digest (signed) of a micro-batch's token ids."""
     raw = ids.detach().cpu().contiguous().numpy().tobytes()
@@ -1797,7 +1806,12 @@ def train(args: argparse.Namespace) -> None:
         adamw_opt.zero_grad(set_to_none=True)
         for _m in _post_step_modules:      # external modules' between-step state (codebooks, balance biases)
             _m.after_optimizer_step(step)
-        if _manual_gc and (step + 1) % _manual_gc == 0:
+        if _manual_gc and step == start_step:
+            # the first step built the compiled graphs; from here a full collection scans only new objects
+            _frozen = freeze_long_lived_objects()
+            if is_main:
+                logger.info("Manual garbage collection: %d long-lived objects frozen after the first step", _frozen)
+        elif _manual_gc and (step + 1) % _manual_gc == 0:
             gc.collect()  # every rank at the same step boundary, so no rank's collection stalls the others mid-step
 
         # Track tokens (use current_grad_accum for accurate counting)
@@ -2770,7 +2784,8 @@ def parse_args() -> argparse.Namespace:
         "--manual_gc_interval", type=int, default=0,
         help="N > 0: turn the automatic garbage collector off and run a full collection on every rank at the same "
              "step boundary every N steps, so one rank's collection never stalls the others' collectives mid-step "
-             "(gc/gen2_* in the telemetry show the passes).",
+             "(gc/gen2_* in the telemetry show the passes). After the first step every object alive is frozen "
+             "(gc.freeze), so those collections scan only objects made since.",
     )
     p.add_argument(
         "--balance_windows", action="store_true",
