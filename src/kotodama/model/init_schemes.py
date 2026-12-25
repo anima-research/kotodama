@@ -138,7 +138,11 @@ def _small_attn_out(model: nn.Module) -> None:
 
 
 def apply_init_scheme(model: nn.Module, scheme: str) -> None:
-    """Re-initialize ``model`` in place under ``scheme`` (``standard`` = no-op)."""
+    """Re-initialize ``model`` in place under ``scheme`` (``standard`` = no-op). The other schemes rescale the
+    standard attention and SwiGLU weights, so they refuse a model with an external FFN or attention."""
+    if scheme != "standard" and getattr(model, "config", None) is not None:
+        from kotodama.model.llama import refuse_external_modules
+        refuse_external_modules(model.config, f"init scheme {scheme!r}")
     if scheme not in SCHEMES:
         raise ValueError(f"unknown init scheme {scheme!r}; choose from {SCHEMES}")
     {"standard": lambda m: None, "mimetic": _mimetic, "orthogonal": _orthogonal,

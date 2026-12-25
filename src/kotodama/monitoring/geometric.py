@@ -269,13 +269,7 @@ class GeometricMonitor:
         items: list[tuple[str, torch.Tensor]] = []
         for layer_idx in self.config.tier1_sample_layers:
             layer = self.model.layers[layer_idx]
-            for name, param in [
-                ("q_proj", layer.attn.q_proj.weight),
-                ("k_proj", layer.attn.k_proj.weight),
-                ("o_proj", layer.attn.o_proj.weight),
-                ("gate_proj", layer.ffn.gate_proj.weight),
-                ("down_proj", layer.ffn.down_proj.weight),
-            ]:
+            for name, param in _standard_projections(layer):
                 items.append((f"geo/layer_{layer_idx}/stable_rank_{name}", param))
         if not self._shard.on:
             return {k: _stable_rank(p) for k, p in items}
@@ -902,13 +896,7 @@ class GeometricMonitor:
 
             # Stable rank of weight matrices
             layer = self.model.layers[layer_idx]
-            for name, param in [
-                ("q_proj", layer.attn.q_proj.weight),
-                ("k_proj", layer.attn.k_proj.weight),
-                ("o_proj", layer.attn.o_proj.weight),
-                ("gate_proj", layer.ffn.gate_proj.weight),
-                ("down_proj", layer.ffn.down_proj.weight),
-            ]:
+            for name, param in _standard_projections(layer):
                 sr = _stable_rank(param)
                 metrics[f"{prefix}/stable_rank_{name}"] = sr
 
@@ -1203,6 +1191,8 @@ class GeometricMonitor:
         """
         try:
             attn = layer.attn
+            if not hasattr(attn, "q_proj"):     # an external attention: no standard q/k to read
+                return None
             # Limit to first few sequences to save memory
             if self._shard.on:
                 local = [i for i, g in enumerate(self._local_rows) if g < 4]
@@ -1284,6 +1274,18 @@ def _rankme_gram(H: torch.Tensor, shard: _ProbeShard, eps: float = 1e-7) -> floa
         return torch.exp(entropy).item()
     except Exception:
         return 0.0
+
+
+def _standard_projections(layer: Any) -> list[tuple[str, Any]]:
+    """(name, weight) for the standard attention and SwiGLU projections a layer has; an external FFN or attention
+    (KotodamaModelConfig.ffn_module / attn_module) contributes none."""
+    out = []
+    for owner, names in ((layer.attn, ("q_proj", "k_proj", "o_proj")), (layer.ffn, ("gate_proj", "down_proj"))):
+        for name in names:
+            proj = getattr(owner, name, None)
+            if isinstance(proj, torch.nn.Linear):
+                out.append((name, proj.weight))
+    return out
 
 
 def _stable_rank(W: torch.Tensor) -> float:

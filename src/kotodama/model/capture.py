@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from kotodama.model.llama import apply_rope
+from kotodama.model.llama import apply_rope, refuse_external_modules
 
 
 # ── the uncached walker (convention of record) ─────────────────────────────────
@@ -101,6 +101,7 @@ def instrumented_forward(model, input_ids, light=False, routing_only=False):
     routing) — for positional-mean calibration where only the residual is needed (≈10× faster, low-memory).
     `routing_only=True`: SDPA attn + capture ONLY `routing` — for layer × source routing reads over many
     tokens (no O(S²) attention maps held)."""
+    refuse_external_modules(model.config, "instrumented_forward")
     if getattr(getattr(model, "config", None), "attn_res_energy_steps", 0) > 0:
         raise NotImplementedError("capture mirrors the one-softmax router; an energy-routed model (attn_res_energy_steps > 0) has no capture path")
     if light and routing_only:
@@ -430,6 +431,7 @@ def cached_forward(
                 committed only, and only when `capture_hidden`)
       new_cache KotoKVCache extended by these positions
     """
+    refuse_external_modules(model.config, "cached_forward")
     if getattr(getattr(model, "config", None), "attn_res_energy_steps", 0) > 0:
         raise NotImplementedError("capture mirrors the one-softmax router; an energy-routed model (attn_res_energy_steps > 0) has no capture path")
     if light and eager_nocapture:

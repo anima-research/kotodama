@@ -20,6 +20,7 @@ Optional attention backends (--attn_impl):
 from __future__ import annotations
 
 import contextlib
+import importlib
 import logging
 import math
 import os
@@ -179,6 +180,17 @@ class KotodamaModelConfig:
     # Attention implementation: "auto" (FA2 if available, else SDPA), "fa2",
     # "fa4", "flex" (FlexAttention + BlockMask doc masking), "sdpa"
     attn_impl: str = "auto"
+    # Pluggable modules: "pkg.module:factory" builds the FFN / the attention of the listed layers (None = every layer)
+    # as factory(config, layer_idx, **options) (load_external_module). An external FFN maps x -> x; an external
+    # attention takes the standard attention's call (x, rope_cos, rope_sin, mask, position_ids=, cu_seqlens=,
+    # max_seqlen=, block_mask=) and must honour or refuse packed documents (cu_seqlens). Such a model trains and runs
+    # the reference forward; the decode, capture and steering paths refuse it (refuse_external_modules).
+    ffn_module: Optional[str] = None
+    ffn_module_layers: Optional[list[int]] = None
+    ffn_module_options: Optional[dict] = None
+    attn_module: Optional[str] = None
+    attn_module_layers: Optional[list[int]] = None
+    attn_module_options: Optional[dict] = None
     # Block Attention Residuals (Moonshot, 2026)
     attn_res: bool = False
     attn_res_n_blocks: int = 7  # N=7 divides 28 layers cleanly into blocks of 4
@@ -1009,21 +1021,63 @@ class SwiGLUFFN(nn.Module):
         return out
 
 
+def _external_spec(config: "KotodamaModelConfig", kind: str, layer_idx: int) -> Optional[str]:
+    """The ``pkg.module:factory`` that builds this layer's ``kind`` ("ffn" or "attn"), or None for the standard one."""
+    spec = getattr(config, f"{kind}_module")
+    layers = getattr(config, f"{kind}_module_layers")
+    if spec is None or (layers is not None and layer_idx not in layers):
+        return None
+    return spec
+
+
+def load_external_module(spec: str, config: "KotodamaModelConfig", layer_idx: int,
+                         options: Optional[dict] = None) -> nn.Module:
+    """Build one external module from ``"pkg.module:factory"``: ``factory(config, layer_idx, **options)``. The module
+    is imported by name, so its package must be on the path (``PYTHONPATH``, or site.env)."""
+    mod_name, sep, attr = spec.partition(":")
+    if not sep or not mod_name or not attr:
+        raise ValueError(f"external module {spec!r}: want 'package.module:factory'")
+    try:
+        factory = getattr(importlib.import_module(mod_name), attr)
+    except (ImportError, AttributeError) as e:
+        raise ImportError(f"external module {spec!r} could not be loaded ({e}); is its package on PYTHONPATH?") from e
+    module = factory(config, layer_idx, **(options or {}))
+    if not isinstance(module, nn.Module):
+        raise TypeError(f"external module {spec!r} returned {type(module).__name__}, not an nn.Module")
+    return module
+
+
+def has_external_modules(config: "KotodamaModelConfig") -> bool:
+    return config.ffn_module is not None or config.attn_module is not None
+
+
+def refuse_external_modules(config: "KotodamaModelConfig", path: str) -> None:
+    """Raise if the model uses an external FFN or attention: ``path`` reads the standard modules' weights directly."""
+    if has_external_modules(config):
+        raise NotImplementedError(
+            f"{path} reads the standard attention and SwiGLU weights; this model sets "
+            f"ffn_module={config.ffn_module!r} / attn_module={config.attn_module!r}, so it runs on the training and "
+            f"reference forward only")
+
+
 class TransformerBlock(nn.Module):
     """Standard pre-norm transformer block, with optional Block AttnRes."""
 
-    def __init__(self, config: KotodamaModelConfig, aliased: bool = False) -> None:
+    def __init__(self, config: KotodamaModelConfig, aliased: bool = False, layer_idx: int = 0) -> None:
         super().__init__()
         NormClass = _select_norm_class(config)
         # aliased: a loop repeat whose attn/ffn KotodamaModel replaces with its core position's before any use, built
         # on the meta device so they take no memory.
         heavy = torch.device("meta") if aliased else contextlib.nullcontext()
         self.attn_norm = NormClass(config.hidden_size, eps=config.norm_eps)
+        attn_spec, ffn_spec = _external_spec(config, "attn", layer_idx), _external_spec(config, "ffn", layer_idx)
         with heavy:
-            self.attn = GQAttention(config)
+            self.attn = (load_external_module(attn_spec, config, layer_idx, config.attn_module_options)
+                         if attn_spec else GQAttention(config))
         self.ffn_norm = NormClass(config.hidden_size, eps=config.norm_eps)
         with heavy:
-            self.ffn = SwiGLUFFN(config)
+            self.ffn = (load_external_module(ffn_spec, config, layer_idx, config.ffn_module_options)
+                        if ffn_spec else SwiGLUFFN(config))
 
         # Block AttnRes: per-layer pseudo-queries and key norms.
         # Always use custom RMSNorm — _route_static() accesses norm.eps
@@ -1153,7 +1207,8 @@ class KotodamaModel(nn.Module):
             )
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([TransformerBlock(config, aliased=not init_weights and config.layer_source(i) != i)
+        self.layers = nn.ModuleList([TransformerBlock(config, aliased=not init_weights and config.layer_source(i) != i,
+                                                      layer_idx=i)
                                      for i in range(config.num_layers)])
         # Looped depth: alias the heavy modules of loop repeats to their core position (see KotodamaModelConfig).
         # Everything that walks self.layers (AttnRes, capture, decode, KV caches) sees one block per position;
@@ -1346,9 +1401,14 @@ class KotodamaModel(nn.Module):
         return self
 
     def _init_weights(self) -> None:
-        """Standard Llama initialization."""
+        """Standard Llama initialization. External modules (ffn_module / attn_module) keep their own init: the pass
+        skips them, so a model without them draws exactly as before."""
         std = 0.02
+        external = {id(sub) for layer in self.layers for m in (layer.attn, layer.ffn)
+                    if not isinstance(m, (GQAttention, SwiGLUFFN)) for sub in m.modules()}
         for module in self.modules():
+            if id(module) in external:
+                continue
             if isinstance(module, nn.Linear):
                 nn.init.normal_(module.weight, mean=0.0, std=std)
                 if module.bias is not None:
@@ -1359,8 +1419,10 @@ class KotodamaModel(nn.Module):
         # Scale down residual projections (o_proj, down_proj) by 1/sqrt(2*num_layers)
         residual_scale = 1.0 / math.sqrt(2 * self.config.num_layers)
         for layer in self.layers:
-            nn.init.normal_(layer.attn.o_proj.weight, mean=0.0, std=std * residual_scale)
-            nn.init.normal_(layer.ffn.down_proj.weight, mean=0.0, std=std * residual_scale)
+            if isinstance(layer.attn, GQAttention):
+                nn.init.normal_(layer.attn.o_proj.weight, mean=0.0, std=std * residual_scale)
+            if isinstance(layer.ffn, SwiGLUFFN):
+                nn.init.normal_(layer.ffn.down_proj.weight, mean=0.0, std=std * residual_scale)
 
     def get_lm_head_weight(self) -> torch.Tensor:
         if self.lm_head is not None:

@@ -563,6 +563,14 @@ def build_model_config(args: argparse.Namespace) -> KotodamaModelConfig:
     model_kwargs["liger_rmsnorm_tuned_scope"] = getattr(args, "liger_rmsnorm_tuned_scope", "all")
     model_kwargs["rope_fp32"] = getattr(args, "rope_fp32", False)
     model_kwargs["attn_impl"] = getattr(args, "attn_impl", "auto")
+    for kind in ("ffn", "attn"):        # pluggable modules (KotodamaModelConfig.ffn_module / attn_module)
+        spec = getattr(args, f"{kind}_module", None)
+        if spec:
+            model_kwargs[f"{kind}_module"] = spec
+            layers = getattr(args, f"{kind}_module_layers", "")
+            model_kwargs[f"{kind}_module_layers"] = sorted(parse_layer_range(layers)) if layers else None
+            opts = getattr(args, f"{kind}_module_options", "")
+            model_kwargs[f"{kind}_module_options"] = json.loads(opts) if opts else None
     model_kwargs["attn_res"] = args.attn_res
     model_kwargs["attn_res_n_blocks"] = args.attn_res_n_blocks
     model_kwargs["attn_res_freeze_unused"] = getattr(args, "attn_res_freeze_unused", True)
@@ -1527,6 +1535,7 @@ def train(args: argparse.Namespace) -> None:
     _gc_timer = GcTimer()
     gc.callbacks.append(_gc_timer)
     _manual_gc = int(getattr(args, "manual_gc_interval", 0) or 0)
+    _post_step_modules = post_step_modules(raw_model)
     if _manual_gc > 0:
         # Automatic collections run on each rank's own schedule; in a multi-rank step every collective then waits for
         # whichever rank is mid-collection. Collect on every rank together instead, every N steps.
@@ -1778,6 +1787,8 @@ def train(args: argparse.Namespace) -> None:
             _opt_step_s = time.perf_counter() - _t_opt
         muon_opt.zero_grad(set_to_none=True)
         adamw_opt.zero_grad(set_to_none=True)
+        for _m in _post_step_modules:      # external modules' between-step state (codebooks, balance biases)
+            _m.after_optimizer_step(step)
         if _manual_gc and (step + 1) % _manual_gc == 0:
             gc.collect()  # every rank at the same step boundary, so no rank's collection stalls the others mid-step
 
@@ -2419,6 +2430,19 @@ from kotodama.yaml_config import ConfigError  # noqa: E402,F401  (re-exported fo
 from kotodama.yaml_config import load_yaml_config as _load_yaml_config  # noqa: E402
 
 
+def post_step_modules(model: torch.nn.Module) -> list[torch.nn.Module]:
+    """The modules with between-step state (an external FFN's balance bias, an external attention's codebook), each
+    once: the trainer calls ``after_optimizer_step(step)`` on them after every optimizer step. A module that keeps
+    that state per rank all-reduces it there itself."""
+    seen: set[int] = set()
+    out = []
+    for mod in model.modules():
+        if callable(getattr(mod, "after_optimizer_step", None)) and id(mod) not in seen:
+            seen.add(id(mod))
+            out.append(mod)
+    return out
+
+
 def parse_layer_range(spec: Optional[str]) -> Optional[set[int]]:
     """``"0-6,20"`` -> {0..6, 20}; empty/None -> None (all layers)."""
     if not spec:
@@ -3032,6 +3056,15 @@ def parse_args() -> argparse.Namespace:
              "'flex': FlexAttention + BlockMask doc masking (Inductor-fused). "
              "'sdpa': PyTorch SDPA.",
     )
+    for kind, what in (("ffn", "FFN"), ("attn", "attention")):
+        p.add_argument(f"--{kind}_module", type=str, default=None,
+                       help=f"An external {what}: 'package.module:factory', built per layer as factory(config, "
+                            f"layer_idx, **options) (kotodama.model.llama.load_external_module); its package must "
+                            f"be on PYTHONPATH. Training and the reference forward only")
+        p.add_argument(f"--{kind}_module_layers", type=str, default="",
+                       help=f"Layers that take --{kind}_module (e.g. '25-27' or '0,4,8'); empty = every layer")
+        p.add_argument(f"--{kind}_module_options", type=str, default="",
+                       help=f"JSON object of keyword options for --{kind}_module's factory")
 
 
     # Tensor parallelism

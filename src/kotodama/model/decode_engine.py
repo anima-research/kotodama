@@ -46,7 +46,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from kotodama.model.gemv_kernels import decode_gemv, use_custom_gemv
 from kotodama.model.levers import LeverTables
-from kotodama.model.llama import KotodamaModel, apply_rope
+from kotodama.model.llama import KotodamaModel, apply_rope, refuse_external_modules
 from kotodama.model.regional import (StepGraph, block_attend, build_regions, cache_attend, check_norms,
                                      layer_signatures, region_options, run_regions)
 from kotodama.serve.laws import law
@@ -182,6 +182,7 @@ class DecodeEngine(nn.Module):
         block_buckets: Optional[Sequence[int]] = None,
     ) -> None:
         super().__init__()
+        refuse_external_modules(model.config, "DecodeEngine")
         if not model.config.attn_res:
             raise ValueError("DecodeEngine requires an attn_res model")
         if getattr(model.config, "attn_res_energy_steps", 0) > 0:

@@ -617,6 +617,8 @@ class Muon(Optimizer):
 
 # AttnRes routing parameters by name: a plain query or UnitRoutingQuery's direction, and its temperature.
 _RES_QUERY_RE = re.compile(r"_res_query(\.original)?$")
+# The optimizer groups a module may declare for its parameters (build_hybrid_optimizer).
+OPTIM_GROUPS = ("muon", "adamw", "adamw_no_wd")
 _RES_TEMP_RE = re.compile(r"_res_query\.0\.temperature$")
 
 
@@ -676,9 +678,33 @@ def build_hybrid_optimizer(
     norm_params = []
     query_params = []
     temp_params = []
+    nowd_params = []
+
+    # A module may declare its parameters' groups (an external FFN's routed leaves on AdamW, its biases without decay)
+    # with kotodama_optim_groups() -> {local name: "muon" | "adamw" | "adamw_no_wd"}; declared names override the
+    # rules below. Names, not parameter attributes, so the declaration survives FSDP2's parameter swap.
+    declared: dict[str, str] = {}
+    for mod_name, mod in model.named_modules():
+        decl = getattr(mod, "kotodama_optim_groups", None)
+        if callable(decl):
+            for local, grp in decl().items():
+                if grp not in OPTIM_GROUPS:
+                    raise ValueError(f"{mod_name}.{local}: optimizer group {grp!r}; expected one of {OPTIM_GROUPS}")
+                declared[f"{mod_name}.{local}" if mod_name else local] = grp
 
     for name, param in model.named_parameters():
         if not param.requires_grad:
+            continue
+        if name in declared:
+            grp = declared[name]
+            if grp == "muon":
+                if param.ndim != 2:
+                    raise ValueError(f"{name}: declared for Muon but has shape {tuple(param.shape)} (Muon needs 2-D)")
+                muon_params.append(param)
+            elif grp == "adamw":
+                adamw_params.append(param)
+            else:
+                nowd_params.append(param)
             continue
         # The energy-routing projection (attn_res_energy_U) is a routing parameter: AdamW, with the queries.
         if param.ndim == 2 and "embed" not in name and "lm_head" not in name and "res_energy" not in name:
@@ -702,7 +728,7 @@ def build_hybrid_optimizer(
     if attn_group and not attn_params:
         raise ValueError("attn_group=True but no attention projection weights (*.attn.*_proj.weight) found")
     muon_count = sum(p.numel() for p in muon_params) + sum(p.numel() for p in attn_params)
-    adamw_count = sum(p.numel() for p in adamw_params + norm_params + query_params + temp_params)
+    adamw_count = sum(p.numel() for p in adamw_params + norm_params + query_params + temp_params + nowd_params)
     if res_query_temp_lr_scale != 1.0 and not temp_params:
         raise ValueError("res_query_temp_lr_scale != 1 but the model has no UnitRoutingQuery temperatures "
                          "(attn_res_query_norm)")
@@ -751,6 +777,8 @@ def build_hybrid_optimizer(
         adamw_groups.append({"params": query_params, "lr_scale": res_query_lr_scale})
     if temp_params:
         adamw_groups.append({"params": temp_params, "weight_decay": 0.0, "lr_scale": temp_lr_scale})
+    if nowd_params:
+        adamw_groups.append({"params": nowd_params, "weight_decay": 0.0})
     adamw_opt = MasterAdamW(
         adamw_groups,
         lr=adamw_lr,
