@@ -47,26 +47,15 @@ from kotodama import ckpt
 from kotodama.model import llama as llama_mod
 from kotodama.model.decode_engine import DecodeEngine
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+from kotodama.serve.server import MODEL_CONFIGS
 
-DD3B_BOUNDARIES = [0, 1, 3, 7, 15, 19, 24]
-CONFIG_3B = dict(
-    hidden_size=3072, num_layers=28, num_attention_heads=24, num_kv_heads=8,
-    head_dim=128, intermediate_size=8192, vocab_size=49152,
-    max_position_embeddings=4096, rope_theta=500000.0, norm_eps=1e-5,
-    qk_norm=True, tie_word_embeddings=True, z_loss_weight=0.0,
-    use_liger=False, attn_impl="sdpa", attn_res=True,
-    attn_res_boundaries=DD3B_BOUNDARIES,
-)
+CONFIG_3B = dict(MODEL_CONFIGS["3b"])
 
 
 def load_model(checkpoint: str, device: torch.device, model_size: str = "3b",
                rope_fp32: bool = False) -> KotodamaModel:
     """Build the served architecture for `model_size` (server.MODEL_CONFIGS — the serving table) and load."""
-    if model_size == "3b":
-        cfg = dict(CONFIG_3B)
-    else:
-        from kotodama.serve.server import MODEL_CONFIGS
-        cfg = dict(MODEL_CONFIGS[model_size])
+    cfg = dict(MODEL_CONFIGS[model_size])
     if rope_fp32:
         cfg["rope_fp32"] = True
     model = KotodamaModel(KotodamaModelConfig(**cfg))

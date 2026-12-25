@@ -64,27 +64,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from kotodama.model import llama as llama_mod
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 
-DDV1_BOUNDARIES = [0, 3, 7, 12, 21, 25]
-DD3B_BOUNDARIES = [0, 1, 3, 7, 15, 19, 24]
-
-MODEL_CONFIGS: dict[str, dict[str, Any]] = {
-    "proxy": dict(
-        hidden_size=512, num_layers=28, num_attention_heads=4, num_kv_heads=2,
-        head_dim=128, intermediate_size=1408, vocab_size=49152,
-        max_position_embeddings=4096, rope_theta=500000.0, norm_eps=1e-5,
-        qk_norm=True, tie_word_embeddings=True, z_loss_weight=0.0,
-        use_liger=False, attn_impl="sdpa", attn_res=True,
-        attn_res_boundaries=DDV1_BOUNDARIES,
-    ),
-    "3b": dict(
-        hidden_size=3072, num_layers=28, num_attention_heads=24, num_kv_heads=8,
-        head_dim=128, intermediate_size=8192, vocab_size=49152,
-        max_position_embeddings=4096, rope_theta=500000.0, norm_eps=1e-5,
-        qk_norm=True, tie_word_embeddings=True, z_loss_weight=0.0,
-        use_liger=False, attn_impl="sdpa", attn_res=True,
-        attn_res_boundaries=DD3B_BOUNDARIES,
-    ),
-}
+from kotodama.serve.server import MODEL_CONFIGS  # noqa: E402  (the serving table: the shapes this profiles)
 
 # Kernel-name → bucket. First match wins; names are lowercased before matching.
 # attnres routing MUST precede attention (phase kernels contain "attention" in name).

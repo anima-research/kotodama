@@ -57,6 +57,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(mes
 logger = logging.getLogger(__name__)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from kotodama import presets  # noqa: E402
 from kotodama.model.decode_engine import DecodeEngine, compute_steer_points  # noqa: E402
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig  # noqa: E402
 
@@ -84,7 +85,7 @@ TINY_CONFIG = dict(
 HIDDEN = TINY_CONFIG["hidden_size"]
 N_LAYERS = TINY_CONFIG["num_layers"]
 BOUNDARIES = TINY_CONFIG["attn_res_boundaries"]
-DD3B_BOUNDARIES = [0, 1, 3, 7, 15, 19, 24]
+DD3B_BOUNDARIES = list(presets.DD3B)
 
 
 def make_engine(device: torch.device, enabled: bool, max_seq_len: int = 128) -> DecodeEngine:

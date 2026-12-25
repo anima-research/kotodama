@@ -146,6 +146,16 @@ def shape(name: str) -> dict[str, Any]:
     return dict(SHAPES[resolve(name)])
 
 
+def model_config(name: str) -> dict[str, Any]:
+    """KotodamaModelConfig kwargs for preset ``name`` (accepts aliases): its shape, plus AttnRes on at its trained
+    boundaries when ``DEFAULT_BOUNDARIES`` lists the shape. Every other field keeps KotodamaModelConfig's default."""
+    cfg = shape(name)
+    bounds = DEFAULT_BOUNDARIES.get(resolve(name))
+    if bounds is not None:
+        cfg.update(attn_res=True, attn_res_boundaries=list(bounds))
+    return cfg
+
+
 def names() -> list[str]:
     """Every accepted size name, canonical first."""
     return list(SHAPES) + list(ALIASES)

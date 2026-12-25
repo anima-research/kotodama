@@ -134,57 +134,17 @@ DEFAULT_REPETITION_PENALTY = _DEFAULT_LAW["repetition_penalty"]
 SIZE_LABELS = {"proxy": "108m", "1b": "1b", "3b": "3b"}
 
 
-PROXY_CONFIG = dict(
-    **presets.shape("proxy"),
-    rope_theta=500000.0,
-    norm_eps=1e-5,
-    qk_norm=True,
-    tie_word_embeddings=True,
-    z_loss_weight=0.0,
-    use_liger=False,
-    attn_impl="sdpa",
-    attn_res=True,
-    attn_res_boundaries=DDV1_BOUNDARIES,
-)
+# What serving sets on top of a preset's model config (kotodama.presets.model_config): no z-loss, no Liger, SDPA
+# attention (--attn_impl overrides it per replica).
+SERVE_FIELDS: dict = {"z_loss_weight": 0.0, "use_liger": False, "attn_impl": "sdpa"}
 
-CONFIG_3B = dict(
-    **presets.shape("3b"),
-    rope_theta=500000.0,
-    norm_eps=1e-5,
-    qk_norm=True,
-    tie_word_embeddings=True,
-    z_loss_weight=0.0,
-    use_liger=False,
-    attn_impl="sdpa",
-    attn_res=True,
-    attn_res_boundaries=DD3B_BOUNDARIES,
-)
-
-# 1B formation-ladder shape (presets "1b"); DD-3B boundaries like the 3B. The
-# ladder arms trained with rope_fp32 — serve them with --rope_fp32.
-CONFIG_1B = dict(CONFIG_3B, **presets.shape("1b"))
-
-# Depth arm (presets "1b-deep": d1536 x 52 layers, the 1b's budget); DD-3B scaled to 52 layers.
-CONFIG_1B_DEEP = dict(CONFIG_3B, **presets.shape("1b-deep"),
-                      attn_res_boundaries=list(presets.DEFAULT_BOUNDARIES["1b-deep"]))
-
-CONFIG_1B_DEEP_LOOP = dict(CONFIG_3B, **presets.shape("1b-deep-loop"),
-                           attn_res_boundaries=list(presets.DEFAULT_BOUNDARIES["1b-deep-loop"]))
-
-CONFIG_1B_DEEP_LOOPFIT = dict(CONFIG_3B, **presets.shape("1b-deep-loopfit"),
-                              attn_res_boundaries=list(presets.DEFAULT_BOUNDARIES["1b-deep-loopfit"]))
-
-CONFIG_1B_TSUMUGI = dict(CONFIG_3B, **presets.shape("1b-tsumugi"),
-                               attn_res_boundaries=list(presets.DEFAULT_BOUNDARIES["1b-tsumugi"]))
-
-# kotodama-standard (presets "1b-standard"): the 1b shape with its own fitted boundaries. It routes in the kernels' own
-# precision, so its replicas run without KOTODAMA_ATTNRES_EPS_FP64_COMPAT (tsumugi's serve profile sets it).
-CONFIG_1B_STANDARD = dict(CONFIG_3B, **presets.shape("1b-standard"),
-                          attn_res_boundaries=list(presets.DEFAULT_BOUNDARIES["1b-standard"]))
-
-MODEL_CONFIGS = {"proxy": PROXY_CONFIG, "1b": CONFIG_1B, "1b-deep": CONFIG_1B_DEEP,
-                 "1b-deep-loop": CONFIG_1B_DEEP_LOOP, "1b-deep-loopfit": CONFIG_1B_DEEP_LOOPFIT,
-                 "1b-tsumugi": CONFIG_1B_TSUMUGI, "1b-standard": CONFIG_1B_STANDARD, "3b": CONFIG_3B}
+# The servable sizes: every preset with trained AttnRes boundaries (presets.DEFAULT_BOUNDARIES, canonical names; the
+# aliases resolve through model_config_for). The 1B ladder arms trained with rope_fp32: serve them with --rope_fp32.
+# 1b-standard routes in the kernels' own precision, so its replicas run without KOTODAMA_ATTNRES_EPS_FP64_COMPAT
+# (tsumugi's serve profile sets it).
+MODEL_CONFIGS: dict[str, dict] = {name: {**presets.model_config(name), **SERVE_FIELDS}
+                                  for name in ("proxy", "1b", "1b-deep", "1b-deep-loop", "1b-deep-loopfit",
+                                               "1b-tsumugi", "1b-standard", "3b")}
 
 
 def model_config_for(model_size: str) -> dict | None:
@@ -203,7 +163,7 @@ _attn_impl_override: str | None = None   # CLI --attn_impl: the attention backen
 _device: torch.device = torch.device("cpu")
 _serve_mode: str = "base"
 _stop_token_ids: frozenset[int] = BASE_STOP_TOKEN_IDS
-_max_seq_len = CONFIG_3B["max_position_embeddings"]
+_max_seq_len = MODEL_CONFIGS["3b"]["max_position_embeddings"]
 # Fast decode engine (single-stream): guarded by _engine_lock.
 _engine: "DecodeEngine | None" = None
 _engine_lock = asyncio.Lock()

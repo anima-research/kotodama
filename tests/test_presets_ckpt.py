@@ -213,3 +213,18 @@ def test_parse_boundaries_is_the_one_spec_parser():
         presets.parse_boundaries("bogus")
     from kotodama.eval import uncheatable
     assert uncheatable.parse_boundaries is presets.parse_boundaries
+
+
+def test_model_config_is_shape_plus_trained_geometry():
+    """presets.model_config = the shape + AttnRes at its trained boundaries; the server's table is built from it."""
+    import pytest
+
+    from kotodama import presets
+    assert presets.model_config("3b") == {**presets.shape("3b"), "attn_res": True,
+                                          "attn_res_boundaries": list(presets.DD3B)}
+    assert presets.model_config("1b-moonshot-loop") == presets.model_config("1b-tsumugi")     # alias
+    assert "attn_res" not in presets.model_config("smoke")                                   # no trained geometry
+    pytest.importorskip("fastapi")
+    from kotodama.serve import server
+    for name, cfg in server.MODEL_CONFIGS.items():
+        assert cfg == {**presets.model_config(name), **server.SERVE_FIELDS}
