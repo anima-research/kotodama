@@ -140,7 +140,36 @@ existing selves untouched. A grown checkpoint records `strand_k_grown` in its co
 
 Load one with `hf:LuxiaSL/kotodama-strands-500m@REVISION`.
 
-## Scope
+## Training
 
-This repository holds the model, its tests and its configs. The training loop for strands episodes and the builders
-for their data are not part of it.
+The strands trainer is `src/kotodama/training/strands_train.py`. It runs under torchrun through
+`tools/run_strands_train.sh`:
+
+```
+tools/run_strands_train.sh --init scratch --config configs/strand-500m.yaml --sources spec.json \
+  --plain_data plain.bin --team --team_data prose.bin --out run/ --total_steps 5000 --delta_rank 96
+```
+
+`--config` names the trunk's training config, which sets the model shape and the optimizer. `--sources` is a JSON
+list of episode sources. Each source has a name, a directory of episode shards, a weight and a **kind**. The kind sets
+what its gradient trains:
+- `own` and `team` train everything;
+- `diet` trains the private deltas only, with the links cut;
+- `aware` trains the links only;
+- `front` trains the merge only;
+- `calib` trains the private deltas only, with the links cut, toward the shared trunk's prediction on text that is not
+  the self's own.
+
+Each step draws one kind by the sources' weights. Each step also trains the trunk on plain text, unless
+`--freeze_trunk` is set. The module docstring lists every field of a source. The flags also cover the linear control (`--linear`)
+and the phases of adding a self (`--grow_partners`, `--grow_join`, `--grown_links`, `--grown_selves`,
+`--grown_merge`).
+
+The episode shard format is defined in `src/kotodama/training/strands_episodes.py`. The builders for the data are in
+`src/kotodama/data/strands/`:
+- `plain_mix` builds a plain stream without the diet sources;
+- `dealt` deals documents across the strands;
+- `permute` shuffles the order of each episode's strands;
+- `diets` builds each self's register with planted facts, and its aware and front episodes.
+
+`docs/USAGE.md` lists their commands.

@@ -23,6 +23,10 @@ single-process job inside the launcher environment.
 | curate: assemble | `python -m kotodama.data.curation.assemble --in_dir <tokenized> --out <train.bin> --seq_len 4096 [--drop <src>] [--weight <src>=W] [--cap <src>=TOKENS]` (shuffled in `seq_len` chunks; `train.provenance.json` names every chunk's source) |
 | curate: audit a source | `python -m kotodama.data.curation.audit --in_dir <chunks> --source <src> --class <web\|prose\|code\|...> --out_dir <dir>` (what the filters would drop or repair, with exemplars) |
 | inspect / sample / remix a stream | `python -m kotodama.data.stream {inspect,sample,remix} <train.bin> ...` (size, documents and source shares; decoded chunks by source; a new stream with sources dropped or reweighted, and its own provenance) |
+| strands: plain stream without some sources | `tools/run_py.sh -m kotodama.data.strands.plain_mix --out <plain.bin> --tokens 10e9 --exclude <src>,... [--seed 1]` (4096-token windows drawn by the training stream's source shares; `--prov` / `--src_dir` default to `KOTODAMA_TRAIN_PROVENANCE` / `KOTODAMA_TOKENIZED_SOURCES` from `site.env`) |
+| strands: dealt documents | `python -m kotodama.data.strands.dealt --train_bin <train.bin> --out <dir> [--episodes 400000] [--scheme_weights spans:1,chunks:1,parallel:1,rounds:0]` (each document dealt across 4 strands under `strands/`, its one-stream twin under `linear/`) |
+| strands: rotated dealing | `python -m kotodama.data.strands.permute --src <episodes dir> --out <dir> [--save_perms]` (each episode's strand rows in a seeded random order; `--perms_only` re-derives and verifies a build's permutations) |
+| strands: diets with planted facts | `tools/run_py.sh -m kotodama.data.strands.diets --out <dir> --sources <src>,<src>,<src>,<src> [--facts 500] [--kinds diet,aware,front]` (one register per strand with its facts planted, plus aware and front episodes; a source is a name under `--src_dir` / `KOTODAMA_TOKENIZED_SOURCES` or an absolute token file) |
 
 The curation stages run in order, and each stage reads the directory that the
 previous stage wrote. A stage writes every file under a temporary name and
@@ -40,6 +44,7 @@ label every chunk of the stream with its source (`kotodama.data.provenance`).
 | 1B trunk | `tools/run_train.sh --config configs/tsumugi-1b.yaml --global_batch_tokens 2097152 --data_path <train.bin> --mix_data_path <mix.bin> --checkpoint_dir <dir>` |
 | cooldown branch at anchor step S | copy `<dir>/anchors/step_<S>.pt` (8-digit step) into a fresh `--checkpoint_dir` and launch there with `--total_steps S+1+K --decay_start_pct (S+1)/(S+1+K) --save_schedule 1B:end --anchor_tokens ""` |
 | in-loop evals | add `--inloop_evals riders,induction` to a train launch |
+| strands from episode sources | `tools/run_strands_train.sh --init <scratch\|ckpt> --sources <spec.json> --plain_data <plain.bin> --out <dir> --total_steps N [--team --team_data <prose.bin>] [--delta_rank R]` (torchrun over `NPROC` GPUs, default `KOTODAMA_NPROC` or 8; each source's kind sets what its gradient trains; `docs/STRANDS.md`) |
 
 ### Post-train
 
@@ -322,10 +327,12 @@ src/kotodama/
   model/       llama.py (model, AttnRes, looped depth), flash_attn_res/ (Triton kernels),
                decode_engine, capture, init_schemes, routing_read
   nca/         NCA trajectory generator, dyadic variant, v3 dataset writer
-  training/    train.py, Muon, checkpointing, inloop (in-loop evals)
+  training/    train.py, Muon, checkpointing, inloop (in-loop evals),
+               strands_train (the strands trainer) + strands_episodes (episode shards)
   data/        uint16 token-stream dataset, provenance, stream (inspect / sample / remix),
-               curation/ (ingest, clean, filters, dedup, tokenize, assemble, audit)
-  eval/        model loading, lm-eval adapter, uncheatable, induction, nca_gates,
+               curation/ (ingest, clean, filters, dedup, tokenize, assemble, audit),
+               strands/ (plain_mix, dealt, permute, diets: strands training data)
+  eval/        model loading, lm-eval adapter, uncheatable, induction, nca_gates, strands_probes,
                riders/ (rider grid), bindprobes/ (binding probes), binding/ (the suite: one runner + scorecard)
   monitoring/  per-layer geometric telemetry, wandb callback
   serve/       server, gateway, chatml, laws, steering, chat client
