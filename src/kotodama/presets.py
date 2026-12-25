@@ -115,6 +115,24 @@ DEFAULT_BOUNDARIES: dict[str, tuple[int, ...]] = {"3b": DD3B, "proxy": DDV1,
 DEFAULT_BOUNDARIES.update({a: DEFAULT_BOUNDARIES[k] for a, k in ALIASES.items() if k in DEFAULT_BOUNDARIES})
 
 
+NO_ATTN_RES = ("none", "off", "null")
+
+
+def parse_boundaries(spec: str) -> list[int] | None:
+    """An AttnRes boundary spec: a ``BOUNDARIES`` name (dd3b, ddv1), a comma list of layer indices ("0,3,7"), or
+    ``none`` / ``off`` / ``null`` (None: no AttnRes). The one parser every CLI flag goes through."""
+    s = spec.strip()
+    if s.lower() in NO_ATTN_RES:
+        return None
+    if s in BOUNDARIES:
+        return list(BOUNDARIES[s])
+    try:
+        return [int(x) for x in s.split(",") if x.strip()]
+    except ValueError as e:
+        raise ValueError(f"AttnRes boundaries {spec!r}: want one of {sorted(BOUNDARIES)}, "
+                         f"{'/'.join(NO_ATTN_RES)}, or comma-separated layer indices") from e
+
+
 def resolve(name: str) -> str:
     """Canonical shape name for ``name`` (accepts aliases)."""
     key = ALIASES.get(name, name)

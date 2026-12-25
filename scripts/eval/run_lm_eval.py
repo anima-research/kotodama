@@ -77,8 +77,8 @@ def parse_args() -> argparse.Namespace:
         "--attn-res-boundaries",
         type=str,
         default=None,
-        help="AttnRes block boundaries: comma-separated ints or a kotodama.presets.BOUNDARIES name "
-             "(dd3b, ddv1). Default: the published weights' config, else the preset's trained boundaries.",
+        help="AttnRes block boundaries: a kotodama.presets.BOUNDARIES name (dd3b, ddv1), comma-separated "
+             "layer indices, or none (AttnRes off). Default: the published weights' config, else the preset's trained boundaries.",
     )
     parser.add_argument(
         "--rope-fp32",
@@ -103,17 +103,14 @@ def run_eval(args: argparse.Namespace) -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    from kotodama.presets import BOUNDARIES
+    from kotodama.presets import parse_boundaries
 
     attn_res_config: dict | None = None    # None: kotodama.eval.model_loader decides the geometry
     if args.no_attn_res:
         attn_res_config = {"attn_res": False}
     elif args.attn_res_boundaries:
-        b = args.attn_res_boundaries
-        attn_res_config = {
-            "attn_res": True,
-            "attn_res_boundaries": list(BOUNDARIES[b]) if b in BOUNDARIES else [int(x) for x in b.split(",")],
-        }
+        b = parse_boundaries(args.attn_res_boundaries)
+        attn_res_config = {"attn_res": False} if b is None else {"attn_res": True, "attn_res_boundaries": b}
     all_results: dict[str, dict] = {}
 
     for ckpt_path in checkpoints:

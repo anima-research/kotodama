@@ -35,6 +35,7 @@ import torch.nn.functional as F
 
 from kotodama.nca.dyadic import N_VALS, token_map
 from kotodama.nca.generator import NCAConfig
+from kotodama.presets import parse_boundaries
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +242,7 @@ def main() -> None:
     ap.add_argument("--attn-res", choices=["auto", "on", "off"],
                     default="auto")
     ap.add_argument("--attn-res-boundaries", default=None,
-                    help="comma-separated layer indices")
+                    help="a presets.BOUNDARIES name (dd3b, ddv1), comma-separated layer indices, or none (AttnRes off)")
     ap.add_argument("--eval-dir", required=True)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--reserve-eos", choices=["auto", "true", "false"],
@@ -261,8 +262,8 @@ def main() -> None:
     elif args.attn_res == "on" or args.attn_res_boundaries:
         attn_res_config = {"attn_res": True}
         if args.attn_res_boundaries:
-            attn_res_config["attn_res_boundaries"] = [
-                int(x) for x in args.attn_res_boundaries.split(",")]
+            b = parse_boundaries(args.attn_res_boundaries)
+            attn_res_config = {"attn_res": False} if b is None else {"attn_res": True, "attn_res_boundaries": b}
 
     from kotodama.eval.model_loader import load_model
     model = load_model(args.checkpoint, config_path=args.config_path,

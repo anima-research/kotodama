@@ -53,11 +53,7 @@ def parse_boundaries(spec: str | None, section: str) -> list[int] | None:
             raise SystemExit(f"--config-section {section!r} is not a preset: "
                              "pass --boundaries explicitly") from None
         return list(b) if b else None
-    if spec == "off":
-        return None
-    if spec in presets.BOUNDARIES:
-        return list(presets.BOUNDARIES[spec])
-    return [int(x) for x in spec.split(",")]
+    return presets.parse_boundaries(spec)
 
 
 def model_overrides(boundaries: list[int] | None, attn_impl: str) -> dict[str, Any]:

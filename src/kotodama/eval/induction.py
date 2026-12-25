@@ -41,6 +41,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from kotodama.presets import parse_boundaries
+
 logger = logging.getLogger(__name__)
 
 # model(input_ids) -> {"logits": (B, S, V)} — the KotodamaModel contract.
@@ -229,13 +231,6 @@ def _force_sdpa(model: torch.nn.Module) -> int:
     return n
 
 
-def _parse_boundaries(arg: str) -> list[int]:
-    from kotodama.presets import BOUNDARIES
-    if arg in BOUNDARIES:
-        return list(BOUNDARIES[arg])
-    return [int(x) for x in arg.split(",")]
-
-
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     ap = argparse.ArgumentParser(description="Induction / prefix-matching score")
@@ -245,8 +240,7 @@ def main() -> None:
     ap.add_argument("--config-path", default=None)
     ap.add_argument("--attn-res", choices=["auto", "on", "off"], default="auto")
     ap.add_argument("--attn-res-boundaries", default=None,
-                    help="comma-separated layer indices or a presets name "
-                         "(ddv1, dd3b)")
+                    help="a presets.BOUNDARIES name (dd3b, ddv1), comma-separated layer indices, or none (AttnRes off)")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--n-seqs", type=int, default=64)
     ap.add_argument("--seq-len", type=int, default=256,
@@ -280,8 +274,8 @@ def main() -> None:
     elif args.attn_res == "on" or args.attn_res_boundaries:
         attn_res_config = {"attn_res": True}
         if args.attn_res_boundaries:
-            attn_res_config["attn_res_boundaries"] = _parse_boundaries(
-                args.attn_res_boundaries)
+            b = parse_boundaries(args.attn_res_boundaries)
+            attn_res_config = {"attn_res": False} if b is None else {"attn_res": True, "attn_res_boundaries": b}
 
     from kotodama.eval.model_loader import load_model
     model = load_model(args.checkpoint, config_path=args.config_path,

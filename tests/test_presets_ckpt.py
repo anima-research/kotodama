@@ -197,3 +197,19 @@ def test_prerelease_shape_name_still_resolves():
     assert presets.DEFAULT_BOUNDARIES["1b-moonshot-loop"] == presets.TSUMUGI_LOOP
     assert server.model_config_for("1b-moonshot-loop") is server.MODEL_CONFIGS["1b-tsumugi"]
     assert server.model_config_for("no-such-shape") is None
+
+
+def test_parse_boundaries_is_the_one_spec_parser():
+    """Every CLI's AttnRes boundary flag goes through presets.parse_boundaries: names, comma lists, none."""
+    import pytest
+
+    from kotodama import presets
+    assert presets.parse_boundaries("dd3b") == list(presets.DD3B)
+    assert presets.parse_boundaries("ddv1") == list(presets.DDV1)
+    assert presets.parse_boundaries("0, 3,7,") == [0, 3, 7]
+    for off in ("none", "off", "null", "NONE"):
+        assert presets.parse_boundaries(off) is None
+    with pytest.raises(ValueError, match="AttnRes boundaries"):
+        presets.parse_boundaries("bogus")
+    from kotodama.eval import uncheatable
+    assert uncheatable.parse_boundaries is presets.parse_boundaries

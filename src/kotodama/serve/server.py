@@ -461,8 +461,11 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         elif _attn_res_override == "on":
             model_cfg["attn_res"] = True
         if _attn_res_boundaries_override:
-            model_cfg["attn_res_boundaries"] = [
-                int(x) for x in _attn_res_boundaries_override.split(",")]
+            b = presets.parse_boundaries(_attn_res_boundaries_override)
+            if b is None:
+                model_cfg["attn_res"] = False
+            else:
+                model_cfg["attn_res_boundaries"] = b
         if _rope_fp32_override:
             model_cfg["rope_fp32"] = True
     if _attn_impl_override:
@@ -3443,7 +3446,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Override the size-config's attn_res (proxy 2x2 arms: "
                              "baseline/NCA-only checkpoints have no AttnRes params)")
     parser.add_argument("--attn_res_boundaries", default=None,
-                        help="Override boundaries, comma ints (proxy DD-v1: 0,3,7,12,21,25)")
+                        help="Override boundaries: a presets.BOUNDARIES name (dd3b, ddv1), comma-separated layer indices, or none (AttnRes off)")
     parser.add_argument("--rope_fp32", action=argparse.BooleanOptionalAction, default=False,
                         help="Model config rope_fp32=True (the 1B ladder arms trained with it)")
     parser.add_argument("--attn_impl", default=None, choices=["auto", "sdpa", "fa2", "fa4", "flex"],

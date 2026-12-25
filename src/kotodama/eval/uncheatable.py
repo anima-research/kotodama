@@ -58,6 +58,8 @@ from typing import Any, Callable, Iterable, Sequence
 import torch
 import torch.nn.functional as F
 
+from kotodama.presets import parse_boundaries  # the shared spec parser (also this module's public name)
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = "kotodama.uncheatable/v1"
@@ -313,20 +315,6 @@ def evaluate(logits_fn: LogitsFn, encode: EncodeFn,
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
-
-def parse_boundaries(arg: str) -> list[int] | None:
-    """A presets name (dd3b, ddv1), a comma list, or ``none`` (no AttnRes)."""
-    from kotodama.presets import BOUNDARIES
-    if arg.lower() in ("none", "off", "null"):
-        return None
-    if arg in BOUNDARIES:
-        return list(BOUNDARIES[arg])
-    try:
-        return [int(x) for x in arg.split(",") if x.strip()]
-    except ValueError as e:
-        raise ValueError(f"--attn-res-boundaries {arg!r}: want one of "
-                         f"{sorted(BOUNDARIES)}, 'none', or ints") from e
-
 
 def _published_size(checkpoint: str) -> str | None:
     """``model_size`` from a published checkpoint's ``config.json`` (a published-weights directory or
