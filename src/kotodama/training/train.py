@@ -195,6 +195,14 @@ class GcTimer:
         return out
 
 
+def unwrap_ddp(model: torch.nn.Module) -> torch.nn.Module:
+    """The module inside a DDP wrapper (the model itself otherwise). Work that runs on some ranks only, such as the
+    rank-0 geometric monitor's probe forwards, goes through this: a forward through the wrapper broadcasts the
+    buffers from rank 0, a collective that the other ranks never join, so it pairs with their next collective and
+    the job deadlocks."""
+    return model.module if isinstance(model, DDP) else model
+
+
 def batch_digest(ids: torch.Tensor) -> int:
     """64-bit digest (signed) of a micro-batch's token ids."""
     raw = ids.detach().cpu().contiguous().numpy().tobytes()
@@ -1297,7 +1305,7 @@ def train(args: argparse.Namespace) -> None:
                 logger.info("Geo monitor under FSDP2: runs on a full bf16 replica on every rank, refreshed from the "
                             "shards at each monitor step")
         else:
-            monitor = GeometricMonitor(model, monitor_config)
+            monitor = GeometricMonitor(unwrap_ddp(model), monitor_config)
 
         # Build or restore fixed probe batch for longitudinal monitoring.
         # Restoring from checkpoint ensures metrics are comparable across
