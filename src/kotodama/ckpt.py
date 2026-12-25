@@ -17,10 +17,17 @@ YAMLs — ``configs/checkpoints.yaml`` in the repo, plus every file listed in
 ``$KOTODAMA_CKPT_REGISTRY`` (colon-separated; a site's private models). Relative
 paths resolve against ``$KOTODAMA_DATA_ROOT``.
 
+``save_hf_layout`` writes that layout from a state dict: every tensor the model shares between keys (the loop
+repeats) is stored once and named in ``aliases.json``, and the written directory is read back and compared
+before it returns.
+
 CLI:
-  python -m kotodama.ckpt info  <name-or-path>
-  python -m kotodama.ckpt strip <name-or-path> <out> [--bf16]    (<out> ending .zst is compressed)
+  python -m kotodama.ckpt info   <name-or-path>
+  python -m kotodama.ckpt strip  <name-or-path> <out> [--bf16]    (<out> ending .zst is compressed)
+  python -m kotodama.ckpt export <name-or-path> <out-dir> [--model_size <preset>] [--rope_fp32] [--name <name>]
   python -m kotodama.ckpt list
+
+``export`` writes the published layout; ``huggingface-cli upload <repo> <out-dir>`` publishes it.
 """
 
 from __future__ import annotations
@@ -33,7 +40,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +276,104 @@ def strip(src: str | Path, dst: str | Path, *, bf16: bool = False) -> Path:
     return dst
 
 
+# ── the published layout (writer) ─────────────────────────────────────────────
+
+
+def _model_config_kwargs(config: dict[str, Any]) -> dict[str, Any]:
+    from kotodama.model.llama import KotodamaModelConfig
+    names = {f.name for f in fields(KotodamaModelConfig)}
+    return {k: v for k, v in config.items() if k in names}
+
+
+def tied_keys(config: dict[str, Any]) -> dict[str, str]:
+    """``{alias key: source key}`` for every state-dict key that the model built from ``config`` shares with another
+    key: the attention and FFN weights of loop repeats, which are their core position's. The model is built on CPU without its init (the repeats' modules on the meta device), so this costs one
+    copy of the unique weights."""
+    from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+    model = KotodamaModel(KotodamaModelConfig(**_model_config_kwargs(config)), init_weights=False)
+    first: dict[int, str] = {}
+    aliases: dict[str, str] = {}
+    for key, param in model.named_parameters(remove_duplicate=False):
+        if id(param) in first:
+            aliases[key] = first[id(param)]
+        else:
+            first[id(param)] = key
+    return aliases
+
+
+def save_hf_layout(state: dict[str, torch.Tensor], out_dir: str | Path, config: dict[str, Any], *,
+                   dtype: torch.dtype | None = torch.bfloat16) -> dict[str, str]:
+    """Write ``state`` as published weights in ``out_dir`` (module docstring); returns the aliases.
+
+    ``config`` is written as ``config.json``; its ``KotodamaModelConfig`` fields decide the ties (:func:`tied_keys`),
+    and any other key (``model_size``, ``step``, ``tokens_consumed``, ``name``, ``tokenizer``) is kept as metadata.
+    Floating tensors are cast to ``dtype`` (None keeps each tensor's own). Refuses a non-empty ``out_dir``, a tied
+    pair whose tensors differ (the checkpoint is not the model ``config`` describes), and a round trip that does not
+    read back every key with its exact values.
+    """
+    import json
+
+    from safetensors.torch import save_file
+
+    out = Path(out_dir)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    aliases = {k: src for k, src in tied_keys(config).items() if k in state and src in state}
+    differ = [k for k, src in aliases.items() if not torch.equal(state[k], state[src])]
+    if differ:
+        raise ValueError(f"{len(differ)} tied keys differ from their source in the state dict (first: {differ[0]} vs "
+                         f"{aliases[differ[0]]}); the checkpoint does not match this config")
+
+    def cast(t: torch.Tensor) -> torch.Tensor:
+        t = t.detach().to("cpu")
+        return (t.to(dtype) if dtype is not None and t.is_floating_point() else t).contiguous()
+
+    unique = {k: cast(v) for k, v in state.items() if k not in aliases}
+    out.mkdir(parents=True, exist_ok=True)
+    save_file(unique, str(out / "model.safetensors"))
+    (out / "aliases.json").write_text(json.dumps(dict(sorted(aliases.items())), indent=0))
+    (out / "config.json").write_text(json.dumps(config, indent=1, default=list))
+
+    back = load_hf_layout(out)["model"]
+    if set(back) != set(state):
+        raise RuntimeError(f"{out}: the round trip holds {len(back)} keys, the state dict {len(state)}")
+    bad = [k for k, v in state.items() if not torch.equal(back[k], cast(v))]
+    if bad:
+        raise RuntimeError(f"{out}: {len(bad)} tensors read back differently (first: {bad[0]})")
+    return aliases
+
+
+def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bool = False,
+                  name: str | None = None) -> dict[str, Any]:
+    """The ``config.json`` for a checkpoint: its own saved ``config`` when it carries one, else the ``model_size``
+    preset's shape with the AttnRes geometry ``kotodama.eval.model_loader`` decides from the weights. Every
+    ``KotodamaModelConfig`` field is written, plus ``model_size``, ``tokenizer``, ``step``, ``tokens_consumed`` and
+    ``name``."""
+    from kotodama import presets
+    from kotodama.model.llama import KotodamaModelConfig
+
+    state = model_state(ckpt)
+    saved = ckpt.get("config")
+    if isinstance(saved, dict) and saved:
+        model_cfg = _model_config_kwargs(saved)
+        size = model_size or saved.get("model_size")
+    elif model_size:
+        from kotodama.eval.model_loader import attn_res_geometry
+        preset = presets.resolve(model_size)
+        model_cfg = {**presets.shape(preset), **attn_res_geometry(None, state, {}, preset)}
+        size = preset
+    else:
+        raise ValueError("the checkpoint carries no config: pass --model_size <preset>")
+    if rope_fp32:
+        model_cfg["rope_fp32"] = True
+    out: dict[str, Any] = asdict(KotodamaModelConfig(**model_cfg))
+    out.update(model_size=size, tokenizer=presets.TOKENIZER_NAME, step=ckpt.get("step"),
+               tokens_consumed=ckpt.get("tokens_consumed"))
+    if name:
+        out["name"] = name
+    return out
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 
@@ -282,6 +387,13 @@ def main(argv: list[str] | None = None) -> int:
     p_strip.add_argument("ckpt")
     p_strip.add_argument("out")
     p_strip.add_argument("--bf16", action="store_true")
+    p_export = sub.add_parser("export", help="the published layout (model.safetensors + aliases.json + config.json)")
+    p_export.add_argument("ckpt")
+    p_export.add_argument("out")
+    p_export.add_argument("--model_size", default=None, help="preset shape, for a checkpoint that carries no config")
+    p_export.add_argument("--rope_fp32", action="store_true", help="the run trained with fp32 RoPE")
+    p_export.add_argument("--name", default=None, help="a name recorded in config.json")
+    p_export.add_argument("--keep_dtype", action="store_true", help="keep each tensor's dtype (default: bf16)")
     sub.add_parser("list", help="registry names")
     args = ap.parse_args(argv)
 
@@ -290,6 +402,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{k:16s} {v}")
     elif args.cmd == "strip":
         print(strip(args.ckpt, args.out, bf16=args.bf16))
+    elif args.cmd == "export":
+        ckpt = load(args.ckpt)
+        config = export_config(ckpt, args.model_size, rope_fp32=args.rope_fp32, name=args.name)
+        aliases = save_hf_layout(model_state(ckpt), args.out, config,
+                                 dtype=None if args.keep_dtype else torch.bfloat16)
+        print(f"{args.out}: {len(model_state(ckpt)) - len(aliases)} tensors stored, {len(aliases)} aliases, "
+              f"read back exact")
     elif args.cmd == "list":
         for name, e in sorted(registry().items()):
             mark = "" if e.path.exists() else "  (missing here)"

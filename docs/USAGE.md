@@ -138,6 +138,7 @@ reference. ChatML and stop tokens live in `kotodama/serve/chatml.py`.
 | geometry diff of two runs | `python scripts/eval/hm_geodiff.py --job <A> --job <B> --out-dir <dir> [--max-step N]` |
 | spike resilience | `python scripts/eval/resilience.py --job <id> [--signal train/grad_norm]` (per loss spike: whether and when `geo/rankme_last` recovers) |
 | checkpoints | `python -m kotodama.ckpt {info,strip,list}` (names from `configs/checkpoints.yaml`) |
+| publish weights | `python -m kotodama.ckpt export <ckpt> <dir> [--model_size <preset>] [--rope_fp32] [--name <name>]` writes the published layout (bf16 `model.safetensors` with each shared tensor once, `aliases.json`, `config.json`; read back and compared before it returns), then `huggingface-cli upload <repo> <dir>` |
 | node parity | `python scripts/utils/node_parity.py --hosts <h1> <h2> --mirror <path> --python <venv python>` (same stack on every machine before moving a run) |
 | mirror to a machine without git | `tools/sync.sh [-n] [host:/path]` (exactly the tracked files; default target `$KOTODAMA_SYNC_TARGET`; the remote's `site.env`, venvs, caches, `logs/` and `analysis/` are kept) |
 
