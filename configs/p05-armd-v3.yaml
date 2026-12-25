@@ -1,16 +1,16 @@
-# Proxy re-run of ARM-D (dyadic NCA) on the v3 generator. Question: does the
+# Proxy run of the dyadic NCA recipe on the v3 generator. Question: does the
 # ledger read leave the anti-copy floor (acc > chance 0.100 at >=1 checkpoint;
-# the ARM-D-lite arms on the earlier writer sat at 0.068-0.070)?
+# the same recipe on the earlier writer sat at 0.068-0.070)?
 #
-# Recipe = the ARM-D-lite config (p5-ddv1.yaml, not in this repo) with ONLY
-# the v3 deltas: v3 bin, doc_masking on (v3 reserves EOS=0 and writes it
+# Recipe = the earlier dyadic proxy recipe, whose values are stated below, with
+# ONLY the v3 deltas: v3 bin, doc_masking on (v3 reserves EOS=0 and writes it
 # between every episode), dense checkpoints (the formation curve is the
 # product), a 6-GPU batch geometry. Everything else is copied, not tuned.
 #
 # Launch: tools/run_train.sh --config configs/p05-armd-v3.yaml
 #   with KOTODAMA_NPROC=6 (run_train.sh defaults to 8 ranks).
 
-# Optimizer: Muon 0.02 / AdamW 6e-4, clip 1.0 — identical to p5-ddv1.yaml.
+# Optimizer: Muon 0.02 / AdamW 6e-4, clip 1.0, as in the earlier recipe.
 extends: base/optim-muon.yaml
 
 model_size: proxy
@@ -20,17 +20,17 @@ attn_res: true
 attn_res_boundaries: "0,3,7,12,21,25"
 
 sequence_length: 4096
-# ASSUMPTION (batch): p5-ddv1.yaml ran 131,072 tok/step (4 GPU x mb 4 x
+# ASSUMPTION (batch): the earlier recipe ran 131,072 tok/step (4 GPU x mb 4 x
 # accum 2). 131,072 is not reachable on 6 ranks (32 seqs / 6), and train.py
 # silently FLOORS grad_accum, so this is 6 GPU x mb 6 x accum 1 = 147,456
-# tok/step (+12.5% vs p5-ddv1). Valid for EXACTLY 6 ranks: on 8 ranks the floor
+# tok/step (+12.5% vs the earlier recipe). Valid for EXACTLY 6 ranks: on 8 ranks the floor
 # gives 196,608/step. 5,086 steps total.
 micro_batch_size: 6
 global_batch_tokens: 147456
 
 total_tokens: 750_000_000
-# ASSUMPTION (schedule): copied verbatim from p5-ddv1.yaml (200 steps =
-# 29.5M tokens at this batch; p5-ddv1 was 26.2M). Not re-tuned.
+# ASSUMPTION (schedule): copied verbatim from the earlier recipe (200 steps =
+# 29.5M tokens at this batch; there it was 26.2M). Not re-tuned.
 warmup_steps: 200
 decay_start_pct: 0.90
 decay_type: cosine
@@ -41,7 +41,7 @@ data_path: ${KOTODAMA_DATA_ROOT}/p05-dyadic-v3/nca_v3.bin
 doc_masking: true
 seed: 42
 
-# Runtime: as p5-ddv1.yaml (compile on, no fp8/Liger/AC at proxy scale).
+# Runtime: as the earlier recipe (compile on, no fp8/Liger/AC at proxy scale).
 compile: true
 attn_impl: auto
 fp8: false

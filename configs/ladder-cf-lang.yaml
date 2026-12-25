@@ -1,8 +1,8 @@
 # 1B DD boundary re-fit — leg A: the NO-AttnRes LANGUAGE counterfactual.
 # Boundaries are fit where LANGUAGE circuits settle (the regime every ladder arm shares),
-# not on NCA geometry. = the A0 recipe (same data order, seed, warmup, constant LR) with
-# AttnRes off, cut at 5B tokens with decay disabled so the LR path equals A0's first 5B
-# exactly (A0 holds constant LR until its 24B decay start).
+# not on NCA geometry. = the ladder-a0 recipe (same data order, seed, warmup, constant LR) with
+# AttnRes off, cut at 5B tokens with decay disabled so the LR path equals ladder-a0's first 5B
+# exactly (ladder-a0 holds constant LR until its 24B decay start).
 # Fit: scripts/eval/fit_boundaries.py over every 250M snapshot; stop rule = the suggested
 # boundaries hold for >=3 consecutive snapshots (the run may be cancelled once they do).
 #

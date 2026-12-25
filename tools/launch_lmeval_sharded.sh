@@ -7,7 +7,7 @@
 # results.json layout.
 #
 # Usage:
-#   tools/launch_lmeval_sharded.sh <checkpoint.pt[.zst]> [gpus] [batch_size]
+#   tools/launch_lmeval_sharded.sh <checkpoint> [gpus] [batch_size]     # a .pt or .pt.zst file
 #   tools/launch_lmeval_sharded.sh "$KOTODAMA_DATA_ROOT"/ckpt.pt.zst 4,5,6 32
 #
 # Detached use: nohup tools/launch_lmeval_sharded.sh ... > logs/lmeval_sharded.log 2>&1 &

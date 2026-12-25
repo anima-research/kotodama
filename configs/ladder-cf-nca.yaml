@@ -1,6 +1,6 @@
 # 1B DD boundary re-fit — leg B, phase 1: a SAFE NCA dose without AttnRes. 0.75B tokens =
-# the held-out-unseen-rule loss minimum measured on A1-NCA (past it the model
-# specializes to training rules). Everything else = the A1-NCA recipe.
+# the held-out-unseen-rule loss minimum measured on ladder-a1-nca (past it the model
+# specializes to training rules). Everything else = the ladder-a1-nca recipe.
 # Phase 2 = configs/ladder-cf-nca-lang.yaml (resume_nca = this run's final).
 #
 # Launch: tools/run_train.sh --config configs/ladder-cf-nca.yaml \
@@ -11,6 +11,6 @@ extends: ladder-a1-nca.yaml
 
 attn_res: false
 total_tokens: 750_000_000
-# Same warmup FRACTION as the 3B / A1 NCA phases (1/6): 357 steps -> 60.
+# Same warmup FRACTION as the 3B / ladder-a1-nca phases (1/6): 357 steps -> 60.
 warmup_steps: 60
 checkpoint_shm_dir: /dev/shm/kotodama-ladder-cf-nca

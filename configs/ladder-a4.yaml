@@ -1,4 +1,4 @@
-# 1B formation ladder — arm A4: A0 recipe + 3% dyadic-v3 synthetic interleaved into
+# 1B formation ladder — arm ladder-a4: ladder-a0 recipe + 3% dyadic-v3 synthetic interleaved into
 # the language stream (token-debt mix). Matched on LANGUAGE tokens, like every arm:
 # 30B language + ~0.93B dyadic = 30.93B total.
 #

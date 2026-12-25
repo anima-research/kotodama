@@ -1,4 +1,4 @@
-# 1B formation ladder — arm A2, phase 2 of 2: language from the short-dose NCA base.
+# 1B formation ladder — arm ladder-a2, phase 2 of 2: language from the short-dose NCA base.
 # = ladder-a1.yaml with its own SHM dir; pass --resume_nca <ladder>/a2-nca/step_*.pt.zst.
 extends: ladder-a1.yaml
 

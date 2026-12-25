@@ -1,13 +1,13 @@
-# 1B formation ladder — arm A0: no NCA (random init), 30B language tokens.
-# The NCA-free control; every other arm reads against it (and A0' = seed 43
+# 1B formation ladder — arm ladder-a0: no NCA (random init), 30B language tokens.
+# The NCA-free control; every other arm reads against it (and the ladder-a0 second seed = seed 43
 # sets the seed-noise floor every arm comparison is read against).
 #
 # Launch (8 GPUs, one node, --max-retries 0; pass --global_batch_tokens on the
 # CLI too so the scheduler telemetry derives the tokens axis):
 #   tools/run_train.sh --config configs/ladder-a0.yaml --global_batch_tokens 2097152 \
 #     --data_path <train.bin> --checkpoint_dir <ladder>/a0
-# Second seed (A0'): add --seed 43 and its own --checkpoint_dir + --checkpoint_shm_dir.
-# Seed floor across nodes: run A0' on a DIFFERENT node than A0 (so 'noise' includes node
+# Second seed: add --seed 43 and its own --checkpoint_dir + --checkpoint_shm_dir.
+# Seed floor across nodes: run the ladder-a0 second seed on a DIFFERENT node than ladder-a0 (so 'noise' includes node
 # variation) after scripts/utils/node_parity.py reports PARITY OK.
 #
 # Annealed read (mid-run branch): the anchor at 10B is a full checkpoint in
@@ -38,7 +38,7 @@ decay_type: cosine
 doc_masking: true
 seed: 42
 
-# Runtime: the benched 1B stack (582-590K tok/s @ clock 1552), bf16.
+# Runtime: the benched 1B stack, bf16.
 compile: true
 attn_impl: fa4
 use_liger: true
@@ -64,8 +64,8 @@ save_every: 1000
 keep_checkpoints: 2
 async_checkpoint: true
 # MUST be unique per arm AND per branch: resume scans this dir for step_*.pt,
-# so a shared one would resume A1 (or a branch) from A0's leftover SHM copies.
-# A0' / branches override it on the CLI (e.g. /dev/shm/kotodama-ladder-a0s43).
+# so a shared one would resume ladder-a1 (or a branch) from ladder-a0's leftover SHM copies.
+# the ladder-a0 second seed / branches override it on the CLI (e.g. /dev/shm/kotodama-ladder-a0s43).
 checkpoint_shm_dir: /dev/shm/kotodama-ladder-a0
 
 # Telemetry: geometric families + norm-gain families to the scheduler telemetry.

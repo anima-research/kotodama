@@ -1,5 +1,5 @@
-# 1B formation ladder — arm A2d, phase 2 of 2: language from the dyadic-v3 NCA base, with the
-# handoff routing reset (--reset_routing_layers) — so A2d differs from a routing-reset
+# 1B formation ladder — arm ladder-a2d, phase 2 of 2: language from the dyadic-v3 NCA base, with the
+# handoff routing reset (--reset_routing_layers) — so ladder-a2d differs from a routing-reset
 # NCA-v1 arm only in the NCA corpus.
 #
 # Launch: tools/run_train.sh --config configs/ladder-a2d.yaml \

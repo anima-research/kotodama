@@ -1,9 +1,9 @@
-# 1B formation ladder — arm A2, phase 1 of 2: NCA-v1 at the held-out OPTIMUM dose
-# (0.75B tokens) — tests dose as the cause of A1's NCA cost. Everything else =
-# ladder-a1-nca.yaml (same seed-17 stream: A2 sees A1-NCA's first 0.75B tokens).
+# 1B formation ladder — arm ladder-a2, phase 1 of 2: NCA-v1 at the held-out OPTIMUM dose
+# (0.75B tokens) — tests dose as the cause of ladder-a1's NCA cost. Everything else =
+# ladder-a1-nca.yaml (same seed-17 stream: ladder-a2 sees ladder-a1-nca's first 0.75B tokens).
 # Phase 2 = configs/ladder-a2.yaml (resume_nca = this run's final checkpoint).
 #
-# Dose: 0.75B = A1-NCA's held-out-UNSEEN-RULE loss minimum, and the dose past which
+# Dose: 0.75B = ladder-a1-nca's held-out-UNSEEN-RULE loss minimum, and the dose past which
 # its idle-MLP-unit pool starts forming (the weak-unit trap's precursor). A 150M arm
 # completes the dose curve (150M / 0.75B / 2.82B).
 #
@@ -14,7 +14,7 @@
 extends: ladder-a1-nca.yaml
 
 total_tokens: 750_000_000
-# Same warmup FRACTION of the dose as the 3B / A1 NCA phases (1/6): 357 steps -> 60.
+# Same warmup FRACTION of the dose as the 3B / ladder-a1-nca phases (1/6): 357 steps -> 60.
 warmup_steps: 60
 save_schedule: "125M:end"
 checkpoint_shm_dir: /dev/shm/kotodama-ladder-a2-nca

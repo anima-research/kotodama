@@ -1,4 +1,4 @@
-# 1B formation ladder — arm A1, phase 1 of 2: NCA-v1 pre-pretraining,
+# 1B formation ladder — arm ladder-a1, phase 1 of 2: NCA-v1 pre-pretraining,
 # replicating the shipped 3B's NCA recipe (nca-3b-phase3-cotrain.yaml) at 1B.
 # Phase 2 = configs/ladder-a1.yaml (language, resumes from this run's final).
 #
@@ -38,8 +38,8 @@ seed: 17
 compile: true
 # auto (= FA2, else SDPA) as the 3B NCA phase ran it. fa4 runs here too (the
 # dense kotodama::fa4_dense path, ~+20% tok/s), but FA2 is kept for 3B
-# faithfulness (and FA2's deterministic backward) and so A1 / A1' stay a matched
-# pair — change it only for a new arm, never between A1 and A1'.
+# faithfulness (and FA2's deterministic backward) and so ladder-a1 / the ladder-a1 second seed stay a matched
+# pair — change it only for a new arm, never between ladder-a1 and the ladder-a1 second seed.
 attn_impl: auto
 use_liger: true
 fp8: false

@@ -33,8 +33,8 @@ if [ -z "${KOTODAMA_SCHEDULER_JOB_ID:-}" ] && [ -n "${KOTODAMA_SCHEDULER_JOB_ID_
 fi
 
 # Persist torch.compile / Triton caches across restarts (a cold recompile on
-# all ranks costs minutes per resume). Never leave them in ~/.triton: on a
-# small root filesystem the JIT cache alone can fill it.
+# all ranks costs minutes per resume). Never leave them in Triton's default cache under the home
+# directory: on a small root filesystem the JIT cache alone can fill it.
 CACHE_ROOT="${KOTODAMA_CACHE_ROOT:-$ROOT/.cache/compile}"
 if mkdir -p "$CACHE_ROOT" 2>/dev/null; then
   export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$CACHE_ROOT/inductor}"
