@@ -73,8 +73,9 @@ of the model's own text and template loops, never reuse of names or objects.
 `<ckpt>` is a `.pt` / `.pt.zst` path, a registry name (`configs/checkpoints.yaml`), a published-weights directory, or
 `hf:REPO[@REVISION]` (e.g. `hf:LuxiaSL/kotodama-strands-500m`, or `hf:LuxiaSL/kotodama-strands-500m@shared` for one of its revisions). `<preset>` is a
 `kotodama.presets` shape (`3b`, `1b-tsumugi`, `proxy`, …). Every Kotodama-checkpoint eval loads through
-`kotodama.eval.model_loader`, which takes the AttnRes boundaries from the published `config.json`, else the preset's
-trained boundaries; pass `--attn-res-boundaries` only to override them. Public Hugging Face models have their own
+`kotodama.eval.model_loader`, which decides the AttnRes geometry. The weights say whether AttnRes is on. The boundaries
+come from the published `config.json`, else from the preset's trained boundaries. Pass `--attn-res-boundaries` (a
+preset name, a comma list, or `none`) only to override them. Public Hugging Face models have their own
 runner per eval, scored with the same math.
 
 | task | Kotodama checkpoint | public HF model |
@@ -324,26 +325,34 @@ scheduled at the chance rate and audited.
 
 ```text
 src/kotodama/
-  model/       llama.py (model, AttnRes, looped depth), flash_attn_res/ (Triton kernels),
-               decode_engine, capture, init_schemes, routing_read
-  nca/         NCA trajectory generator, dyadic variant, v3 dataset writer
-  training/    train.py, Muon, checkpointing, inloop (in-loop evals),
-               strands_train (the strands trainer) + strands_episodes (episode shards)
-  data/        uint16 token-stream dataset, provenance, stream (inspect / sample / remix),
-               curation/ (ingest, clean, filters, dedup, tokenize, assemble, audit),
-               strands/ (plain_mix, dealt, permute, diets: strands training data)
-  eval/        model loading, lm-eval adapter, uncheatable, induction, nca_gates, strands_probes,
-               riders/ (rider grid), bindprobes/ (binding probes), binding/ (the suite: one runner + scorecard)
-  monitoring/  per-layer geometric telemetry, wandb callback
-  serve/       server, gateway, chatml, laws, steering, chat client
-  presets.py   shapes, AttnRes boundaries, tokenizer
-  ckpt.py      checkpoint load / strip / info / registry
-configs/       training runs (+ base/), gateway example, checkpoint registry
-scripts/       eval/ (lm-eval, boundary fitting, routing, telemetry readers),
-               benchmark/ (serving performance and parity batteries),
-               utils/ (kernel parity, data, smoke test)
-tools/         launchers (all via _env.sh)
-tests/         CPU test suite
+  presets.py     model shapes, AttnRes boundaries, the tokenizer; model_config, parse_boundaries
+  ckpt.py        checkpoint files: load, inspect, strip, resolve by name (configs/checkpoints.yaml)
+  yaml_config.py flat YAML configs with extends: inheritance
+  model/         llama.py (the model: AttnRes, looped depth, latent feedback), flash_attn_res/ (AttnRes routing
+                 kernels), energy_route + energy_fused (energy routing), strands + strand_decode (K selves over one
+                 trunk), capture (instrumented forwards for readout), routing_read, init_schemes, mxfp8, fa4_varlen;
+                 decode: decode_engine, multi_decode, cascade_attn, prefix_cache, session_kv, regional (regional
+                 compile), kernel_pins, gemv_kernels, levers (steering), signing + signer, attn_stats
+  nca/           the NCA trajectory generator, its dyadic family, the v3 dataset writer
+  training/      train.py, muon, checkpoint, fsdp (FSDP2), tensor_parallel, balance (varlen window balancing),
+                 inloop (in-loop evals), grad_stats; strands_train + strands_episodes (the strands trainer)
+  data/          dataset (uint16 token streams), provenance, stream (inspect / sample / remix), curation/ (ingest,
+                 clean, filter, dedup, tokenize, assemble, audit), strands/ (the strands data builders)
+  eval/          model_loader (one loader, which decides AttnRes geometry), lm_eval_adapter, uncheatable, induction,
+                 nca_gates, generate, strands_probes, binding/ (the binding suite CLI), anamnesis_calibrate,
+                 calibration_append
+  posttrain/     sft, pref (DPO / KTO), lora, chat_data, transcript formats, self-play (selfplay, seeds, seedboot,
+                 seedchain, seedpools, loom, anthology), corpus, selfcopy, narration, compliance, lawbench, evals
+  serve/         server (one replica), gateway (a fleet), xbatch (cross-request batching), strands_api, kv_sessions,
+                 steering, profiles, chatml, laws, logprobs, compile_cache, sign + sign_archive, request_log, chat
+                 (the kotalk client)
+  monitoring/    per-layer geometric telemetry, the wandb callback
+configs/         training runs (+ base/), serve/ (serve profiles), posttrain/, gateway examples, checkpoint registry
+scripts/         eval/ (lm-eval, boundary fitting, routing, telemetry readers), benchmark/ (serving performance and
+                 the GPU receipts), steer/ (steering banks), sweep/ (steering sweeps, checkpoint merges),
+                 utils/ (kernel parity, data, smoke test)
+tools/           launchers (all through _env.sh), the gates (check_*.py), sync.sh, surface_report
+tests/           the CPU suite
 ```
 
 ## Tests
