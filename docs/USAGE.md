@@ -98,6 +98,7 @@ runner per eval, scored with the same math.
 | AttnRes boundaries from one checkpoint | `tools/run_py.sh scripts/eval/nca_profile.py --checkpoint <ckpt> --config-section 1b --out <json>` | — |
 | AttnRes boundaries over a run | `tools/run_py.sh scripts/eval/fit_boundaries.py --run <label> --checkpoint <run>/weights/step_*.pt --config-section 1b --out-dir <dir>`, then `--summarize --run <label> --out-dir <dir>` | — |
 | AttnRes routing matrix | `tools/run_py.sh scripts/eval/routing_matrix.py --run <label> --checkpoint <ckpt> [--checkpoint ...] --config-section 1b --attn-res-boundaries dd3b --out-dir <dir>` (every routing site × source on held-out text, per domain; `--plot` renders finished JSONs) | — |
+| lm-eval + Uncheatable over a repo's branches | `tools/run_py.sh scripts/eval/sweep_branches.py --repo <org/repo> {--branches b1,b2 \| --all-branches} [--shard i --n-shards n] --out <dir> [--max-docs-per-domain N]` (one GPU per worker; each branch staged, scored under its own config's geometry, then removed) | — |
 | capture / readout | `kotodama.model.capture` (instrumented AttnRes forward, parity-tested against `llama.py`) | — |
 
 ### Serve
