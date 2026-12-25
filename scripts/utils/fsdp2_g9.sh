@@ -1,5 +1,5 @@
 #!/bin/bash
-# G9: the FSDP2 parity gate across nodes, under HSDP. Run under a multi-node launch (the scheduler sets NNODES,
+# The FSDP2 parity gate across nodes, under HSDP. Run under a multi-node launch (the scheduler sets NNODES,
 # NODE_RANK, MASTER_ADDR, MASTER_PORT, NPROC_PER_NODE on every node); OUT must be one directory every node sees.
 # Arms, in order, each a scripts/utils/fsdp2_gate.sh run at the same world size and data:
 #   ddp            the reference (DDP, micro-batch 2)
@@ -14,6 +14,7 @@
 set -uo pipefail
 OUT="$1"; DATA="$2"; STEPS="${3:-200}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT/tools/_env.sh"   # site.env; maps the scheduler's job id to KOTODAMA_SCHEDULER_JOB_ID
 GATE="$ROOT/scripts/utils/fsdp2_gate.sh"
 NODES="${NNODES:-1}"; WORLD=$(( NODES * ${NPROC_PER_NODE:-${KOTODAMA_NPROC:-8}} ))
 BASE_PORT="${MASTER_PORT:-29500}"
@@ -21,7 +22,7 @@ HALF=$(( STEPS / 2 ))
 # Point-to-point rails (one NIC on each node per cable) only pair up when GPU i sits beside NIC i on both nodes, i.e.
 # when the nodes run the same GPU indices. If they differ, use only the first listed NIC: one rail every GPU reaches.
 if [ "$NODES" -gt 1 ] && [ -n "${NCCL_IB_HCA:-}" ]; then
-  SETS="$OUT/.gpu-sets-${HEIMDALL_JOB_ID:-run}"
+  SETS="$OUT/.gpu-sets-${KOTODAMA_SCHEDULER_JOB_ID:-run}"
   mkdir -p "$SETS"
   echo "${CUDA_VISIBLE_DEVICES:-all}" > "$SETS/node${NODE_RANK:-0}"
   for _ in $(seq 180); do

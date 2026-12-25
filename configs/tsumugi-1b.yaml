@@ -1,4 +1,4 @@
-# The 1B kotodama-tsumugi trunk — Shape A: 1b-deep's 52 unique layers (~1.42B) with the boundary-fitted
+# The 1B kotodama-tsumugi trunk (the 1b-tsumugi shape): 1b-deep's 52 unique layers (~1.42B) with the boundary-fitted
 # long block (19–38) run 2x → 72 effective layers, loop-aligned AttnRes boundaries (presets.TSUMUGI_LOOP), the A0
 # recipe (Muon 0.04, 2M-token batch, 4K ctx), rdlg2 mixed as one extra source at its natural share (~0.67%, no window).
 # The TRUNK NEVER DECAYS (WSD): constant LR to the token ceiling; cooldowns are branches forked from the anchors.

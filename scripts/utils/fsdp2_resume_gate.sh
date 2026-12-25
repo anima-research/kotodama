@@ -1,5 +1,5 @@
 #!/bin/bash
-# G6 resume gate for --fsdp2 on GPUs: a 16-step run that saves a sharded checkpoint at step 8 (OUT/a), a run resumed
+# The resume gate for --fsdp2 on GPUs: a 16-step run that saves a sharded checkpoint at step 8 (OUT/a), a run resumed
 # from a copy of that checkpoint (OUT/b), and a fresh rerun of the first (OUT/c, the determinism ruler). Prints the
 # step 9-15 losses and grad norms of each and whether the final weights are bitwise equal: b == a is the gate
 # wherever c == a. Extra train flags go to every run (e.g. --fsdp2_replicas 2 --fsdp2_node_local_checkpoints under a
@@ -34,6 +34,6 @@ w = {d: torch.load(out / d / "weights" / "step_00000015.pt", map_location="cpu",
 eq = lambda x, y: all(torch.equal(w[x][k], w[y][k]) for k in w[x])
 ca, ba = eq("c", "a"), eq("b", "a")
 print(f"final weights: fresh rerun == run (determinism): {ca}; resumed == run: {ba}")
-print("G6:", "PASS (bitwise)" if ba else ("FAIL" if ca else "not bitwise; the reference itself is not deterministic, "
+print("resume:", "PASS (bitwise)" if ba else ("FAIL" if ca else "not bitwise; the reference itself is not deterministic, "
                                          "compare the step 9-15 curves above against the a/c spread"))
 EOF

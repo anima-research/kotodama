@@ -1,6 +1,6 @@
 # Artifacts — large binary data, checkpoints, outputs
-# Anchored: the unanchored `data/` also matched src/data/, silently keeping
-# the dataset module out of version control (found 2026-07-03).
+# Anchored: an unanchored `data/` also matches src/kotodama/data/ and would keep
+# the dataset package out of version control.
 /data/
 checkpoints/
 models/

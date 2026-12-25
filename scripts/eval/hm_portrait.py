@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render heimdall Telemetry families to a PNG + a text gist (for humans AND agents).
+"""Render the scheduler's telemetry families to a PNG + a text gist (for humans AND agents).
 
 Two modes, both reading the coordinator's HTTP API:
 
@@ -102,7 +102,7 @@ def gist_trajectory(layer: int, pts: list[tuple[int, float, float]]) -> TrajGist
     )
 
 
-# ── heimdall API ──────────────────────────────────────────────────────────────
+# ── scheduler API ──────────────────────────────────────────────────────────────
 
 
 def _get(url: str) -> dict:
@@ -245,7 +245,7 @@ def _plot_heat(per_job: dict, xf: str, out: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--job", action="append", required=True, help="heimdall job id (repeat to compare)")
+    ap.add_argument("--job", action="append", required=True, help="scheduler job id (repeat to compare)")
     ap.add_argument("--x", required=True, help="family pattern with {i}")
     ap.add_argument("--y", help="second family (comet mode); omit for a heatmap")
     ap.add_argument("--out", help="PNG path")

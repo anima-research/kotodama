@@ -1,4 +1,4 @@
-# Production runtime profile (the 303K tok/s 3B stack): torch.compile,
+# Production runtime profile (the 3B stack): torch.compile,
 # FA auto-select, FP8, Liger kernels, per-sublayer activation checkpointing.
 # Override activation_checkpointing in the child for AC-off / selective-AC runs.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Post per-checkpoint eval results into heimdall's Telemetry workspace.
+"""Post per-checkpoint eval results into the scheduler's telemetry workspace.
 
-The formation-viewing glue (per-checkpoint gates × heimdall's Telemetry
+The formation-viewing glue (per-checkpoint gates × the scheduler's telemetry
 pane): checkpoint sweeps (nca_gates_sweep, induction, batteries)
 produce per-step JSON; this posts them as metrics so formation curves sit
 next to loss on the tokens axis, with slices/Δ-heatmaps/comets over them.
@@ -12,7 +12,7 @@ Two targets:
 - POST-HOC: trajectories with no live run (archived checkpoints) get a
   zero-GPU container job first::
 
-      heimdall submit --gpus 0 --name <run-name> -- true
+      <scheduler> submit --gpus 0 --name <run-name> -- true
 
   then ``--job <that id>``. ``tokens_seen`` is posted with every point, so
   the workspace's tokens axis works even for synthetic runs.
@@ -170,7 +170,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--job", required=True,
-                    help="heimdall job id to attach metrics to")
+                    help="scheduler job id to attach metrics to")
     ap.add_argument("--gates", action="append", default=[],
                     help="nca_gates_sweep summary.json (repeatable)")
     ap.add_argument("--points", action="append", default=[],

@@ -288,7 +288,7 @@ FROZEN_ROUTING_CHECK_STEP = 50
 
 
 def frozen_routing_queries(model: torch.nn.Module) -> list[str]:
-    """Trainable AttnRes routing queries still exactly zero (their init): the BUG-LEDGER B1 signature, where fp8 +
+    """Trainable AttnRes routing queries still exactly zero (their init): the signature of the failure where fp8 +
     DDP + torch.compile gave the pre-MLP queries bit-exact zero gradients. After a few optimizer steps a query
     that trains has moved off zero. A unit-norm query (``--attnres_query_norm``) starts from a random direction and a
     zero temperature, so there the temperature is what is checked. Reads full values (collective on a sharded
@@ -1749,13 +1749,13 @@ def train(args: argparse.Namespace) -> None:
         # on random init) and every later step one multiplier behind.
         scheduler.step(step)
 
-        # fp8 under DDP has frozen the AttnRes routing before (BUG-LEDGER B1, mechanism unexplained): fail fast.
+        # fp8 under DDP can freeze the AttnRes routing (bit-exact zero query gradients; mechanism unexplained): fail fast.
         if (step == FROZEN_ROUTING_CHECK_STEP and not use_fsdp2 and getattr(args, "fp8", False)
                 and config.attn_res):
             _frozen = frozen_routing_queries(raw_model)
             if _frozen:
                 raise RuntimeError(f"{len(_frozen)} AttnRes routing queries are still exactly zero at step {step} "
-                                   f"under DDP + fp8 (BUG-LEDGER B1), e.g. {_frozen[:3]}; use --fsdp2 or drop --fp8")
+                                   f"under DDP + fp8 (their gradients are exactly zero), e.g. {_frozen[:3]}; use --fsdp2 or drop --fp8")
 
         # Energy routing that no forward path passes is silently the plain router: fail fast.
         if step == FROZEN_ROUTING_CHECK_STEP and getattr(config, "attn_res_energy_steps", 0) > 0 and config.attn_res:
@@ -2843,7 +2843,7 @@ def parse_args() -> argparse.Namespace:
         "--stop_file", type=str, default=None,
         help="A path that, once it exists, asks the run to stop like SIGTERM does: at the next step boundary every "
              "rank saves a checkpoint and exits, then rank 0 writes <stop_file>.saved. A scheduler's pre-stop hook "
-             "(heimdall --on-preempt) creates the file and waits for the marker, so the stop save never races a "
+             "(an on-preempt hook) creates the file and waits for the marker, so the stop save never races a "
              "signal or the launcher's own shutdown timeout (torchrun kills workers 30 s after its SIGTERM). Rank 0 "
              "checks it and the per-step stop agreement carries the request to every rank, so only rank 0's node "
              "needs to see it. Cleared at startup.",

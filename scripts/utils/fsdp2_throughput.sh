@@ -1,5 +1,5 @@
 #!/bin/bash
-# G8: FSDP2 vs DDP throughput at the kotodama-tsumugi production recipe (compiled, 2M-token batch, 4K context) on
+# FSDP2 vs DDP throughput at the kotodama-tsumugi production recipe (compiled, 2M-token batch, 4K context) on
 # one node. Runs, in order, each STEPS steps with the optimizer step timed (--time_optimizer_step) and telemetry
 # readers off in every arm. Runs (micro-batch 8 unless named): ddp; ddp-regional (DDP with per-sublayer compile:
 # the compile scope FSDP2 runs with, so the fair baseline for its comm cost); fsdp2; fsdp2-layer (one shard group per

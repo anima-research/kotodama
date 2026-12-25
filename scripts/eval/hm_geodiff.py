@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Geometry diff of two runs from heimdall telemetry: where did the layer-wise picture move?
+"""Geometry diff of two runs from the scheduler's telemetry: where did the layer-wise picture move?
 
 For every per-layer family (attention entropy, stable ranks, AttnRes routing entropy /
 alphas / block norms, norm gains, Jacobian sigma, ...) render run A and run B as
@@ -129,7 +129,7 @@ def plot(family: str, jobs: tuple[str, str], layers: list[int], steps: list[int]
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--job", action="append", required=True, help="exactly two heimdall job ids: A then B")
+    ap.add_argument("--job", action="append", required=True, help="exactly two scheduler job ids: A then B")
     ap.add_argument("--family", action="append", help="family pattern with {i} (repeatable; default = geometry set)")
     ap.add_argument("--max-step", type=int)
     ap.add_argument("--out-dir", required=True)

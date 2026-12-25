@@ -203,14 +203,14 @@ def _parity_worker(rank: int, world: int, init_file: str, query_norm: bool = Fal
                           for k in range(cfg.loop_times)]
                 summed = sum(unrolled_params[q].grad for q in passes)
                 assert _rel(_full(dict(model.named_parameters())[name].grad), summed) < 1e-5, name
-            # G7: telemetry readers (collective on the sharded model) equal the unsharded values
+            # telemetry readers (collective on the sharded model) equal the unsharded values
             for reader in (_norm_gain_metrics, _layer_health_metrics, _per_layer_grad_norms):
                 got, want = reader(model), reader(ref)
                 assert got.keys() == want.keys(), reader.__name__
                 for k in want:
                     assert math.isclose(got[k], want[k], rel_tol=1e-5, abs_tol=1e-9), (reader.__name__, k)
 
-        # G7: total grad norm (DTensor in, one number out)
+        # total grad norm (DTensor in, one number out)
         gn_ref = torch.nn.utils.clip_grad_norm_(ref.parameters(), 1.0).item()
         gn_re = torch.nn.utils.clip_grad_norm_(reordered.parameters(), 1.0).item()
         gn_sh = _full(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)).item()

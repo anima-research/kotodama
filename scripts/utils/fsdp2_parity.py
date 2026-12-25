@@ -12,7 +12,7 @@ reference differs from itself. The criteria are fixed here, before any run is re
       ratio = d_test / max(d_noise, rms(W_ref) * 2^-9). Pass: median ratio <= 2 and max ratio <= 5.
   G2  the weight table covers every tensor; tensors whose rows do not divide by the world size are flagged, never
       left out.
-  G7  grad norm: the same loss rule applied to the logged grad_norm (3 decimals: floor 2e-3).
+  G3  grad norm: the same loss rule applied to the logged grad_norm (3 decimals: floor 2e-3).
 
 Usage: tools/run_py.sh scripts/utils/fsdp2_parity.py --ref DIR --noise DIR --test DIR --world N --out FILE.md
 Each DIR holds train.log and weights/step_*.pt. Exit status 0 = every gate passes.
@@ -124,7 +124,7 @@ def main() -> int:
     report.append(f"- G1 {msg}")
     g7, msg = curve_gate("grad_norm", {s: v[1] for s, v in r_steps.items()}, {s: v[1] for s, v in n_steps.items()},
                          {s: v[1] for s, v in t_steps.items()}, 2e-3)
-    report.append(f"- G7 {msg}")
+    report.append(f"- G3 {msg}")
     g1w, lines, rows = weight_gate(a.ref, a.noise, a.test, a.world)
     report += [f"- G1/G2 weights {line}" for line in lines]
     worst = sorted(rows, key=lambda r: -r["ratio"])[:15]

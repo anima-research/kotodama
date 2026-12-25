@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spike resilience read from heimdall telemetry: does rank recover after loss spikes?
+"""Spike resilience read from the scheduler's telemetry: does rank recover after loss spikes?
 
 The read: in a resilient run, a loss spike is followed by geo/rankme_last climbing
 back to its pre-spike level; a brittle run stops recovering (the shipped 3B did from

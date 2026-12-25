@@ -182,7 +182,7 @@ def test_one_compiled_graph_per_layer_signature(cls) -> None:
 
 
 def test_tsumugi_layer_signatures() -> None:
-    """Shape A: 72 effective layers over 8 boundaries fall into 15 signatures (committed counts 0..8, boundary
+    """1b-tsumugi: 72 effective layers over 8 boundaries fall into 15 signatures (committed counts 0..8, boundary
     layers at counts 0..7, interior layers at counts 2..8)."""
     shape = presets.shape("1b-tsumugi")
     sigs = layer_signatures(presets.TSUMUGI_LOOP, shape["num_layers"])

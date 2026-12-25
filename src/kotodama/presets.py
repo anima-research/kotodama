@@ -27,8 +27,7 @@ SHAPES: dict[str, dict[str, Any]] = {
     # purely the 128K vocab.
     "7b": dict(hidden_size=4096, num_layers=32, num_attention_heads=32,
                num_kv_heads=8, head_dim=128, intermediate_size=14336, **_COMMON),
-    # The formation-ladder rung: ~1.42B, benched 590K tok/s
-    # at mb8 on 8xB200 (14.1h per 30B-token arm). DD-3B boundaries verbatim.
+    # The formation-ladder rung: ~1.42B, micro-batch 8. DD-3B boundaries verbatim.
     "1b": dict(hidden_size=2048, num_layers=28, num_attention_heads=16,
                num_kv_heads=8, head_dim=128, intermediate_size=5632, **_COMMON),
     # Depth arm: the 1b's parameter budget (1.4255B vs 1.4222B total, tied) spent on depth —
@@ -46,7 +45,7 @@ SHAPES: dict[str, dict[str, Any]] = {
     "1b-deep-loopfit": dict(hidden_size=1536, num_layers=52, num_attention_heads=12,
                             num_kv_heads=6, head_dim=128, intermediate_size=4096,
                             loop_start=19, loop_len=10, loop_times=2, **_COMMON),
-    # kotodama-tsumugi (Shape A) (configs/tsumugi-1b.yaml): 1b-deep's 52 unique layers (~1.42B) with the CF52_FIT
+    # kotodama-tsumugi (configs/tsumugi-1b.yaml): 1b-deep's 52 unique layers (~1.42B) with the CF52_FIT
     # long block (19–38) run 2x → 72 effective = 19 prelude + 20-layer core x2 + 13 coda; loop-aligned boundaries
     # TSUMUGI_LOOP.
     "1b-tsumugi": dict(hidden_size=1536, num_layers=72, num_attention_heads=12,
@@ -100,7 +99,7 @@ ALIASES: dict[str, str] = {"full": "3b", "model": "3b", "8b": "7b", "1b-moonshot
 DD3B_DEEP52: tuple[int, ...] = (0, 2, 6, 13, 28, 35, 45)
 # 52L boundaries fit by scripts/eval/fit_boundaries.py with no AttnRes and no decay (robust cuts + the late cut).
 CF52_FIT: tuple[int, ...] = (0, 1, 7, 9, 17, 19, 39)
-# Shape A's effective-position boundaries: CF52_FIT's prelude cuts + a block at every loop pass (19, 39) + the coda (59).
+# 1b-tsumugi's effective-position boundaries: CF52_FIT's prelude cuts + a block at every loop pass (19, 39) + the coda (59).
 TSUMUGI_LOOP: tuple[int, ...] = (0, 1, 7, 9, 17, 19, 39, 59)
 # 1b-standard's boundaries: scripts/eval/fit_boundaries.py on a no-AttnRes, no-decay counterfactual of the shape to
 # 10B tokens (rules_true, settled from 8.5B): the cuts present in >= 90% of the second-half fits (0, 1, 4), the two
