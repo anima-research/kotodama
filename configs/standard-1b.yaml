@@ -3,8 +3,8 @@
 # fitted to this shape (presets.STANDARD_FIT). Everything not set here comes from tsumugi-1b.yaml, so the two runs
 # differ only in shape, boundaries and AttnRes numerics.
 #
-# Launch (8 GPUs; pass --global_batch_tokens on the CLI too so the scheduler telemetry derives the tokens axis):
-#   tools/run_train.sh --config configs/standard-1b.yaml --global_batch_tokens 2097152 \
+# Launch (8 GPUs):
+#   tools/run_train.sh --config configs/standard-1b.yaml \
 #     --data_path <train.bin> --mix_data_path <rdlg2.bin> --checkpoint_dir <dir> [--seed N]
 # The trunk never decays; cooldowns are branches forked from the anchors (see tsumugi-1b.yaml).
 

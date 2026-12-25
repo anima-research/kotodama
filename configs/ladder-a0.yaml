@@ -2,9 +2,8 @@
 # The NCA-free control; every other arm reads against it (and the ladder-a0 second seed = seed 43
 # sets the seed-noise floor every arm comparison is read against).
 #
-# Launch (8 GPUs, one node, --max-retries 0; pass --global_batch_tokens on the
-# CLI too so the scheduler telemetry derives the tokens axis):
-#   tools/run_train.sh --config configs/ladder-a0.yaml --global_batch_tokens 2097152 \
+# Launch (8 GPUs, one node, --max-retries 0):
+#   tools/run_train.sh --config configs/ladder-a0.yaml \
 #     --data_path <train.bin> --checkpoint_dir <ladder>/a0
 # Second seed: add --seed 43 and its own --checkpoint_dir + --checkpoint_shm_dir.
 # Seed floor across nodes: run the ladder-a0 second seed on a DIFFERENT node than ladder-a0 (so 'noise' includes node
