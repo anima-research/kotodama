@@ -328,22 +328,45 @@ def parse_boundaries(arg: str) -> list[int] | None:
                          f"{sorted(BOUNDARIES)}, 'none', or ints") from e
 
 
+def _published_size(checkpoint: str) -> str | None:
+    """``model_size`` from a published checkpoint's ``config.json`` (a published-weights directory or
+    ``hf:REPO[@REVISION]``), else None. Only the config file is fetched, never the weights."""
+    from kotodama import ckpt
+    if ckpt.is_hf_layout(checkpoint):
+        cfg_path = Path(checkpoint) / "config.json"
+        return json.loads(cfg_path.read_text()).get("model_size") if cfg_path.exists() else None
+    if ckpt.is_hf_ref(checkpoint):
+        from huggingface_hub import hf_hub_download
+        repo, _, revision = str(checkpoint)[len(ckpt.HF_PREFIX):].partition("@")
+        try:
+            path = hf_hub_download(repo, "config.json", revision=revision or None)
+        except Exception:  # no config.json published: the caller's or the default shape applies
+            return None
+        return json.loads(Path(path).read_text()).get("model_size")
+    return None
+
+
 def resolve_arch(checkpoint: str, config_section: str | None,
-                 boundaries: str | None) -> tuple[str, list[int] | None]:
-    """Shape + boundaries: explicit args, else the registry entry, else presets."""
+                 boundaries: str | None) -> tuple[str, dict[str, Any]]:
+    """Shape + the AttnRes fields to state to the loader.
+
+    Shape: ``config_section``, else the registry entry's size, else a published checkpoint's ``model_size``, else
+    3b. AttnRes: ``boundaries`` when given (``none`` states no AttnRes), else the registry entry's boundaries, else
+    nothing is stated and :func:`kotodama.eval.model_loader.attn_res_geometry` decides from the weights, the
+    published config, then the preset's trained boundaries."""
     from kotodama import ckpt, presets
     entry = None
-    if not Path(checkpoint).exists():
+    if not (Path(checkpoint).exists() or ckpt.is_hf_ref(checkpoint)):
         entry = ckpt.registry().get(checkpoint)
-    section = config_section or (entry.size if entry else "3b")
+    section = config_section or (entry.size if entry else None) or _published_size(checkpoint) or "3b"
     section = presets.resolve(section)
     if boundaries is not None:
-        return section, parse_boundaries(boundaries)
-    if entry is not None:
-        return section, (parse_boundaries(entry.boundaries)
-                         if entry.boundaries else None)
-    default = presets.DEFAULT_BOUNDARIES.get(section)
-    return section, list(default) if default else None
+        bounds = parse_boundaries(boundaries)
+        return section, ({"attn_res": True, "attn_res_boundaries": bounds} if bounds is not None
+                         else {"attn_res": False})
+    if entry is not None and entry.boundaries:
+        return section, {"attn_res": True, "attn_res_boundaries": parse_boundaries(entry.boundaries)}
+    return section, {}
 
 
 def _step_from_name(path: str) -> int | None:
@@ -358,11 +381,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--checkpoint", required=True,
                     help="path or kotodama.ckpt registry name")
     ap.add_argument("--config-section", default=None,
-                    help="presets shape (3b, 1b, proxy, ...); default: the "
-                         "registry entry's size, else 3b")
+                    help="presets shape (3b, 1b, proxy, ...); default: the registry entry's size, "
+                         "else a published checkpoint's model_size, else 3b")
     ap.add_argument("--attn-res-boundaries", default=None,
-                    help="presets name (dd3b, ddv1), comma list, or 'none'; "
-                         "default: registry entry, else the shape's default")
+                    help="presets name (dd3b, ddv1), comma list, or 'none'; default: the registry "
+                         "entry's, else the checkpoint's own (weights, then published config), "
+                         "else the shape's trained boundaries")
     ap.add_argument("--rope-fp32", action="store_true",
                     help="model config rope_fp32=True (the ladder arms)")
     ap.add_argument("--data-dir", default=os.environ.get(DATA_ENV, DEFAULT_DATASET),
@@ -391,8 +415,8 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-    section, bounds = resolve_arch(args.checkpoint, args.config_section,
-                                   args.attn_res_boundaries)
+    section, geometry = resolve_arch(args.checkpoint, args.config_section,
+                                     args.attn_res_boundaries)
 
     domains = load_domains(args.data_dir)
     if args.domains:
@@ -409,9 +433,7 @@ def main(argv: list[str] | None = None) -> None:
     from kotodama.eval.model_loader import load_model
     from kotodama.presets import TOKENIZER_NAME
 
-    model_cfg: dict[str, Any] = {}       # no boundaries resolved: the loader reads AttnRes from the weights
-    if bounds is not None:
-        model_cfg.update(attn_res=True, attn_res_boundaries=bounds)
+    model_cfg: dict[str, Any] = dict(geometry)   # nothing stated: the loader decides (weights, config, preset)
     if args.rope_fp32:
         model_cfg["rope_fp32"] = True
     attn_impl = args.attn_impl or ("sdpa" if "cuda" not in device else None)
@@ -444,7 +466,9 @@ def main(argv: list[str] | None = None) -> None:
 
     settings = Settings(
         checkpoint=str(args.checkpoint), config_section=section,
-        attn_res=bounds is not None, attn_res_boundaries=bounds,
+        attn_res=bool(model.config.attn_res),
+        attn_res_boundaries=(list(model.config.attn_res_boundaries)
+                             if model.config.attn_res and model.config.attn_res_boundaries else None),
         rope_fp32=bool(args.rope_fp32), tokenizer=TOKENIZER_NAME,
         bos_mode="add_default_bos", bos_id=int(tok.bos_token_id),
         chunk_size=args.chunk_size, loss_precision=args.loss_precision,

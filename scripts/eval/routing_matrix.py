@@ -187,9 +187,11 @@ def run_capture(args: argparse.Namespace) -> None:
     run_dir = Path(args.out_dir) / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
     for ckpt_path in args.checkpoint:
-        section, bounds = resolve_arch(ckpt_path, args.config_section, args.attn_res_boundaries)
-        model_cfg: dict[str, Any] = {"attn_res": True, "attn_res_boundaries": bounds,
-                                     "attn_impl": "sdpa"}
+        section, geometry = resolve_arch(ckpt_path, args.config_section, args.attn_res_boundaries)
+        if geometry.get("attn_res") is False:
+            logger.error("SKIP %s: --attn-res-boundaries none leaves no routing to read", ckpt_path)
+            continue
+        model_cfg: dict[str, Any] = {**geometry, "attn_impl": "sdpa"}
         meta: dict[str, Any] = {}
         t0 = time.time()
         try:
@@ -198,6 +200,9 @@ def run_capture(args: argparse.Namespace) -> None:
                                overrides={"rope_fp32": True} if args.rope_fp32 else None)
         except Exception as e:  # keep the sweep going; the missing step is visible in the output
             logger.error("SKIP %s: load failed: %s: %s", ckpt_path, type(e).__name__, e)
+            continue
+        if not model.config.attn_res:
+            logger.error("SKIP %s: the checkpoint has no AttnRes routing to read", ckpt_path)
             continue
         model = model.float()
         step = args.step if args.step is not None else step_of(ckpt_path, meta)

@@ -187,10 +187,39 @@ def test_parse_boundaries_and_resolve_arch():
     assert U.parse_boundaries("none") is None
     with pytest.raises(ValueError):
         U.parse_boundaries("bogus")
-    assert U.resolve_arch("/no/such.pt", "1b", None) == ("1b", [0, 1, 3, 7, 15, 19, 24])
-    assert U.resolve_arch("/no/such.pt", "model", "none") == ("3b", None)
+    # nothing stated: the loader decides from the weights, the published config, then the preset
+    assert U.resolve_arch("/no/such.pt", "1b", None) == ("1b", {})
+    assert U.resolve_arch("/no/such.pt", "model", "none") == ("3b", {"attn_res": False})
+    assert U.resolve_arch("/no/such.pt", "1b", "0,2") == (
+        "1b", {"attn_res": True, "attn_res_boundaries": [0, 2]})
     assert U.resolve_arch("kotodama-3b-base-final", None, None) == (
-        "3b", [0, 1, 3, 7, 15, 19, 24])
+        "3b", {"attn_res": True, "attn_res_boundaries": [0, 1, 3, 7, 15, 19, 24]})
+
+
+def test_resolve_arch_reads_a_published_directory(tmp_path):
+    """A published-weights directory's own config.json gives the shape; its AttnRes is left to the loader."""
+    (tmp_path / "model.safetensors").write_bytes(b"")
+    (tmp_path / "config.json").write_text(json.dumps({"model_size": "1b-deep", "attn_res": False}))
+    assert U.resolve_arch(str(tmp_path), None, None) == ("1b-deep", {})
+
+
+def test_no_attnres_checkpoint_is_built_without_attnres(tmp_path):
+    """A checkpoint trained without AttnRes loads without it when no boundaries are stated (it once got the
+    preset's boundaries and zero-init routing)."""
+    from kotodama.eval.model_loader import load_model
+
+    cfg = KotodamaModelConfig(hidden_size=64, num_layers=4, num_attention_heads=4, num_kv_heads=2,
+                              head_dim=16, intermediate_size=128, vocab_size=256,
+                              max_position_embeddings=128, attn_res=False)
+    path = tmp_path / "noattn.pt"
+    torch.save({"model": KotodamaModel(cfg).state_dict()}, path)
+    section, geometry = U.resolve_arch(str(path), "proxy", None)
+    model = load_model(str(path), config_section="proxy",
+                       attn_res_config=geometry, device="cpu",
+                       overrides={k: getattr(cfg, k) for k in ("hidden_size", "num_layers",
+                                  "num_attention_heads", "num_kv_heads", "head_dim",
+                                  "intermediate_size", "vocab_size", "max_position_embeddings")})
+    assert model.config.attn_res is False
 
 
 # ── CLI end to end on a tiny checkpoint ──────────────────────────────────────

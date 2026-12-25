@@ -170,6 +170,11 @@ def load_model(
     energy_mismatch = [k for k in list(missing) + list(unexpected) if "res_energy" in k]
     if energy_mismatch:   # a router whose energy weights are dropped or invented is a different model: refuse
         raise ValueError(f"energy-routing keys do not match the model built: {energy_mismatch[:6]}")
+    missing_queries = [k for k in missing if "res_query" in k]
+    if missing_queries:   # routing built without its trained queries runs at their zero init: uniform over blocks
+        logger.warning("AttnRes is on but the checkpoint holds no routing queries (%d missing, e.g. %s): "
+                       "routing runs at its zero init. A checkpoint trained without AttnRes needs attn_res off.",
+                       len(missing_queries), missing_queries[0])
     real_missing = [k for k in missing if "attn_res" not in k]
     if real_missing:
         logger.warning("Missing keys in checkpoint: %s", real_missing[:10])
