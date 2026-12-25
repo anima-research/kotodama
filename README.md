@@ -51,11 +51,14 @@ QK-norm, tied embeddings, z-loss weight) is a `KotodamaModelConfig` default in
 | `3b` | 28 | 3072 | the earlier 3B release; DD-3B boundaries |
 | `7b` | 32 | 4096 | throughput configs only |
 | `1b` | 28 | 2048 | ~1.42B; DD-3B boundaries verbatim |
+| `1b-standard` | 28 | 2048 | the `1b` shape with its own fitted boundaries, `STANDARD_FIT` |
 | `1b-deep` | 52 | 1536 | the `1b` parameter budget spent on depth |
 | `1b-deep-loop` | 52 from 28 unique | 1536 | 12-layer core run 3× |
 | `1b-deep-loopfit` | 52 from 42 unique | 1536 | 10-layer core run 2×; boundaries `CF52_FIT` |
 | `1b-tsumugi` | 72 from 52 unique | 1536 | 20-layer core run 2×; boundaries `TSUMUGI_LOOP` |
 | `strand-500m` | 40 | 1024 | the released strands model ([docs/STRANDS.md](docs/STRANDS.md)) |
+| `strand-250m` | 32 | 768 | a smaller strands shape |
+| `10b-bench-loop`, `10b-bench-spire`, `10b-bench-slice` | 80 from 64 / 140 from 100 / 24 | 3584 / 3072 / 3584 | multi-GPU throughput benchmarks, not trained models |
 | `intermediate`, `proxy`, `smoke` | 28 / 28 / 4 | 1024 / 512 / 256 | small-scale and test shapes |
 
 ## Setup
@@ -70,7 +73,8 @@ uv pip install --python .venv/bin/python -e ".[training,eval]" --no-build-isolat
 cp site.env.example site.env   # optional: data root, venv, caches for this machine
 ```
 
-The `nca` extra adds the JAX stack; `all` installs every extra. Python ≥ 3.12.
+The `nca` extra adds the JAX stack. `all` installs `training`, `eval`, `nca` and `curation`; `bench` and `dev` are
+installed by name. Python ≥ 3.12.
 
 `site.env` (gitignored) holds everything machine-specific: `KOTODAMA_VENV`,
 `KOTODAMA_DATA_ROOT` (token streams, NCA data, checkpoints),
