@@ -1,5 +1,5 @@
-"""train.freeze_long_lived_objects: after it, the objects alive move to the permanent generation, and a full
-collection no longer visits them."""
+"""train.freeze_long_lived_objects: the objects alive when it runs move to the permanent generation, which full
+collections skip."""
 
 from __future__ import annotations
 
