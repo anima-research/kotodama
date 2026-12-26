@@ -41,6 +41,9 @@ class _Tok:
     def __len__(self) -> int:
         return 97
 
+    def decode(self, ids) -> str:          # id 3 decodes to a newline: the server's whitespace-exempt set
+        return "\n" if list(ids) == [3] else f"t{ids[0]}"
+
 
 def test_strands_checkpoint_loads_with_its_own_config(tmp_path, monkeypatch):
     """--strands: the model is built from the checkpoint's saved config (strand_* fields), not a size preset; a
