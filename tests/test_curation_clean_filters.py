@@ -14,10 +14,26 @@ PROSE = ("The river ran quietly past the old mill, where the miller kept his led
 
 
 def test_normalize_unicode_strips_controls_keeps_newline_and_tab():
-    s = "a\u0000b\tc\nd\re​fg"
-    assert normalize_unicode(s) == "ab\tc\ndefg"
-    # NFC: e + combining acute -> one codepoint
-    assert normalize_unicode("é") == "é"
+    s = "a\u0000b\tc\nd\x1be\u200bf\u00adg\ufeffh"
+    assert normalize_unicode(s) == "ab\tc\ndefgh"
+    assert normalize_unicode("e\u0301") == "\u00e9"     # NFC
+
+
+def test_normalize_unicode_turns_carriage_returns_and_form_feeds_into_newlines():
+    assert normalize_unicode("a\r\nb") == "a\nb"
+    assert normalize_unicode("line one.\rline two.") == "line one.\nline two."   # an old Mac file keeps its lines
+    assert normalize_unicode("page\fbreak") == "page\nbreak"
+
+
+def test_normalize_unicode_keeps_joiners_bidi_marks_private_use_and_new_codepoints():
+    family = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+    assert normalize_unicode(family) == family                       # ZWJ emoji sequence
+    assert normalize_unicode("\u0645\u06cc\u200c\u062e") == "\u0645\u06cc\u200c\u062e"   # Persian ZWNJ
+    assert normalize_unicode("a\u200fb\u202ec") == "a\u200fb\u202ec"   # bidi marks
+    flag = "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
+    assert normalize_unicode(flag) == flag                           # emoji tag sequence (Scotland)
+    assert normalize_unicode("\ue0b0 git") == "\ue0b0 git"             # private use (Powerline glyph)
+    assert normalize_unicode("x\U0003FFFDy") == "x\U0003FFFDy"       # unassigned here: kept
 
 
 def test_normalize_whitespace_keeps_indentation_and_inner_runs():

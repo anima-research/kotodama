@@ -50,16 +50,25 @@ def normalize_whitespace(text: str) -> str:
     return text.strip("\n")
 
 
-class _StripControl(dict[int, int | None]):
-    """``str.translate`` table: a codepoint maps to None (strip) when its category is C*, else to itself.
+# Invisible formatting characters with no meaning in running text: soft hyphen, zero-width space, word joiner, BOM.
+_STRIP_FORMAT = frozenset((0x00AD, 0x200B, 0x2060, 0xFEFF))
+_LINE_BREAK_RE = re.compile(r"\r\n?|\f")
 
-    Newline and tab are kept; carriage return, format characters, private-use and
-    unassigned codepoints are stripped. Filled on first sight of each codepoint.
+
+class _StripControl(dict[int, int | None]):
+    """``str.translate`` table: a codepoint maps to None (strip) or to itself. Filled on first sight of each codepoint.
+
+    Stripped: control characters (category Cc) other than newline and tab, lone surrogates (Cs), and the four
+    invisible formatting characters in ``_STRIP_FORMAT``. Kept: every other format character (Cf: the zero-width
+    joiner and non-joiner that emoji sequences and Persian and Indic spelling need, bidi marks, emoji tag characters),
+    private-use characters (icon fonts in code) and codepoints this Python's Unicode tables do not yet assign (newer
+    emoji).
     """
 
     def __missing__(self, cp: int) -> int | None:
-        ch = chr(cp)
-        verdict: int | None = cp if ch in "\n\t" or not unicodedata.category(ch).startswith("C") else None
+        cat = unicodedata.category(chr(cp))
+        strip = (cat == "Cc" and cp not in (0x0A, 0x09)) or cat == "Cs" or cp in _STRIP_FORMAT
+        verdict = None if strip else cp
         self[cp] = verdict
         return verdict
 
@@ -68,8 +77,10 @@ _STRIP_CONTROL = _StripControl()
 
 
 def normalize_unicode(text: str) -> str:
-    """NFC-normalize and strip control characters other than newline and tab."""
-    return unicodedata.normalize("NFC", text).translate(_STRIP_CONTROL)
+    """NFC-normalize, turn carriage returns and form feeds into newlines (``\\r\\n``, a lone ``\\r`` and ``\\f`` each
+    become one ``\\n``, so lines from old Mac files and page breaks stay separate), then strip the characters
+    ``_StripControl`` names."""
+    return _LINE_BREAK_RE.sub("\n", unicodedata.normalize("NFC", text)).translate(_STRIP_CONTROL)
 
 
 def clean_document(text: str, min_chars: int = 100, max_chars: int | None = None,
