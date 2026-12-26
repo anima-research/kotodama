@@ -44,7 +44,7 @@ class BatchTokenizer(Protocol):
 
     eos_token_id: int | None
 
-    def __call__(self, texts: list[str], add_special_tokens: bool = ...) -> Any: ...
+    def __call__(self, texts: list[str], add_special_tokens: bool = ..., split_special_tokens: bool = ...) -> Any: ...
 
     def __len__(self) -> int: ...
 
@@ -79,8 +79,12 @@ def _init_worker(tokenizer: str | BatchTokenizer) -> None:
 
 
 def encode_texts(tok: BatchTokenizer, texts: list[str], eos_id: int) -> np.ndarray:
-    """Token ids of ``texts`` as one uint16 array, each document followed by ``eos_id``."""
-    ids = tok(texts, add_special_tokens=False)["input_ids"]
+    """Token ids of ``texts`` as one uint16 array, each document followed by ``eos_id``.
+
+    Text that spells a special token (``<|endoftext|>`` in a code string, ``<filename>`` in a usage line) is encoded
+    as ordinary text (``split_special_tokens``): only the EOS this function appends marks a document boundary.
+    """
+    ids = tok(texts, add_special_tokens=False, split_special_tokens=True)["input_ids"]
     parts: list[np.ndarray] = []
     eos = np.array([eos_id], dtype=np.uint16)
     for doc in ids:

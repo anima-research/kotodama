@@ -25,8 +25,8 @@ class CharTok:
     def __len__(self) -> int:
         return 1001
 
-    def __call__(self, texts, add_special_tokens=False):
-        assert add_special_tokens is False
+    def __call__(self, texts, add_special_tokens=False, split_special_tokens=False):
+        assert add_special_tokens is False and split_special_tokens is True
         return {"input_ids": [[ord(c) % 1000 + 1 for c in t] for t in texts]}
 
     def decode(self, ids) -> str:
@@ -50,7 +50,7 @@ def test_encode_texts_appends_eos_and_checks_range():
     assert arr.tolist() == [98, 99, 0, 100, 0] and arr.dtype == np.uint16
 
     class Bad(CharTok):
-        def __call__(self, texts, add_special_tokens=False):
+        def __call__(self, texts, add_special_tokens=False, split_special_tokens=False):
             return {"input_ids": [[70_000]]}
 
     with pytest.raises(ValueError):
@@ -219,3 +219,11 @@ def test_legacy_provenance_with_paths_and_block_spans(tmp_path):
         load_labels(stream)
     with pytest.raises(ProvenanceError):
         Provenance(sources=["a", "a"], chunks_per_source=[1, 1], seq_len=SEQ, seed=0)
+
+
+def test_encode_texts_keeps_special_token_text_as_text():
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M")
+    arr = T.encode_texts(tok, ['print("<|endoftext|>") and cat <filename>'], eos_id=0)
+    assert int((arr == 0).sum()) == 1 and arr[-1] == 0          # the only EOS is the appended boundary
+    assert not ((arr >= 1) & (arr <= 16)).any()                  # no other special id either
