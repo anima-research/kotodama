@@ -44,7 +44,7 @@ def test_ingest_cleans_filters_and_accounts(tmp_path):
     src = tmp_path / "raw.jsonl"
     _write_source(src)
     out = tmp_path / "cleaned"
-    st = I.ingest(_spec(src), out, workers=0, docs_per_chunk=4)
+    st = I.ingest(_spec(src, scrub_pii=True), out, workers=0, docs_per_chunk=4)
     # 14 rows; one has no text, so the adapter yields 13 documents
     assert st.docs_in == 13
     assert st.kept + st.repaired == 11 and st.dropped == 2
@@ -109,12 +109,14 @@ def test_build_spec_from_command_line(tmp_path):
     def ns(**kw):
         base = dict(preset=None, spec=None, hf=None, local=None, adapter=None, name=None, source_class=None,
                     config=None, split=None, text_field=None, format=None, min_chars=None, max_docs=None,
-                    no_scrub=False)
+                    scrub=False)
         base.update(kw)
         return argparse.Namespace(**base)
 
-    s = I.build_spec(ns(preset="smoltalk", min_chars=10, no_scrub=True))
+    s = I.build_spec(ns(preset="smoltalk", min_chars=10))
     assert s.name == "smoltalk" and s.min_chars == 10 and s.scrub_pii is False
+    assert I.build_spec(ns(preset="stackexchange")).scrub_pii is False           # scrubbing is opt-in
+    assert I.build_spec(ns(preset="fineweb_edu", scrub=True)).scrub_pii is True
     s = I.build_spec(ns(hf="org/data", name="mine", source_class="web", config=["a", "b"]))
     assert s.dataset == "org/data" and s.configs == ("a", "b") and s.source_class.value == "web"
     yaml_path = tmp_path / "src.yaml"

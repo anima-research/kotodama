@@ -89,7 +89,7 @@ class SourceSpec:
     source_class: SourceClass = SourceClass.PROSE
     min_chars: int = 100
     max_chars: int | None = None
-    scrub_pii: bool = True
+    scrub_pii: bool = False               # opt-in (kotodama.data.curation.clean.scrub_pii)
     max_docs: int | None = None           # stop after this many kept documents
     options: Mapping[str, Any] = field(default_factory=dict)  # free-form, for custom adapters
 

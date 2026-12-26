@@ -16,16 +16,40 @@ from __future__ import annotations
 import re
 import unicodedata
 
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}(?!\d)")
-SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# Opt-in PII scrubbing (clean_document(scrub=True), a source's scrub_pii): every pattern is anchored against the
+# false positives it once had on technical text, each pinned by a test.
+# e-mail: not a git or ssh remote (user@host:path, ssh user@host), not a file name with a density suffix (logo@2x.png).
+EMAIL_RE = re.compile(
+    r"(?<![\w.%+/-])(?<!ssh )[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?!(?:png|jpe?g|gif|svg|webp|ico|pdf|js|css|py)\b)"
+    r"[A-Za-z]{2,}\b(?!:)")
+# phone: three groups with separators inside one line (bare digit runs such as 3.1415926535, Unix times and ISBNs
+# are not phones), not inside a longer number, a decimal or a word.
+PHONE_RE = re.compile(r"(?<![\w.])(?:\+?1[ .-])?(?:\(\d{3}\) ?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w.]|-\d)")
+SSN_RE = re.compile(r"(?<![\w-])\d{3}-\d{2}-\d{4}(?![\w-])")
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+# IPv4: valid octets, not part of a version (==1.2.3.4, v1.2.3.4) or a longer dotted number.
+_IP_CANDIDATE_RE = re.compile(rf"(?<![\w.=])(?:{_OCTET}\.){{3}}{_OCTET}(?![\w.])")
+
+
+def _is_personal_ip(ip: str) -> bool:
+    """A routable address can identify someone; loopback, private, link-local, documentation and reserved ranges
+    cannot, and an all-single-digit quad (1.2.3.4, a section or version number) is not taken for an address."""
+    a, b, c, d = (int(x) for x in ip.split("."))
+    if max(a, b, c, d) < 10 or a in (0, 10, 127) or a >= 224:
+        return False
+    if (a == 172 and 16 <= b <= 31) or (a, b) in ((192, 168), (169, 254)) or (a, b, c) in ((192, 0, 2), (198, 51, 100), (203, 0, 113)):
+        return False
+    return True
+
+
+def _scrub_ip(text: str) -> str:
+    return _IP_CANDIDATE_RE.sub(lambda m: "[ip]" if _is_personal_ip(m.group(0)) else m.group(0), text)
+
 
 PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (EMAIL_RE, "[email]"),
     (PHONE_RE, "[phone]"),
     (SSN_RE, "[ssn]"),
-    (IP_RE, "[ip]"),
 )
 
 _TRAILING_WS_RE = re.compile(r"[ \t]+$", re.MULTILINE)
@@ -33,10 +57,10 @@ _NL_RUN_RE = re.compile(r"\n{3,}")
 
 
 def scrub_pii(text: str) -> str:
-    """Replace e-mail addresses, SSNs, IPv4 addresses and phone numbers with placeholders."""
+    """Replace e-mail addresses, phone numbers, SSNs and routable IPv4 addresses with placeholders."""
     for pattern, replacement in PII_PATTERNS:
         text = pattern.sub(replacement, text)
-    return text
+    return _scrub_ip(text)
 
 
 def normalize_whitespace(text: str) -> str:
@@ -84,7 +108,7 @@ def normalize_unicode(text: str) -> str:
 
 
 def clean_document(text: str, min_chars: int = 100, max_chars: int | None = None,
-                   scrub: bool = True) -> str | None:
+                   scrub: bool = False) -> str | None:
     """Clean one document; None means drop it.
 
     Normalizes Unicode and whitespace, applies the length bounds to the cleaned

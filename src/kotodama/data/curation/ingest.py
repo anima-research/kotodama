@@ -209,7 +209,7 @@ def build_spec(args: argparse.Namespace) -> SourceSpec:
         "min_chars": args.min_chars, "max_docs": args.max_docs,
         "source_class": SourceClass(args.source_class) if args.source_class else None,
         "configs": tuple(args.config) if args.config else None,
-        "scrub_pii": False if args.no_scrub else None,
+        "scrub_pii": True if args.scrub else None,
     }
     if args.preset:
         if args.preset not in PRESETS:
@@ -249,7 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     ov.add_argument("--format")
     ov.add_argument("--min_chars", type=int)
     ov.add_argument("--max_docs", type=int, help="read at most this many raw documents")
-    ov.add_argument("--no_scrub", action="store_true", help="keep e-mail / phone / SSN / IP strings")
+    ov.add_argument("--scrub", action="store_true",
+                    help="replace e-mail / phone / SSN / routable IPv4 strings with placeholders (off by default)")
     ap.add_argument("--out_dir", type=Path)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--docs_per_chunk", type=int, default=50_000)

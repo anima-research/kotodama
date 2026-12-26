@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from kotodama.data.curation.clean import (
     clean_document, normalize_unicode, normalize_whitespace, scrub_pii,
 )
@@ -49,17 +51,36 @@ def test_clean_document_keeps_code_indentation():
 
 
 def test_scrub_pii_placeholders():
-    s = "mail me at jo.doe+x@example.org or 555-123-4567; ssn 123-45-6789 from 10.0.0.12"
+    s = "mail me at jo.doe+x@example.org or 555-123-4567; ssn 123-45-6789 from 93.184.216.34"
     out = scrub_pii(s)
     assert out == "mail me at [email] or [phone]; ssn [ssn] from [ip]"
+    assert scrub_pii("call (415) 555-0100 or +1 415.555.0100") == "call [phone] or [phone]"
+
+
+@pytest.mark.parametrize("text", [
+    "pi = 3.1415926535",                                   # a decimal, not a phone
+    '"created_at": 1609459200',                            # a Unix time
+    "ISBN 0306406152",
+    "fromtimestamp(1609459200)",
+    "123\n456\n7890",                                      # digit groups across lines
+    "requests==2.31.0.1",                                  # a version
+    "Section 4.2.1.3 and OID 1.3.6.1.4.1.311",
+    "listen 127.0.0.1:8080; allow 192.168.1.0/24; gw 10.0.0.1",   # loopback and private ranges
+    "git@github.com:torvalds/linux.git",                   # a git remote
+    "ssh root@server.example.org",
+    "logo@2x.png",
+    "part no. 123-45-6789-B",
+])
+def test_scrub_pii_leaves_technical_text_alone(text):
+    assert scrub_pii(text) == text
 
 
 def test_clean_document_bounds_and_scrub_flag():
     assert clean_document("short", min_chars=10) is None
     assert clean_document("x" * 50, min_chars=10, max_chars=20) is None
     text = "contact: a@b.co " + "word " * 30
-    assert "[email]" in clean_document(text, min_chars=10)
-    assert "a@b.co" in clean_document(text, min_chars=10, scrub=False)
+    assert "a@b.co" in clean_document(text, min_chars=10)                 # scrubbing is opt-in
+    assert "[email]" in clean_document(text, min_chars=10, scrub=True)
 
 
 def test_script_buckets_are_ordered_lookups():
