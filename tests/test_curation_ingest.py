@@ -40,6 +40,21 @@ def test_chunk_writer_is_atomic_and_discoverable(tmp_path):
         source_of(tmp_path / "notachunk.txt")
 
 
+def test_repairs_are_named_validated_and_applied(tmp_path):
+    from kotodama.data.curation.sources import PRESETS, SourceError
+    assert PRESETS["us_patents"].repairs == ("patent_numerals", "uspto_entities")
+    assert PRESETS["stackexchange"].repairs == ()
+    with pytest.raises(SourceError, match="unknown repairs"):
+        SourceSpec("x", adapter="local", dataset="d", repairs=("nope",))
+    src = tmp_path / "raw.jsonl"
+    src.write_text(json.dumps({"text": "The wearable device100returns to step S1003to finish at 60.degree. " * 6}) + "\n")
+    out = tmp_path / "cleaned"
+    st = I.ingest(_spec(src, repairs="patent_numerals"), out, workers=0, docs_per_chunk=4)
+    rec = next(r for c in discover_chunks(out)["demo"] for r in iter_records(c))
+    assert "device 100 returns" in rec.text and "S1003 to" in rec.text and ".degree." in rec.text
+    assert st.repair_reasons.get("source:patent_numerals") == 1
+
+
 def test_ingest_cleans_filters_and_accounts(tmp_path):
     src = tmp_path / "raw.jsonl"
     _write_source(src)

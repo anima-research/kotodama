@@ -107,6 +107,79 @@ def normalize_unicode(text: str) -> str:
     return _LINE_BREAK_RE.sub("\n", unicodedata.normalize("NFC", text)).translate(_STRIP_CONTROL)
 
 
+# Per-source repairs (SourceSpec.repairs names them; ingest applies them after cleaning, before the filters).
+# Patent text whose reference numerals lost their spaces: "the device100returns to operation S1003to" (us_patents).
+_WORD_TOKEN_RE = re.compile(r"#?\w+")
+_GLUED_RE = re.compile(r"([A-Za-z]+?)(\d{2,4})([A-Za-z]*)")
+_HEXISH_RE = re.compile(r"[0-9a-f]+")
+# Technical stems that legitimately carry a number: base64, sha256, int32, float16, utf16, win32, dev01, user11 ...
+_NUMBERED_STEMS = frozenset((
+    "base", "sha", "md", "int", "uint", "float", "bfloat", "utf", "ucs", "win", "dev", "user", "users", "test",
+    "ipv", "iso", "rfc", "mpeg", "jpeg", "mp", "av", "avx", "sse", "arm", "amd", "rtx", "gtx", "dx", "gen", "ver",
+    "version", "rev", "release", "python", "java", "es", "ecma", "cp", "latin", "ieee", "covid",
+))
+_FIG_RE = re.compile(r"(?<=[a-z]{2})(FIGS?\.)")
+
+
+def _respace_token(m: re.Match[str]) -> str:
+    tok, text, i, j = m.group(0), m.string, m.start(), m.end()
+    if tok.startswith("#") or "_" in tok or _HEXISH_RE.fullmatch(tok):
+        return tok
+    if (i and text[i - 1] in ".\\") or text[j:j + 1] == "(":   # a method, a call, a LaTeX command or a path
+        return tok
+    g = _GLUED_RE.fullmatch(tok)
+    if g is None:
+        return tok
+    left, num, right = g.groups()
+    if right and not (len(right) >= 2 and right.islower()):
+        return tok
+    if len(left) == 1 and left.isupper():                 # a step or part label: "S1003to" -> "S1003 to"
+        return f"{left}{num} {right}" if right else tok
+    # reference numerals glue to lowercase common nouns (mover101, display212); names keep their numbers (Arg14,
+    # Tcf12, Erc20, System32, GoMobile5115)
+    if len(left) < 3 or not left.islower() or left in _NUMBERED_STEMS:
+        return tok
+    if (i and text[i - 1] in "-/") or text[j:j + 1] == "/":       # URL paths and package names (ubuntu20.04)
+        return tok
+    return f"{left} {num} {right}" if right else f"{left} {num}"
+
+
+# USPTO legacy character names in older patent text: ".degree." for the degree sign, ".alpha." for alpha, and so on.
+_USPTO_ENTITIES = {
+    "degree": "°", "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "theta": "θ",
+    "lambda": "λ", "mu": "μ", "pi": "π", "sigma": "σ", "tau": "τ", "phi": "φ", "omega": "ω", "times": "×",
+    "ltoreq": "≤", "gtoreq": "≥", "about": "~", "+-": "±", "div": "÷", "infin": "∞",
+}
+_USPTO_RE = re.compile(r"\.(" + "|".join(re.escape(k) for k in _USPTO_ENTITIES) + r")\.")
+
+
+def respace_patent_numerals(text: str) -> str:
+    """Put back the spaces around reference numerals glued to words ("device100returns" -> "device 100 returns",
+    "S1003to" -> "S1003 to", "ofFIG." -> "of FIG."), one word token at a time. Tokens that carry a number on purpose
+    stay: hex strings and #colours, identifiers with underscores, names with a capital (Arg14, Tcf12, System32),
+    LaTeX commands and paths after a backslash, and technical stems (base64, sha256, int32, dev01, user11)."""
+    return _WORD_TOKEN_RE.sub(_respace_token, _FIG_RE.sub(r" \1", text))
+
+
+def uspto_entities(text: str) -> str:
+    """Map USPTO legacy character names (".degree.", ".alpha.", ".+-.") to the characters they stand for."""
+    return _USPTO_RE.sub(lambda m: _USPTO_ENTITIES[m.group(1)], text)
+
+
+REPAIRS = {"patent_numerals": respace_patent_numerals, "uspto_entities": uspto_entities}
+
+
+def apply_repairs(text: str, names: tuple[str, ...]) -> tuple[str, list[str]]:
+    """Apply the named repairs in order; returns the text and the names of the repairs that changed it."""
+    changed = []
+    for name in names:
+        new = REPAIRS[name](text)
+        if new != text:
+            changed.append(name)
+        text = new
+    return text, changed
+
+
 def clean_document(text: str, min_chars: int = 100, max_chars: int | None = None,
                    scrub: bool = False) -> str | None:
     """Clean one document; None means drop it.

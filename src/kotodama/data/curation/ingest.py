@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from kotodama.data.curation.chunks import ChunkWriter, chunk_name, discover_chunks
-from kotodama.data.curation.clean import clean_document
+from kotodama.data.curation.clean import apply_repairs, clean_document
 from kotodama.data.curation.filters import (
     DEFAULT_THRESHOLDS, Action, FilterThresholds, LangId, SourceClass, apply_filters, fasttext_langid,
 )
@@ -100,6 +100,9 @@ def process_batch(docs: list[RawDoc], out_path: Path, spec: SourceSpec,
                 st.dropped += 1
                 drops["length"] += 1
                 continue
+            if spec.repairs:
+                cleaned, fixed = apply_repairs(cleaned, spec.repairs)
+                repairs.update(f"source:{r}" for r in fixed)
             verdict = apply_filters(cleaned, spec.source_class, thresholds, langid)
             if verdict.action is Action.DROP or verdict.text is None:
                 st.dropped += 1

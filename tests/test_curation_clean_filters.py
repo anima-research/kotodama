@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from kotodama.data.curation.clean import (
-    clean_document, normalize_unicode, normalize_whitespace, scrub_pii,
+    apply_repairs, clean_document, normalize_unicode, normalize_whitespace, respace_patent_numerals, scrub_pii,
+    uspto_entities,
 )
 from kotodama.data.curation.filters import (
     Action, FilterThresholds, SourceClass, apply_filters, doc_metrics, repair_html, script_of,
@@ -150,3 +151,33 @@ def test_fffd_scrub_and_drop_and_class_length_caps():
 
 def test_empty_is_dropped():
     assert apply_filters("", SourceClass.PROSE).reasons == ["empty"]
+
+
+def test_respace_patent_numerals_on_glued_reference_numerals():
+    glued = ("in operation S1009ofFIG. 10, the wearable device100returns to operation S1003to repeatedly perform; "
+             "the information702on the display212is shown by the display212.")
+    assert respace_patent_numerals(glued) == (
+        "in operation S1009 of FIG. 10, the wearable device 100 returns to operation S1003 to repeatedly perform; "
+        "the information 702 on the display 212 is shown by the display 212.")
+
+
+@pytest.mark.parametrize("text", [
+    "a support 12 comprises means 13 and an aperture 14",   # already spaced
+    "H2O at 25 degrees, mp3 files, x86 code, 1080p",        # short or leading digits
+    "SHA256 and IPv6 addresses",                            # uppercase or single-digit glue
+    "FIG. 2 shows the layout",
+    "Base64.encode64(data) with sha256 and int32 on win32",  # technical stems
+    "color: #fbcd11; env = dev01; id: user11; my_var12x",    # hex, a colour, numbered names, identifiers
+    "between Arg14 and Asp316 in Tcf12 rats; Erc20 tokens",  # residue, gene and token names
+    "$6.5\\times10^8$ and C:\\Windows\\system32",           # LaTeX and a path
+    "github.com/awalker89/openxlsx and cudnn8-devel-ubuntu20.04",   # URL and package fragments
+])
+def test_respace_patent_numerals_leaves_ordinary_text_alone(text):
+    assert respace_patent_numerals(text) == text
+
+
+def test_uspto_entities_and_apply_repairs():
+    assert uspto_entities("an angle .alpha. equal to 60.degree. and 5 .+-. 0.1 .mu.m") == "an angle α equal to 60° and 5 ± 0.1 μm"
+    text, changed = apply_repairs("device100returns at 60.degree.", ("patent_numerals", "uspto_entities"))
+    assert text == "device 100 returns at 60°" and changed == ["patent_numerals", "uspto_entities"]
+    assert apply_repairs("plain text", ("patent_numerals",)) == ("plain text", [])

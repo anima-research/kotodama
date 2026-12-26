@@ -43,6 +43,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
+from kotodama.data.curation.clean import REPAIRS
 from kotodama.data.curation.chunks import check_source_name, iter_lines
 from kotodama.data.curation.filters import SourceClass
 
@@ -92,12 +93,13 @@ class SourceSpec:
     scrub_pii: bool = False               # opt-in (kotodama.data.curation.clean.scrub_pii)
     max_docs: int | None = None           # stop after this many kept documents
     options: Mapping[str, Any] = field(default_factory=dict)  # free-form, for custom adapters
+    repairs: tuple[str, ...] = ()         # per-source text repairs (kotodama.data.curation.clean.REPAIRS)
 
     def __post_init__(self) -> None:
         # YAML gives a bare string where a one-element list is meant; normalize before validating.
         if isinstance(self.configs, str) or self.configs is None:
             object.__setattr__(self, "configs", (self.configs,))
-        for name in ("configs", "fields", "meta_fields"):
+        for name in ("configs", "fields", "meta_fields", "repairs"):
             value = getattr(self, name)
             object.__setattr__(self, name, (value,) if isinstance(value, str) else tuple(value or ()))
         if not self.configs:
@@ -121,6 +123,9 @@ class SourceSpec:
             raise SourceError(f"{self.name}: need 0 <= min_chars <= max_chars")
         if self.max_docs is not None and self.max_docs <= 0:
             raise SourceError(f"{self.name}: max_docs must be positive")
+        unknown = [r for r in self.repairs if r not in REPAIRS]
+        if unknown:
+            raise SourceError(f"{self.name}: unknown repairs {unknown}; known: {sorted(REPAIRS)}")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SourceSpec":
@@ -447,7 +452,8 @@ PRESETS: dict[str, SourceSpec] = {s.name: s for s in (
     SourceSpec("gutenberg", dataset="common-pile/project_gutenberg", format="gutenberg", min_chars=500,
                scrub_pii=False),
     SourceSpec("us_patents", dataset="allenai/us-patents", format="fields",
-               fields=("title", "abstract", "description"), min_chars=200),
+               fields=("title", "abstract", "description"), min_chars=200,
+               repairs=("patent_numerals", "uspto_entities")),
     SourceSpec("writingprompts", dataset="euclaise/writingprompts", format="template",
                template="[WP] {prompt}\n\n{story}", min_chars=200),
     SourceSpec("gutenberg_poetry", dataset="biglam/gutenberg-poetry-corpus", streaming=False,
