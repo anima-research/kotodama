@@ -20,8 +20,16 @@ def test_normalize_unicode_strips_controls_keeps_newline_and_tab():
     assert normalize_unicode("é") == "é"
 
 
-def test_normalize_whitespace():
-    assert normalize_whitespace("  a \t  b\n\n\n\nc  ") == "a b\n\nc"
+def test_normalize_whitespace_keeps_indentation_and_inner_runs():
+    assert normalize_whitespace("\n\n  a \t  b  \n\n\n\nc  \n") == "  a \t  b\n\nc"
+    code = "def f(x):\n    if x:\n\t\treturn x   \n    return 0\n"
+    assert normalize_whitespace(code) == "def f(x):\n    if x:\n\t\treturn x\n    return 0"
+
+
+def test_clean_document_keeps_code_indentation():
+    code = "def f(x):\n" + "    if x:\n        return x + 1\n" * 10
+    out = clean_document(code, min_chars=10, scrub=False)
+    assert "\n        return x + 1" in out and "\n    if x:" in out
 
 
 def test_scrub_pii_placeholders():

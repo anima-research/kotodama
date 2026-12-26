@@ -28,7 +28,7 @@ PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (IP_RE, "[ip]"),
 )
 
-_WS_RUN_RE = re.compile(r"[ \t]+")
+_TRAILING_WS_RE = re.compile(r"[ \t]+$", re.MULTILINE)
 _NL_RUN_RE = re.compile(r"\n{3,}")
 
 
@@ -40,10 +40,14 @@ def scrub_pii(text: str) -> str:
 
 
 def normalize_whitespace(text: str) -> str:
-    """Collapse runs of spaces and tabs to one space, cap blank lines at one, strip the ends."""
-    text = _WS_RUN_RE.sub(" ", text)
+    """Strip trailing spaces and tabs from every line, cap blank lines at one, and drop blank lines at the ends.
+
+    Spaces and tabs inside and at the start of a line are kept as written: they carry code indentation, YAML and
+    Python block structure, Makefile tabs and aligned tables, which a collapsed run would destroy.
+    """
+    text = _TRAILING_WS_RE.sub("", text)
     text = _NL_RUN_RE.sub("\n\n", text)
-    return text.strip()
+    return text.strip("\n")
 
 
 class _StripControl(dict[int, int | None]):
