@@ -117,6 +117,7 @@ from kotodama.serve.chatml import (  # noqa: E402
     BASE_STOP_TOKEN_IDS,
     CHAT_STOP_TOKEN_IDS,
     CHATML_TEMPLATE,
+    encode_prompt,
 )
 
 # Sampling defaults — shared by the native /generate and the OpenAI-compatible
@@ -383,6 +384,8 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
     _stop_token_ids = CHAT_STOP_TOKEN_IDS if mode == "chat" else BASE_STOP_TOKEN_IDS
     # first: a tokenizer that cannot load fails the start in seconds, not after the engine has compiled
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+    global _penalty_exempt
+    _penalty_exempt = frozenset() if _penalize_whitespace_arg else frozenset(laws.whitespace_token_ids(tokenizer))
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     if mode == "chat":
@@ -563,6 +566,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
             # --levers: per-request lever tables replace the broadcast rows (banks resolve into levers).
             eng = DecodeEngine(model, max_seq_len=_max_seq_len, steer_enabled=steer_npz is not None and not levers,
                                levers=levers, emulate_casts=emulate_casts, block_buckets=prefill_buckets or None)
+            eng.set_penalty_exempt(sorted(_penalty_exempt))
             global _regional
             if _regional:
                 try:
@@ -910,7 +914,7 @@ def _prompt_ids(request: GenerateRequest, tokenizer: AutoTokenizer) -> list[int]
         if not ids or (vocab is not None and not all(0 <= t < vocab for t in ids)):
             raise HTTPException(400, f"prompt_ids must be a non-empty list of ids in [0, {vocab})")
         return ids
-    return tokenizer.encode(_resolve_prompt(request, tokenizer))
+    return encode_prompt(tokenizer, _resolve_prompt(request, tokenizer))
 
 
 def _resolve_prompt(request: GenerateRequest, tokenizer: AutoTokenizer) -> str:
@@ -1101,11 +1105,13 @@ def sample_next_token(
     repetition_penalty: float,
     generated_ids: list[int],
     min_p: float = 0.0,
+    exempt_ids: frozenset[int] = frozenset(),
 ) -> int:
     logits = logits.float()
 
-    if repetition_penalty != 1.0 and generated_ids:
-        penalty_ids = torch.tensor(generated_ids, device=logits.device, dtype=torch.long).unique()
+    penalized_ids = [t for t in generated_ids if t not in exempt_ids] if exempt_ids else generated_ids
+    if repetition_penalty != 1.0 and penalized_ids:
+        penalty_ids = torch.tensor(penalized_ids, device=logits.device, dtype=torch.long).unique()
         penalty_logits = logits[penalty_ids]
         penalty_logits = torch.where(
             penalty_logits > 0,
@@ -1193,6 +1199,7 @@ def generate(
     token_id = sample_next_token(
         next_logits, request.temperature, request.top_k, request.top_p,
         request.repetition_penalty, _penalty_ids(request, input_ids, generated_ids), request.min_p,
+        exempt_ids=_penalty_exempt,
     )
     timing["first_sample_ms"] = (time.perf_counter() - t_sample) * 1000
 
@@ -1233,6 +1240,7 @@ def generate(
         token_id = sample_next_token(
             next_logits, request.temperature, request.top_k, request.top_p,
             request.repetition_penalty, _penalty_ids(request, input_ids, generated_ids), request.min_p,
+        exempt_ids=_penalty_exempt,
         )
         decode_sample_ms += (time.perf_counter() - t_samp) * 1000
 
@@ -1547,6 +1555,7 @@ async def generate_stream(
             token_id = sample_next_token(
                 next_logits, request.temperature, request.top_k, request.top_p,
                 request.repetition_penalty, _penalty_ids(request, input_ids, generated_ids), request.min_p,
+        exempt_ids=_penalty_exempt,
             )
 
             if token_id in _stop_token_ids:
@@ -1581,6 +1590,7 @@ async def generate_stream(
                 token_id = sample_next_token(
                     next_logits, request.temperature, request.top_k, request.top_p,
                     request.repetition_penalty, _penalty_ids(request, input_ids, generated_ids), request.min_p,
+        exempt_ids=_penalty_exempt,
                 )
 
                 if token_id in _stop_token_ids:
@@ -1648,6 +1658,8 @@ _regional_arg = True
 _startup_budget_s_arg = 1800.0
 _autotune_min_rows_arg = 0
 _emulate_casts_arg = False
+_penalize_whitespace_arg = False
+_penalty_exempt: frozenset[int] = frozenset()   # whitespace-only ids the repetition penalty leaves alone
 _kernel_pins_arg: str | None = None
 _sign_spool_arg: str | None = None
 _sign_reducer_arg: str | None = None
@@ -3469,6 +3481,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "width, and capture each step whole as one CUDA graph; a fraction of the compile time at "
                              "the same or better step time. --no-regional compiles the whole-step graphs (a model "
                              "whose norms the regions cannot run falls back to them, logged)")
+    parser.add_argument("--penalize_whitespace", action=argparse.BooleanOptionalAction, default=False,
+                        help="Let the repetition penalty count whitespace-only tokens (newlines, indents), as samples "
+                             "drawn before they were exempt did; off by default")
     parser.add_argument("--emulate_casts", action=argparse.BooleanOptionalAction, default=False,
                         help="Compiled decode regions round intermediates as eager does (kotodama.model.regional."
                              "region_options): a signing decoder then decodes the tokens an unsigned one does, bit for "
@@ -3673,6 +3688,7 @@ if __name__ == "__main__":
     _startup_budget_s_arg = args.startup_budget_s
     _autotune_min_rows_arg = args.autotune_min_rows
     _emulate_casts_arg = args.emulate_casts
+    _penalize_whitespace_arg = args.penalize_whitespace
     _kernel_pins_arg = args.kernel_pins
     if args.sign_default or args.sign_inflight:  # the site's signer, where the flags leave it unset
         args.kernel_pins = args.kernel_pins or os.environ.get("KOTODAMA_KERNEL_PINS") or None

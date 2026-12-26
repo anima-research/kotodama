@@ -233,6 +233,11 @@ class DecodeEngine(nn.Module):
         self.register_buffer(
             "presence", torch.zeros((cfg.vocab_size,), device=self.device, dtype=torch.bool), persistent=False
         )
+        # Ids the repetition penalty may touch (set_penalty_exempt clears whitespace-only ids: penalizing every newline
+        # after the first pushes generation toward rare whitespace tokens or no line break at all).
+        self.register_buffer(
+            "penalizable", torch.ones((cfg.vocab_size,), device=self.device, dtype=torch.bool), persistent=False
+        )
         self.register_buffer("cur_token", torch.zeros((1, 1), device=self.device, dtype=torch.long), persistent=False)
         # Token ids whose KV is in the cache: token_history[:pos] <-> k/v[:, :, :pos].
         # Written in-graph by _forward_step (consumed token at its position) and
@@ -698,13 +703,20 @@ class DecodeEngine(nn.Module):
         """
         return self._sample_plain(self._forward_step(token))
 
+    def set_penalty_exempt(self, ids: Sequence[int]) -> None:
+        """Exempt ``ids`` from the repetition penalty (in place, so captured graphs see it); an empty list penalizes
+        every id."""
+        self.penalizable.fill_(True)
+        if len(ids):
+            self.penalizable[torch.as_tensor(list(ids), device=self.device, dtype=torch.long)] = False
+
     def _sample_plain(self, logits: torch.Tensor) -> torch.Tensor:
         """_step_sampled's sampler on the step's logits (1, 1, V)."""
         logits = logits[0, -1].float()  # (V,)
 
         rp = self.rep_penalty
         penalized = torch.where(logits > 0, logits / rp, logits * rp)
-        logits = torch.where(self.presence, penalized, logits)
+        logits = torch.where(self.presence & self.penalizable, penalized, logits)
 
         scaled = logits * self.inv_temp
         u = torch.rand_like(scaled)
@@ -735,7 +747,7 @@ class DecodeEngine(nn.Module):
 
         rp = self.rep_penalty
         penalized = torch.where(logits > 0, logits / rp, logits * rp)
-        logits = torch.where(self.presence, penalized, logits)
+        logits = torch.where(self.presence & self.penalizable, penalized, logits)
         scaled = logits * self.inv_temp
 
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
@@ -773,7 +785,7 @@ class DecodeEngine(nn.Module):
         rp = params.repetition_penalty
         if rp != 1.0:
             penalized = torch.where(logits > 0, logits / rp, logits * rp)
-            logits = torch.where(self.presence, penalized, logits)
+            logits = torch.where(self.presence & self.penalizable, penalized, logits)
 
         if params.temperature == 0.0:
             token = logits.argmax(keepdim=True)

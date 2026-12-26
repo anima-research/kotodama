@@ -38,3 +38,26 @@ def render_chatml_prefix(messages: list[dict[str, str]], upto: int,
                          system: str = SELF_DISTILL_SYSTEM) -> str:
     """System + ``messages[:upto]``, ending in the open assistant tag."""
     return render_chatml([{"role": "system", "content": system}, *messages[:upto]])
+
+
+def encode_prompt(tokenizer, text: str) -> list[int]:
+    """Token ids of a prompt, with any trailing whitespace encoded as it is mid-text (before a word).
+
+    A byte-level BPE splits a whitespace run differently at the end of a string: ``"a\\n\\n"`` encodes its blank line
+    as one ``"\\n\\n"`` token, which in running text only ever precedes an indented line, while ``"a\\n\\nb"`` gives two
+    ``"\\n"`` tokens. A prompt ending in a blank line then cues a space-led continuation (measured on the 1B: the next
+    token starts with a space with p 0.92-0.99 against 0.0003). Here the trailing run is encoded with a sentinel word
+    after it and the sentinel dropped, so the prompt ends the way the model saw it in training. A run ending in spaces
+    loses that last space into the sentinel: the model then writes the space itself, as part of its next token.
+    """
+    core = text.rstrip(" \t\n\r")
+    tail = text[len(core):]
+    ids = list(tokenizer.encode(core, add_special_tokens=False)) if core else []
+    if tail:
+        healed = list(tokenizer.encode(tail + "x", add_special_tokens=False))
+        sentinel = list(tokenizer.encode("x", add_special_tokens=False))
+        if healed[-len(sentinel):] == sentinel:
+            ids += healed[:-len(sentinel)]
+        else:                            # the sentinel merged with the last space (" x"): drop that merged token
+            ids += healed[:-1]
+    return ids

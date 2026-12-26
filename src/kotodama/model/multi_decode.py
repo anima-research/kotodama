@@ -473,7 +473,7 @@ class MultiSampleDecoder(nn.Module):
         raw = logits.float()
         rp = self.row_rp
         penalized = torch.where(raw > 0, raw / rp, raw * rp)
-        logits = torch.where(self.presence, penalized, raw)
+        logits = torch.where(self.presence & self.engine.penalizable, penalized, raw)
         if greedy:
             nxt = logits.argmax(dim=-1, keepdim=True)  # (B, 1)
         else:
@@ -866,7 +866,7 @@ class MultiSampleDecoder(nn.Module):
         logits = raw
         if any(self._row_scope[r] == "row" for r in rows):  # the penalty over the prompt applies to the first token
             rp = self.row_rp.index_select(0, idx)
-            pres = self.presence.index_select(0, idx)
+            pres = self.presence.index_select(0, idx) & self.engine.penalizable
             logits = torch.where(pres, torch.where(raw > 0, raw / rp, raw * rp), raw)
         if self._greedy:
             first = logits.argmax(dim=-1, keepdim=True)  # (n, 1)

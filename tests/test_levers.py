@@ -531,6 +531,35 @@ def test_penalty_scope_row_counts_the_prompt(model: KotodamaModel, cls) -> None:
         SamplingParams(penalty_scope="prompt")
 
 
+@pytest.mark.parametrize("cls", [MultiSampleDecoder, CascadeDecoder])
+@torch.inference_mode()
+def test_penalty_exempt_ids_are_never_penalized(model: KotodamaModel, cls) -> None:
+    """set_penalty_exempt: exempt ids take no repetition penalty, on the engine and its decoders alike; exempting
+    every id is the unpenalized decode, and an empty set restores the full penalty."""
+    eng = _engine(model, levers=1)
+    prompt = torch.tensor([[7, 9, 11, 7, 9, 11, 7, 9, 11, 13]])
+    pen = SamplingParams(temperature=0.0, repetition_penalty=3.0)
+    none = SamplingParams(temperature=0.0, repetition_penalty=1.0)
+    want_pen, want_none = _engine_greedy(eng, prompt, pen, 8), _engine_greedy(eng, prompt, none, 8)
+    assert want_pen != want_none                           # the penalty matters on this prompt
+    eng.set_penalty_exempt(range(CFG["vocab_size"]))
+    assert _engine_greedy(eng, prompt, pen, 8) == want_none
+    dec = _dec(cls, eng)
+    toks = [dec.admit(list(range(ROWS)), eng.prefill(prompt), pen)]
+    toks += [dec.step(pen).view(-1).tolist() for _ in range(7)]
+    assert all([t[r] for t in toks] == want_none for r in range(ROWS))
+    eng.set_penalty_exempt([])
+    assert _engine_greedy(eng, prompt, pen, 8) == want_pen
+
+
+def test_reference_sampler_skips_exempt_ids() -> None:
+    """kotodama.serve.server.sample_next_token: an exempt id keeps its logit however often it was generated."""
+    from kotodama.serve.server import sample_next_token
+    logits = torch.tensor([5.0, 4.9, 1.0])
+    assert sample_next_token(logits.clone(), 0.0, 0, 0.0, 3.0, [0]) == 1          # 0 penalized: 5/3 < 4.9
+    assert sample_next_token(logits.clone(), 0.0, 0, 0.0, 3.0, [0], exempt_ids=frozenset({0})) == 0
+
+
 @torch.inference_mode()
 def test_generated_kv_of_a_lever_is_never_reused(model: KotodamaModel) -> None:
     """A request that decoded on a lever (either span) leaves steered KV at its generated positions: a later prompt

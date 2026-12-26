@@ -37,3 +37,16 @@ def law(name: str) -> dict[str, float]:
     if name not in LAWS:
         raise KeyError(f"unknown sampling law {name!r}; choose from {sorted(LAWS)}")
     return dict(LAWS[name])
+
+
+def whitespace_token_ids(tokenizer) -> list[int]:
+    """Ids whose text is whitespace only (newlines, indents, tabs). The servers exempt them from the repetition
+    penalty: a newline penalized after its first use makes every later line break less likely and pushes the
+    sampler toward rare whitespace tokens (measured on the 1B: 16% fewer newlines, 5.7x more never-trained whitespace
+    tokens at penalty 1.2)."""
+    out = []
+    for i in range(len(tokenizer)):
+        text = tokenizer.decode([i])
+        if text and not text.strip(" \t\n\r"):
+            out.append(i)
+    return out
