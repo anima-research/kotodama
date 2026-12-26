@@ -417,6 +417,13 @@ _SE_SITES = (
     "worldbuilding.stackexchange.com",
 )
 
+STACK_V1_LANGUAGES = (
+    "javascript", "markdown", "typescript", "python", "java", "c-sharp", "php", "ruby", "vue", "c", "xml", "c++", "go",
+    "yaml", "kotlin", "scss", "sql", "shell", "swift", "css", "html", "dart", "scala", "rust", "restructuredtext",
+    "dockerfile", "makefile", "lua", "haskell", "json", "jupyter-notebook", "tex", "toml", "less", "perl", "elixir",
+    "julia",
+)
+
 PRESETS: dict[str, SourceSpec] = {s.name: s for s in (
     SourceSpec("fineweb_edu", dataset="HuggingFaceFW/fineweb-edu", configs=("sample-10BT",),
                source_class=SourceClass.WEB),
@@ -430,6 +437,11 @@ PRESETS: dict[str, SourceSpec] = {s.name: s for s in (
     SourceSpec("soda", dataset="allenai/soda", format="dialogue", min_turns=3, min_chars=200, scrub_pii=False),
     SourceSpec("oasst", adapter="oasst", dataset="OpenAssistant/oasst2", split="train+validation",
                streaming=False, row_equals={"lang": "en"}, min_turns=2, min_chars=200),
+    # The Stack v1's code (gated): the languages of the 3B mix's stack_v1 source, minus its csv/svg/text data files;
+    # kotodama.data.curation.stack filters and interleaves them
+    SourceSpec("stack_v1", adapter="kotodama.data.curation.stack:stack_adapter", dataset="bigcode/the-stack",
+               source_class=SourceClass.CODE, min_chars=100, max_chars=100_000, scrub_pii=False,
+               options={"languages": STACK_V1_LANGUAGES}),
     SourceSpec("stackexchange", dataset="HuggingFaceTB/stackexchange_2025_md", configs=_SE_SITES,
                text_field="ThreadText", row_min={"Score": 1}, min_chars=300, source_class=SourceClass.CODE),
     SourceSpec("gutenberg", dataset="common-pile/project_gutenberg", format="gutenberg", min_chars=500,
