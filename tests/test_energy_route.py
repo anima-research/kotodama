@@ -482,6 +482,9 @@ def test_loaders_infer_damped_when_the_steps_are_stated(tmp_path, monkeypatch):
         def __len__(self) -> int:
             return BASE["vocab_size"]
 
+        def decode(self, ids) -> str:      # the server builds its whitespace-exempt set from decoded ids
+            return f"t{ids[0]}"
+
     monkeypatch.setattr(server.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
     monkeypatch.setitem(server.MODEL_CONFIGS, "tiny-energy", dict(BASE, **ENERGY))     # steps stated, damped not
     served, _ = server.load_model(str(path), device="cpu", model_size="tiny-energy", engine="reference")
