@@ -152,3 +152,13 @@ def test_mlp_probed_at_its_own_routed_input():
     assert {"eoc/gain_max", "eoc/gain_mean", "eoc/sigma_max", "eoc/layer0_sigma"} <= set(m)
     assert m["eoc/iters"] == 5 and 0 <= m["eoc/unconverged"] <= 4
     assert m["eoc/drift_max"] == max(v for k, v in m.items() if k.startswith("eoc/jacobian_drift/"))
+
+
+def test_probe_batch_keeps_at_most_probe_max_len_tokens():
+    from kotodama.monitoring.geometric import PROBE_MAX_LEN
+    mon = _mon(_tiny())
+    mon.set_probe_batch(torch.randint(0, 256, (2, PROBE_MAX_LEN * 2)))
+    assert tuple(mon._probe_batch.shape) == (2, PROBE_MAX_LEN)
+    short = torch.randint(0, 256, (3, 64))
+    mon.set_probe_batch(short)
+    assert torch.equal(mon._probe_batch, short)

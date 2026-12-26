@@ -38,6 +38,10 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
+# The probe forward keeps eager attention weights, [batch, heads, T, T] per sampled layer: probe sequences are cut to
+# this many tokens (a 32K window would need 48 GiB per layer for 12 heads at fp32).
+PROBE_MAX_LEN = 4096
+
 
 @dataclass
 class MonitorSchedule:
@@ -318,8 +322,10 @@ class GeometricMonitor:
 
         This should be called once with a diverse, fixed set of token
         sequences that will be used for all forward-pass-based metrics.
+        Sequences longer than PROBE_MAX_LEN keep their first PROBE_MAX_LEN tokens: the probe forward holds eager
+        attention weights ([batch, heads, T, T]), which at long training contexts would not fit.
         """
-        self._probe_batch = input_ids.clone()
+        self._probe_batch = input_ids[..., :PROBE_MAX_LEN].clone()
         logger.info("Probe batch set: shape %s", tuple(input_ids.shape))
 
     def should_monitor(self, step: int) -> bool:
