@@ -15,7 +15,10 @@ Three phases:
    minhash mode the signature is cut into 14 bands of 8 rows and two documents
    collide when any band matches, which finds pairs above roughly 0.7 Jaccard
    similarity with high probability ((1/14)^(1/8) is the threshold of the S-curve).
-   In each cluster the document of the highest-priority source survives; ties go
+   A band collision joins two documents only when their signatures agree on at
+   least ``MIN_SIMILARITY`` of their positions (the MinHash estimate of their
+   Jaccard similarity), so a chance collision between documents that merely share
+   a template does not pull one into the other's cluster. In each cluster the document of the highest-priority source survives; ties go
    to the earliest document (sources in name order, then chunk, then line).
 3. **Write** each chunk to ``--out_dir`` without its removed lines, in parallel,
    plus ``dedup.summary.json`` with per-source totals.
@@ -55,6 +58,7 @@ MAX_HASH = np.uint64(2**32 - 1)
 LARGE_PRIME = np.uint64(4294967311)
 SIG_BLOCK = 4096   # shingles per vectorized block; bounds memory on very long documents
 INDEX_VERSION = 1
+MIN_SIMILARITY = 0.7   # estimated Jaccard (signature agreement) a band collision must reach to join
 
 _rng = np.random.RandomState(SEED)
 HASH_A = _rng.randint(1, MAX_HASH, size=NUM_HASHES, dtype=np.uint64)
@@ -193,9 +197,24 @@ def collision_groups(keys: np.ndarray) -> list[np.ndarray]:
     return [order[s:e] for s, e in zip(bounds[:-1], bounds[1:]) if e - s > 1]
 
 
+def verified_subgroups(sigs: np.ndarray, members: np.ndarray, min_similarity: float = MIN_SIMILARITY
+                       ) -> list[np.ndarray]:
+    """Split one band-collision group into sets that each hold a representative and the members whose signatures
+    agree with it on at least ``min_similarity`` of positions; members agreeing with no one are left out."""
+    out: list[np.ndarray] = []
+    rest = np.asarray(members)
+    while len(rest) > 1:
+        rep = rest[0]
+        agree = (sigs[rest[1:]] == sigs[rep]).mean(axis=1) >= min_similarity
+        if agree.any():
+            out.append(np.concatenate([[rep], rest[1:][agree]]))
+        rest = rest[1:][~agree]
+    return out
+
+
 def _band_groups(path: str, n: int, band: int) -> list[np.ndarray]:
     sigs = np.memmap(path, dtype=np.uint32, mode="r", shape=(n, NUM_HASHES))
-    return collision_groups(band_keys(sigs, band))
+    return [sub for g in collision_groups(band_keys(sigs, band)) for sub in verified_subgroups(sigs, g)]
 
 
 class UnionFind:

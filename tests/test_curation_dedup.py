@@ -128,3 +128,15 @@ def test_refusals_and_cli(tmp_path, capsys):
     assert D.main(["--in_dir", str(inp), "--out_dir", str(tmp_path / "o"), "--workers", "0",
                    "--priority", "a=3"]) == 0
     assert json.loads(capsys.readouterr().out)["total_docs"] == 1
+
+
+def test_band_collisions_join_only_similar_documents():
+    rng = np.random.default_rng(0)
+    a = rng.integers(0, 2**32 - 1, D.NUM_HASHES, dtype=np.uint64).astype(np.uint32)
+    b = a.copy(); b[100:] += 1                        # agrees with a on 100/112 positions: a near-duplicate
+    c = rng.integers(0, 2**32 - 1, D.NUM_HASHES, dtype=np.uint64).astype(np.uint32)
+    c[:D.ROWS_PER_BAND] = a[:D.ROWS_PER_BAND]         # shares band 0 with a and b by chance, little else
+    sigs = np.stack([a, b, c])
+    assert [g.tolist() for g in D.verified_subgroups(sigs, np.array([0, 1, 2]))] == [[0, 1]]
+    assert D.verified_subgroups(sigs, np.array([0, 2])) == []
+    assert [g.tolist() for g in D.verified_subgroups(sigs, np.array([2, 0, 1]))] == [[0, 1]]
