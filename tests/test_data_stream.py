@@ -107,7 +107,7 @@ class CharTok:
     def __len__(self) -> int:
         return 1001
 
-    def __call__(self, texts, add_special_tokens=False):
+    def __call__(self, texts, add_special_tokens=False, split_special_tokens=False):
         return {"input_ids": [[ord(c) % 1000 + 1 for c in t] for t in texts]}
 
 
