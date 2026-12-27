@@ -913,12 +913,6 @@ def train(args: argparse.Namespace) -> None:
         # the dense and varlen paths run through kotodama::fa4_* custom ops
         # (model/fa4_varlen.py), opaque to dynamo.
         compile_mode = getattr(args, "compile_mode", None)
-        if getattr(args, "capture_scalar_outputs", False):
-            # Lets dynamo trace through the Liger FLCE .item() call — the one
-            # remaining graph-break site.
-            torch._dynamo.config.capture_scalar_outputs = True
-            if is_main:
-                logger.info("dynamo capture_scalar_outputs=True (FLCE tail-break fix)")
         ac_budget = getattr(args, "ac_budget", 0.0)
         if ac_budget and ac_budget > 0.0:
             # Inductor min-cut partitioner with a memory budget: recompute is
@@ -3184,12 +3178,6 @@ def parse_args() -> argparse.Namespace:
         default=None,
         choices=[None, "default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
         help="torch.compile mode (default: None = PyTorch default)",
-    )
-    p.add_argument(
-        "--capture_scalar_outputs",
-        action="store_true",
-        help="Set torch._dynamo.config.capture_scalar_outputs=True (kills the "
-             "Liger FLCE .item() tail graph-break; bench arm)",
     )
     p.add_argument(
         "--compile_regional",

@@ -53,6 +53,23 @@ except ImportError:
     LigerFusedLinearCrossEntropyLoss = None  # type: ignore[assignment,misc]
     liger_rotary_pos_emb = None  # type: ignore[assignment,misc]
 
+if LigerFusedLinearCrossEntropyLoss is not None:
+
+    class EagerFusedLinearCrossEntropyLoss(LigerFusedLinearCrossEntropyLoss):
+        """Liger's fused lm_head + CE + z-loss, kept out of torch.compile's tracing.
+
+        The kernel reads its count of non-ignored targets with ``Tensor.item()``, so dynamo cannot trace it and
+        runs it eagerly in any case. Excluding the call outright makes the compiled graph end at the hidden
+        states, with no graph-break warning per rank at compile time. Same kernels, same math.
+        """
+
+        @torch.compiler.disable
+        def forward(self, lin_weight, _input, target, bias=None):  # type: ignore[override]
+            return super().forward(lin_weight, _input, target, bias)
+
+else:
+    EagerFusedLinearCrossEntropyLoss = None  # type: ignore[assignment,misc]
+
 # ── Optional fused Triton AttnRes kernels ───────────────────────────────────
 _TRITON_ATTN_RES_AVAILABLE = False
 _BATCH_PHASE1 = bool(os.environ.get("KOTODAMA_BATCH_P1"))  # opt-IN: batched Phase 1 regresses throughput (register spilling)
@@ -1239,7 +1256,7 @@ class KotodamaModel(nn.Module):
 
         # Fused linear CE: skips logit materialization entirely (training-only)
         if self._use_liger:
-            self.fused_linear_ce_loss = LigerFusedLinearCrossEntropyLoss(
+            self.fused_linear_ce_loss = EagerFusedLinearCrossEntropyLoss(
                 ignore_index=-100,
                 lse_square_scale=config.z_loss_weight,
                 return_z_loss=True,  # always returns CrossEntropyOutput; z_loss=0 when weight=0
