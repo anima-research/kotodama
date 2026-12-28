@@ -40,7 +40,7 @@ label every chunk of the stream with its source (`kotodama.data.provenance`).
 
 | task | command |
 |---|---|
-| pretrain (NCA, language, CPT) | `tools/run_train.sh --config configs/<run>.yaml [--flag value ...]` (torchrun over `KOTODAMA_NPROC` GPUs, default 8) |
+| pretrain (NCA, language, CPT) | `tools/run_train.sh --config configs/<run>.yaml [--flag value ...]` (torchrun over `KOTODAMA_NPROC` GPUs; unset, the count of `CUDA_VISIBLE_DEVICES`, else 8) |
 | 1B trunk | `tools/run_train.sh --config configs/tsumugi-1b.yaml --global_batch_tokens 2097152 --data_path <train.bin> --mix_data_path <mix.bin> --checkpoint_dir <dir>` |
 | cooldown branch at anchor step S | copy `<dir>/anchors/step_<S>.pt` (8-digit step) into a fresh `--checkpoint_dir` and launch there with `--total_steps S+1+K --decay_start_pct (S+1)/(S+1+K) --save_schedule 1B:end --anchor_tokens ""` |
 | in-loop evals | add `--inloop_evals riders,induction` to a train launch |

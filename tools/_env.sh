@@ -32,6 +32,14 @@ if [ -z "${KOTODAMA_SCHEDULER_JOB_ID:-}" ] && [ -n "${KOTODAMA_SCHEDULER_JOB_ID_
   export KOTODAMA_SCHEDULER_JOB_ID="${!KOTODAMA_SCHEDULER_JOB_ID_VAR:-}"
 fi
 
+# GPUs per node for the torchrun launchers: KOTODAMA_NPROC if set, else the number of devices in
+# CUDA_VISIBLE_DEVICES (a scheduler's allocation), else unset (the launchers then default to 8).
+if [ -z "${KOTODAMA_NPROC:-}" ] && [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+  IFS=, read -r -a _kotodama_visible <<< "$CUDA_VISIBLE_DEVICES"
+  export KOTODAMA_NPROC="${#_kotodama_visible[@]}"
+  unset _kotodama_visible
+fi
+
 # Persist torch.compile / Triton caches across restarts (a cold recompile on
 # all ranks costs minutes per resume). Never leave them in Triton's default cache under the home
 # directory: on a small root filesystem the JIT cache alone can fill it.

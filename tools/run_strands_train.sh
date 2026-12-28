@@ -1,6 +1,6 @@
 #!/bin/bash
 # Strands training (kotodama.training.strands_train): torchrun over the strands trainer on one node.
-# GPUs: NPROC (else KOTODAMA_NPROC, default 8).
+# GPUs: NPROC (else KOTODAMA_NPROC, which tools/_env.sh sets from CUDA_VISIBLE_DEVICES when unset; default 8).
 # Usage: tools/run_strands_train.sh --init <scratch|ckpt> --sources <spec.json> --out <run dir> --total_steps N [...]
 # torchrun runs in its own process group. Once rank 0 has written <out>/DONE (after the final save), the group gets
 # 60 s to exit and is then terminated, and the launcher exits 0: a rank that does not exit on its own after the run

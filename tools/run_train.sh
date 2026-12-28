@@ -1,6 +1,7 @@
 #!/bin/bash
 # Distributed training (NCA pre-pretraining, language pretraining, CPT): torchrun
-# over the one trainer. GPUs per node: KOTODAMA_NPROC (default 8).
+# over the one trainer. GPUs per node: KOTODAMA_NPROC, which tools/_env.sh sets from CUDA_VISIBLE_DEVICES when unset
+# (default 8).
 # Usage: tools/run_train.sh --config configs/<run>.yaml [overrides...]
 # Several nodes: the scheduler's NNODES / NODE_RANK / MASTER_ADDR / MASTER_PORT / NPROC_PER_NODE (see below).
 set -e
