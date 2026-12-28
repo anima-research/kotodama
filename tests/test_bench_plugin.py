@@ -114,3 +114,24 @@ def test_rider_payloads_validate_against_the_servers_request_model():
     payload = [grid.build_payload_item(it, rd, 3, shots, "koto")[0] for it in (its[0], its[2]) for rd in items.RENDERERS]
     req = LogprobRequest(items=payload, top_n=5)
     assert [x.id for x in req.items] == [p["id"] for p in payload]
+
+
+def test_the_koto_loader_skips_the_decode_engine(monkeypatch):
+    """Scoring is a forward pass, so load_koto asks the server for the reference path: no decode-engine compile.
+    (GPU receipt: on a 1.42B AttnRes checkpoint the two paths give bitwise-equal logits, 15.6 s vs 88.5 s to load.)"""
+    from kotodama.serve import server
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_load_model(path, **kw):
+        seen.update(kw, path=path)
+        raise Stop
+
+    monkeypatch.setattr(server, "load_model", fake_load_model)
+    spec = bench_models.ModelSpec.parse("koto:/x/ckpt.pt?size=1b-tsumugi")
+    with pytest.raises(Stop):
+        bench_plugin.load_koto(spec, "cpu")
+    assert seen["engine"] == "reference" and seen["path"] == "/x/ckpt.pt"

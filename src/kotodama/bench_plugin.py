@@ -29,7 +29,9 @@ def load_koto(spec: "ModelSpec", device: str) -> "LoadedModel":
     server._rope_fp32_override = True
     server._attn_res_override = spec.attn_res
     server._attn_res_boundaries_override = spec.bounds
-    model, _ = server.load_model(spec.path, device=device, model_size=spec.size)
+    # The benchmark scores through a forward pass and never decodes, so the decode engine (minutes of max-autotune
+    # compile) is not built; the model and its logits are the same either way.
+    model, _ = server.load_model(spec.path, device=device, model_size=spec.size, engine="reference")
     model.eval()
     tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
     if getattr(model.config, "attn_res", False) and getattr(model.config, "attn_res_energy_steps", 0) <= 0:
