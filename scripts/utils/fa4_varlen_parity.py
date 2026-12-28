@@ -106,9 +106,11 @@ def main() -> int:
     # compiled fwd/grads must match eager and be finite.
     r_w = torch.randn_like(q)  # elementwise weight -> contiguous, non-trivial grads
 
+    # The output is compared as a tensor: a bf16 scalar reduction of it differs by a rounding step between
+    # compiled and eager reduction orders even when the outputs are bitwise equal. The loss sums in fp32.
     def f(q_, k_, v_):
         o, _ = fa4_varlen_op(q_, k_, v_, cu, ms)
-        return (o * r_w).sum()
+        return o, (o.float() * r_w.float()).sum()
 
     grads = {}
     outs = {}
@@ -116,11 +118,11 @@ def main() -> int:
         qc = q.clone().requires_grad_(True)
         kc = k.clone().requires_grad_(True)
         vc = v.clone().requires_grad_(True)
-        loss = fn(qc, kc, vc)
+        o, loss = fn(qc, kc, vc)
         loss.backward()
-        outs[mode] = loss.detach()
+        outs[mode] = o.detach()
         grads[mode] = (qc.grad, kc.grad, vc.grad)
-    all_ok &= check("compiled loss finite", bool(outs["compiled"].isfinite().all()))
+    all_ok &= check("compiled out finite", bool(outs["compiled"].isfinite().all()))
     e = rel_err(outs["compiled"], outs["eager"])
     all_ok &= check("compiled~eager fwd", e < 1e-2, f"relnorm {e:.3e}")
     for i, nm in enumerate(["dq", "dk", "dv"]):
