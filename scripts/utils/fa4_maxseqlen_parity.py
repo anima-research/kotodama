@@ -4,7 +4,9 @@ Training can pass max_seqlen = sequence_length instead of the batch's longest do
 not specialize on a per-batch int (each new value is a recompile, and ranks recompile at different steps). This
 checks the bound is exact at the tsumugi attention shape (12 q / 6 kv heads, head_dim 128, mb 8 x 4096):
 forward out + lse bitwise equal; dq/dk/dv differences no larger than the kernel's own run-to-run floor (the
-backward accumulates with atomics). Also times both.
+backward accumulates with atomics, so one pair of runs can differ by 0 or by 5e-4). The floor is the largest
+difference among REPEATS runs at the true max_seqlen, and the bound's difference is the largest among REPEATS runs at
+the bound, both measured against the same reference run. Also times both.
 
 Run on a GPU host: tools/run_py.sh scripts/utils/fa4_maxseqlen_parity.py
 """
@@ -22,6 +24,7 @@ from kotodama.model.fa4_varlen import fa4_varlen_op  # noqa: E402
 
 DEVICE = "cuda"
 B, T, NQ, NKV, HD = 8, 4096, 12, 6, 128
+REPEATS = 8
 
 
 def doc_lengths(g: torch.Generator, full_doc: bool) -> list[int]:
@@ -78,14 +81,16 @@ def main() -> int:
         go = torch.randn(B * T, NQ, HD, device=DEVICE, generator=gd).bfloat16()
 
         a1 = run(q, k, v, go, cu, true_max)
-        a2 = run(q, k, v, go, cu, true_max)
-        bnd = run(q, k, v, go, cu, T)
+        trues = [run(q, k, v, go, cu, true_max) for _ in range(REPEATS)]
+        bnds = [run(q, k, v, go, cu, T) for _ in range(REPEATS)]
+        bnd = bnds[0]
         print(f"{case}: {len(lens)} docs, true max_seqlen {true_max}")
-        fwd_eq = torch.equal(a1[0], bnd[0]) and torch.equal(a1[1], bnd[1])
+        fwd_eq = all(torch.equal(a1[0], b[0]) and torch.equal(a1[1], b[1]) for b in bnds)
         print(f"  fwd out+lse bitwise equal (true vs bound): {fwd_eq}")
         ok &= fwd_eq
         for i, name in ((2, "dq"), (3, "dk"), (4, "dv")):
-            floor, diff = max_abs(a1[i], a2[i]), max_abs(a1[i], bnd[i])
+            floor = max(max_abs(a1[i], t[i]) for t in trues)
+            diff = max(max_abs(a1[i], b[i]) for b in bnds)
             within = diff <= floor
             print(f"  {name}: run-to-run floor {floor:.3e}  true-vs-bound {diff:.3e}  "
                   f"{'OK' if within else 'ABOVE FLOOR'}")
