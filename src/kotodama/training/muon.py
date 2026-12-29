@@ -948,6 +948,10 @@ class HybridScheduler:
 
     Both optimizers follow the same schedule shape but with different base LRs. A group of the first optimizer
     that carries ``lr_mult`` gets that multiple of its base LR (an optimizer with per-group rates in that slot).
+
+    The multiplier is never negative. Past ``total_steps`` it holds its value at ``total_steps``. When the warmup
+    runs past the decay start, the warmup ramp runs to its end and the multiplier then steps down onto the decay
+    curve at that step's progress; the constructor logs a warning for that case.
     """
 
     def __init__(
@@ -974,6 +978,12 @@ class HybridScheduler:
         self.total_steps = total_steps
         self.decay_start_step = decay_start_step(total_steps, decay_start_pct)
         self.decay_type = decay_type
+        if warmup_steps > self.decay_start_step:
+            logger.warning(
+                "HybridScheduler: warmup (%d steps) runs past the decay start (step %d): the LR ramps until step %d, "
+                "then drops to the decay curve's value there (multiplier %.4f)",
+                warmup_steps, self.decay_start_step, warmup_steps, self.get_lr_multiplier(warmup_steps),
+            )
 
         # Store base LRs
         self.muon_base_lr = muon_opt.defaults["lr"]
@@ -988,17 +998,19 @@ class HybridScheduler:
             return 1.0
         else:
             # Decay to zero
+            # Decay to zero; past total_steps the progress stays at 1.
             decay_steps = self.total_steps - self.decay_start_step
-            progress = (step - self.decay_start_step) / max(decay_steps, 1)
+            progress = min((step - self.decay_start_step) / max(decay_steps, 1), 1.0)
 
             if self.decay_type == "sqrt":
-                return 1.0 - progress ** 0.5
+                mult = 1.0 - progress ** 0.5
             elif self.decay_type == "linear":
-                return 1.0 - progress
+                mult = 1.0 - progress
             elif self.decay_type == "cosine":
-                return 0.5 * (1 + torch.cos(torch.tensor(progress * 3.14159)).item())
+                mult = 0.5 * (1 + torch.cos(torch.tensor(progress * 3.14159)).item())
             else:
                 raise ValueError(f"Unknown decay type: {self.decay_type}")
+            return max(mult, 0.0)
 
     def step(self, step: int) -> None:
         mult = self.get_lr_multiplier(step)
