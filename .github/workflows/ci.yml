@@ -1,0 +1,63 @@
+# The CPU suite and the documentation gates on a stock Linux runner with CPU-only torch.
+# GPU checks are listed under "GPU receipts" in docs/USAGE.md and do not run here.
+name: ci
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gates-and-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # G2 compares against the base commit
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv/bin/python -e ".[dev,curation,bench]"
+
+      - name: G2 test retention
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base="origin/$BASE_REF"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            base="$BEFORE"
+          else
+            base="HEAD~1"
+          fi
+          .venv/bin/python -m tools.check_test_retention --base "$base"
+
+      - name: G3 timelessness and referents
+        run: |
+          .venv/bin/python -m tools.check_timelessness --root src/kotodama scripts tools tests configs
+          .venv/bin/python -m tools.check_referents --root src/kotodama scripts tools tests configs
+
+      - name: G4 import closure
+        run: .venv/bin/python -m tools.check_import_closure --package src/kotodama --roots scripts tests tools
+
+      - name: Tests
+        run: .venv/bin/python -m pytest tests -n auto -q
