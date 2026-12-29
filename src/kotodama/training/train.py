@@ -77,9 +77,11 @@ from kotodama.training.checkpoint import (
     SIGTERMHandler,
     ShardedCheckpointManager,
     TokenThresholds,
+    capture_rank_rng,
     load_checkpoint_file,
     parse_save_schedule,
     parse_token_count,
+    restore_rank_rng,
     save_weights_only,
 )
 from kotodama.training.inloop import InloopConfig, InloopEvaluator
@@ -1198,6 +1200,7 @@ def train(args: argparse.Namespace) -> None:
         collate_fn = collate_packed if doc_masking else None
         loader = torch.utils.data.DataLoader(
             dataset,
+            generator=torch.Generator().manual_seed(data_seed),
             batch_size=micro_batch,
             num_workers=0,  # IterableDataset handles its own partitioning
             pin_memory=True,
@@ -1227,6 +1230,7 @@ def train(args: argparse.Namespace) -> None:
             collate_fn = collate_packed if doc_masking else None
             loader = torch.utils.data.DataLoader(
                 eval_dataset,
+                generator=torch.Generator().manual_seed(args.seed + 7919),
                 batch_size=micro_batch,
                 num_workers=0,
                 pin_memory=True,
@@ -1413,6 +1417,7 @@ def train(args: argparse.Namespace) -> None:
                 logger.info("Geo monitor sharded over %d ranks", dist.get_world_size())
 
     # The model, optimizers, data and probe own their live state. Release the checkpoint's extra device copy.
+    resume_rng = ckpt_state.get("rank_rng") if ckpt_state is not None else None
     del ckpt_state
 
     # The token flag can be superseded by a step count. Keep the resolved schedule distinct from this launch.
@@ -1524,6 +1529,13 @@ def train(args: argparse.Namespace) -> None:
             return prefetcher.consumed_state
         return dataset.state_dict() if hasattr(dataset, "state_dict") else None
 
+    def _checkpoint_extra() -> dict[str, Any]:
+        # All ranks contribute, including those that do not write the model or its shards.
+        extra: dict[str, Any] = {"rank_rng": capture_rank_rng(device)}
+        if monitor is not None and monitor._probe_batch is not None:
+            extra["probe_batch"] = monitor._probe_batch.cpu()
+        return extra
+
     # -- FlexAttention doc-mask builder -------------------------------------------
     flex_mask_builder: Optional[_FlexBlockMaskBuilder] = None
     if getattr(args, "attn_impl", "auto") == "flex" and doc_masking:
@@ -1599,6 +1611,10 @@ def train(args: argparse.Namespace) -> None:
             logger.info("Manual garbage collection: automatic off, a full collection every %d steps on every rank",
                         _manual_gc)
     last_periodic_step: int | None = None
+    # Loader base seeds use dedicated generators, so a prefetch thread cannot race this restore.
+    if start_step > 0:
+        restore_rank_rng(resume_rng, device, reset=getattr(args, "reset_rng_on_resume", False))
+
     for step in range(start_step, loop_end):
         # Start profiler at the configured step
         if _profiler is None and is_main and step == getattr(args, "profile_start_step", -1) and getattr(args, "profile", False):
@@ -2022,9 +2038,6 @@ def train(args: argparse.Namespace) -> None:
                                  "across DDP ranks (replicas must be bitwise identical)",
                                  step, _spread)
             data_state = _current_data_state()
-            _extra: dict[str, Any] = {}
-            if monitor is not None and monitor._probe_batch is not None:
-                _extra["probe_batch"] = monitor._probe_batch.cpu()
             ckpt_mgr.save(
                 step=step,
                 model=model,
@@ -2033,7 +2046,7 @@ def train(args: argparse.Namespace) -> None:
                 scheduler=scheduler,
                 tokens_consumed=tokens_consumed,
                 data_state=data_state,
-                extra=_extra or None,
+                extra=_checkpoint_extra(),
             )
             last_periodic_step = step
 
@@ -2041,13 +2054,10 @@ def train(args: argparse.Namespace) -> None:
             save_weights_only(Path(args.checkpoint_dir) / "weights", step, model,
                               tokens_consumed, rank=rank)
         if anchor_saves is not None and anchor_mgr is not None and anchor_saves.due(tokens_consumed):
-            _extra_anchor: dict[str, Any] = {}
-            if monitor is not None and monitor._probe_batch is not None:
-                _extra_anchor["probe_batch"] = monitor._probe_batch.cpu()
             anchor_mgr.save(
                 step=step, model=model, muon_opt=muon_opt, adamw_opt=adamw_opt,
                 scheduler=scheduler, tokens_consumed=tokens_consumed,
-                data_state=_current_data_state(), extra=_extra_anchor or None,
+                data_state=_current_data_state(), extra=_checkpoint_extra(),
             )
 
         # -- Stop request, agreed by every rank ----------------------------------
@@ -2058,13 +2068,15 @@ def train(args: argparse.Namespace) -> None:
 
         # -- In-loop evals (weights == checkpoint step_<step>) -------------------
         if inloop is not None and inloop.due(step):
-            _il = inloop.run(step, model, tokens_consumed, stop_requested=stopping)
+            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                _il = inloop.run(step, model, tokens_consumed, stop_requested=stopping)
             if _il and wb is not None:
                 wb.log_custom(step, _il)
 
         # -- Eval on held-out data ---------------------------------------------
         if eval_every > 0 and step > 0 and step % eval_every == 0:
-            run_eval(step)
+            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                run_eval(step)
 
         # Commit wandb step (after all log calls including eval)
         if wb is not None:
@@ -2089,9 +2101,6 @@ def train(args: argparse.Namespace) -> None:
                 if hasattr(ckpt_mgr, "save_blocking")
                 else ckpt_mgr.save
             )
-            _extra_sigterm: dict[str, Any] = {}
-            if monitor is not None and monitor._probe_batch is not None:
-                _extra_sigterm["probe_batch"] = monitor._probe_batch.cpu()
             save_fn(
                 step=step,
                 model=model,
@@ -2100,7 +2109,7 @@ def train(args: argparse.Namespace) -> None:
                 scheduler=scheduler,
                 tokens_consumed=tokens_consumed,
                 data_state=data_state,
-                extra=_extra_sigterm or None,
+                extra=_checkpoint_extra(),
             )
             break
 
@@ -2112,9 +2121,6 @@ def train(args: argparse.Namespace) -> None:
     # A periodic save can already own the final step, including its data cursor and probe.
     if not stopping and args.save_every > 0 and start_step < loop_end and last_periodic_step != loop_end - 1:
         data_state = _current_data_state()
-        _extra_final: dict[str, Any] = {}
-        if monitor is not None and monitor._probe_batch is not None:
-            _extra_final["probe_batch"] = monitor._probe_batch.cpu()
         ckpt_mgr.save(
             step=loop_end - 1,
             model=model,
@@ -2123,7 +2129,7 @@ def train(args: argparse.Namespace) -> None:
             scheduler=scheduler,
             tokens_consumed=tokens_consumed,
             data_state=data_state,
-            extra=_extra_final or None,
+            extra=_checkpoint_extra(),
         )
 
     # Stop the prefetch thread before teardown
@@ -3150,6 +3156,10 @@ def parse_args() -> argparse.Namespace:
                    help="(Legacy) tier2 cadence, ignored when schedule is set")
     p.add_argument("--geo_monitor_eoc_every", type=int, default=0,
                    help="(Legacy) EoC cadence, ignored when schedule is set")
+
+    p.add_argument("--reset_rng_on_resume", action="store_true",
+                   help="On every full resume, keep the launch RNG states instead of the saved per-rank Torch "
+                        "states. This can change stochastic updates. Weights-only starts always use launch states.")
 
     # NCA → language transition
     p.add_argument(

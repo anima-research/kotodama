@@ -437,3 +437,48 @@ def test_token_plan_counts_only_remaining_updates_from_the_saved_counter(start, 
                             full_accum=accum, global_micro_tokens=16, initial_fraction=initial, ramp_pct=ramp)
     assert counts == {"scheduled_tokens": sum(calls), "tokens_at_start": previous,
                       "planned_run_tokens": remaining, "planned_end_tokens": previous + remaining}
+
+
+@pytest.mark.parametrize("prefetch", [0, 2])
+def test_full_resume_reproduces_the_next_optimizer_draw_with_a_periodic_eval(cpu_args, tmp_path, monkeypatch, prefetch):
+    from kotodama.training import muon, train as tr
+
+    args = cpu_args
+    args.prefetch_batches = prefetch
+    args.eval_data_path = args.data_path
+    args.eval_every, args.eval_batches = 2, 1
+    args.total_steps = 6
+    trace = []
+    step = muon.MasterAdamW.step
+    evaluate = tr.held_out_loss
+
+    def stochastic(*a, **kw):
+        trace.append(torch.randint(0, 1000000, (7,)))
+        return step(*a, **kw)
+
+    def measured(*a, **kw):
+        # Periodic evaluation follows the save. A diagnostic draw must not shift the next training step.
+        torch.rand(5)
+        return evaluate(*a, **kw)
+
+    monkeypatch.setattr(muon.MasterAdamW, "step", stochastic)
+    monkeypatch.setattr(tr, "held_out_loss", measured)
+    args.checkpoint_dir = str(tmp_path / "single")
+    tr.train(args)
+    expected = torch.stack(trace)
+    assert len(trace) == 6
+
+    args.checkpoint_dir = str(tmp_path / "split")
+    trace.clear()
+    args.stop_at_step = 3
+    tr.train(args)
+    assert len(trace) == 3
+    torch.rand(1)
+    args.stop_at_step = None
+    # Setup during resume can consume randomness after the model and optimizers have been read.
+    monkeypatch.setattr(tr, "hm_config", lambda *a, **kw: torch.rand(11))
+    tr.train(args)
+    assert torch.equal(torch.stack(trace), expected)
+    checkpoint = torch.load(tmp_path / "split" / "step_00000005.pt", weights_only=True)
+    assert checkpoint["rank_rng"]["version"] == 1
+    assert len(checkpoint["rank_rng"]["ranks"]) == 1

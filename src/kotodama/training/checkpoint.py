@@ -164,6 +164,71 @@ EXTERNAL_MODULE_FIELDS = ("ffn_module", "ffn_module_layers", "ffn_module_options
                           "attn_module_layers", "attn_module_options", "embed_module", "embed_module_options")
 
 
+def capture_rank_rng(device: torch.device) -> dict[str, Any]:
+    """Collect the default Torch generator states on every rank before a full save.
+
+    The state is indexed by global rank, including non-writing replicas. Bytes remain on the host even
+    when the rest of a checkpoint is mapped to an accelerator. Only the CUDA device this process trains
+    on is relevant. A generator on another visible device must not initialize a new context here.
+    """
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    cpu = bytes(torch.get_rng_state().tolist())
+    cuda = bytes(torch.cuda.get_rng_state(device).tolist()) if device.type == "cuda" else None
+    ranks = _reports({"rank": rank, "cpu": cpu, "cuda": cuda})
+    return {"version": 1, "ranks": ranks}
+
+
+def _checked_rank_rng(record: Any, device: torch.device, rank: int, world: int) -> dict[str, torch.Tensor]:
+    if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1:
+        raise ValueError("Unknown per-rank RNG record")
+    ranks = record.get("ranks")
+    if not isinstance(ranks, list) or len(ranks) != world:
+        raise ValueError("The checkpoint RNG world size differs from the training world size")
+    if any(not isinstance(item, dict) or type(item.get("rank")) is not int or item["rank"] != i
+           for i, item in enumerate(ranks)):
+        raise ValueError("The checkpoint RNG rank mapping is invalid")
+    local = ranks[rank]
+    if "cuda" not in local or (local["cuda"] is not None) != (device.type == "cuda"):
+        raise ValueError("The checkpoint and training process use different RNG device types")
+
+    states = {}
+    for target in (torch.device("cpu"), device) if device.type == "cuda" else (torch.device("cpu"),):
+        raw = local.get(target.type)
+        if not isinstance(raw, bytes) or not raw:
+            raise ValueError(f"Invalid {target.type} generator state on rank {rank}")
+        buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+        torch.Generator(device=target).set_state(buf)  # check before touching either default generator
+        states[target.type] = buf
+    return states
+
+
+def restore_rank_rng(record: Any, device: torch.device, *, reset: bool = False) -> None:
+    """Restore after setup and before the first resumed training step. A missing record keeps launch states."""
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    error = None
+    states = {}
+    if not reset and record is not None:
+        try:
+            states = _checked_rank_rng(record, device, rank, world)
+        except (ValueError, RuntimeError, TypeError) as exc:
+            error = str(exc)
+    reports = _reports((reset, record is None, error))
+    if len({choice[:2] for choice in reports}) != 1:
+        raise ValueError("Ranks disagree on whether to restore checkpoint RNG state")
+    for _, _, message in reports:
+        if message is not None:
+            raise ValueError(f"{message}. Use --reset_rng_on_resume only to start a different random sequence.")
+    if reset or record is None:
+        if rank == 0:
+            why = "--reset_rng_on_resume set" if reset else "Checkpoint has no per-rank RNG state"
+            logger.warning("%s. Retaining launch RNG states. Stochastic updates can differ after resume.", why)
+        return
+    torch.set_rng_state(states["cpu"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(states["cuda"], device)
+
+
 def model_record(config: Any) -> dict[str, Any]:
     """The model config's fields a size preset cannot supply: the pluggable modules that are set, and the numerics
     switches that are on (``RECORDED_NUMERICS_FIELDS``). Empty for a plain model with default numerics. Loaders

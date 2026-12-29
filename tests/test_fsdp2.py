@@ -672,7 +672,7 @@ def _train_steps(model, muon, adamw, sched, rank: int, start: int, n: int) -> No
 def _ckpt_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: str, phase: str) -> None:
     from torch.distributed.device_mesh import init_device_mesh
 
-    from kotodama.training.checkpoint import ShardedCheckpointManager
+    from kotodama.training.checkpoint import ShardedCheckpointManager, capture_rank_rng, restore_rank_rng
 
     _init(rank, world, init_file)
     model = _sharded(_reference(), init_device_mesh("cpu", (world,)))
@@ -681,8 +681,10 @@ def _ckpt_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: 
     mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
     if phase == "save":
         _train_steps(model, muon, adamw, sched, rank, 0, 3)
+        torch.manual_seed(81 + rank)
+        extra = {"probe_batch": torch.arange(4), "rank_rng": capture_rank_rng(torch.device("cpu"))}
         mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=123,
-                 data_state={"pos": 7}, extra={"probe_batch": torch.arange(4)})
+                 data_state={"pos": 7}, extra=extra)
         saved = full_model_state_dict(model)
         _train_steps(model, muon, adamw, sched, rank, 3, 3)
         final = full_model_state_dict(model)
@@ -700,6 +702,17 @@ def _ckpt_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: 
         meta = mgr.load_latest(model, muon, adamw, torch.device("cpu"))
         assert meta["step"] == 2 and meta["tokens_consumed"] == 123 and meta["data"] == {"pos": 7}
         assert torch.equal(meta["probe_batch"], torch.arange(4))
+        device = torch.device("cpu")
+        torch.rand(1)
+        if phase == "resume-same-world":
+            restore_rank_rng(meta["rank_rng"], device)
+            assert torch.equal(torch.rand(32), torch.rand(32, generator=torch.Generator().manual_seed(81 + rank)))
+        else:
+            with pytest.raises(ValueError, match="world size"):
+                restore_rank_rng(meta["rank_rng"], device)
+            before = torch.get_rng_state()
+            restore_rank_rng(meta["rank_rng"], device, reset=True)
+            assert torch.equal(before, torch.get_rng_state())
         loaded = full_model_state_dict(model)
         _train_steps(model, muon, adamw, sched, rank, 3, 3)
         final = full_model_state_dict(model)
