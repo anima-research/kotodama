@@ -154,6 +154,12 @@ def load_model(
 
     cfg.update(attn_res_geometry(attn_res_config, cleaned, published,
                                  config_section if config_path is None else None))
+    # a checkpoint records what a preset cannot supply (training.checkpoint.model_record: pluggable modules, numerics
+    # switches such as rope_fp32); applied before the model is built, as the server does
+    rec = state.get("model_record") if isinstance(state, dict) else None
+    if rec:
+        cfg.update(rec)
+        logger.info("Checkpoint record: %s", rec)
 
     if overrides:
         cfg.update(overrides)

@@ -127,6 +127,30 @@ def require_finite_params(model: torch.nn.Module, what: str) -> None:
                            "(the existing checkpoints are untouched)")
 
 
+EXTERNAL_MODULE_FIELDS = ("ffn_module", "ffn_module_layers", "ffn_module_options", "attn_module",
+                          "attn_module_layers", "attn_module_options", "embed_module", "embed_module_options")
+# Numerics a run chose on its command line that a loader would otherwise have to be told again; recorded when on.
+RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact")
+
+
+def model_record(config: Any) -> dict[str, Any]:
+    """The model config's fields a size preset cannot supply: the pluggable modules that are set, and the numerics
+    switches that are on (``RECORDED_NUMERICS_FIELDS``). Empty for a plain model with default numerics. Loaders
+    (``eval.model_loader``, the server) apply it before building the model."""
+    if config is None:
+        return {}
+    out = {f: getattr(config, f) for f in EXTERNAL_MODULE_FIELDS if getattr(config, f, None) is not None}
+    out.update({f: True for f in RECORDED_NUMERICS_FIELDS if getattr(config, f, False)})
+    return out
+
+
+def _add_model_record(payload: dict[str, Any], raw_model: torch.nn.Module) -> dict[str, Any]:
+    rec = model_record(getattr(raw_model, "config", None))
+    if rec:
+        payload["model_record"] = rec
+    return payload
+
+
 def save_weights_only(
     directory: str | Path,
     step: int,
@@ -155,8 +179,8 @@ def save_weights_only(
         path = d / f"step_{step:08d}.pt"
         t0 = time.time()
         tmp = path.with_suffix(".tmp")
-        torch.save({"model": full_sd if full_sd is not None else raw.state_dict(), "step": step,
-                    "tokens_consumed": tokens_consumed}, tmp)
+        torch.save(_add_model_record({"model": full_sd if full_sd is not None else raw.state_dict(), "step": step,
+                                      "tokens_consumed": tokens_consumed}, raw), tmp)
         tmp.rename(path)
         logger.info("Weights saved: %s (%.1fs, %.2fB tokens)",
                     path, time.time() - t0, tokens_consumed / 1e9)
@@ -331,6 +355,7 @@ class CheckpointManager:
                 "adamw_optimizer": adamw_sd,
                 "scheduler": _scheduler_state(scheduler),
             }
+            _add_model_record(state, raw_model)
 
             if data_state is not None:
                 state["data"] = data_state
@@ -536,6 +561,7 @@ class AsyncCheckpointManager(CheckpointManager):
             "adamw_optimizer": _deep_cpu(adamw_sd),
             "scheduler": _scheduler_state(scheduler),
         }
+        _add_model_record(state, raw_model)
         if data_state is not None:
             state["data"] = data_state
         if extra is not None:
