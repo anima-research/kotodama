@@ -214,3 +214,28 @@ def test_capture_identity_names_a_merged_adapter(monkeypatch) -> None:
     assert "adapter" not in base  # a base model's lane id is unchanged
     model.adapter_identity = {"name": "wry", "rank": 4, "alpha": 8.0, "modules": 3, "sha256": "ab" * 32}
     assert capture_identity(model) == {**base, "adapter": model.adapter_identity}
+
+
+def test_recorded_base_must_match_before_an_adapter_merge(tmp_path):
+    from kotodama.training.checkpoint import model_record, save_weights_only
+
+    source = _model()
+    base = save_weights_only(tmp_path / "base", 5, source, 128)
+    trainable = lora.attach(source, rank=4, alpha=8.0, targets=["q_proj"], layers=[2])
+    _randomize_b(trainable)
+    new = lora.save(tmp_path / "tiny.adapter", source, {"rank": 4, "alpha": 8., "base": str(base)})
+    meta = json.loads((new / lora.META_FILE).read_text())
+    assert meta["base_model_record"] == torch.load(meta["base"], weights_only=True)["model_record"]
+    assert meta["base_model_record"] == model_record(_model().config)
+    wrong = _config()
+    wrong.attn_res_boundaries = [0, 2, 4, 6]
+    alternate = KotodamaModel(wrong)
+    before = alternate.layers[2].attn.q_proj.weight.detach().clone()
+    with pytest.raises(ValueError, match="attn_res_boundaries"):
+        lora.merge(alternate, new)
+    assert torch.equal(alternate.layers[2].attn.q_proj.weight, before)
+    assert lora.merge(_model(), new)["modules"] == 1
+    # Adapter metadata without the optional record remains usable.
+    del meta["base_model_record"]
+    (new / lora.META_FILE).write_text(json.dumps(meta))
+    assert lora.merge(_model(), new)["modules"] == 1

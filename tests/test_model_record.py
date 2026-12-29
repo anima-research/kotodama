@@ -193,3 +193,23 @@ def test_unknown_checkpoint_field_is_never_filtered_like_a_yaml_extra(tmp_path, 
             load_checkpoint_file(file, "cpu")
         else:
             CheckpointManager(tmp_path).load_latest(m, blank, opt, torch.device("cpu"))
+
+
+def test_posttrained_weights_keep_the_model_record_and_their_logits(tmp_path):
+    from kotodama.eval.model_loader import load_model
+    from kotodama.posttrain.common import save_weights
+
+    torch.manual_seed(29)
+    config = _cfg(attn_res=True, attn_res_boundaries=[0, 2], rope_fp32=True, rope_table_exact=True,
+                  attnres_eps_fp64_compat=True)
+    ref = KotodamaModel(config).eval()
+    with torch.no_grad():
+        ref.final_res_query.normal_(0, .2)
+    path = save_weights(tmp_path / "policy.pt", ref, 2, {"base": "tiny"})
+    state = torch.load(path, weights_only=True)
+    assert state["posttrain"]["base"] == "tiny"
+    assert state["model_record"] == model_record(ref.config)
+    policy = load_model(path, config_section="smoke", device="cpu", overrides={"attn_impl": "sdpa"})
+    ids = torch.tensor([[4, 12, 8, 3, 7]])
+    with torch.no_grad():
+        assert torch.equal(policy(ids)["logits"], ref(ids)["logits"])

@@ -106,6 +106,10 @@ def save(directory: Path, model: torch.nn.Module, meta: dict[str, Any]) -> Path:
     """Write the adapter's weights (bf16) and ``meta`` into ``directory``; returns the directory."""
     from safetensors.torch import save_file
 
+    from kotodama.training.checkpoint import model_record
+
+    # The base path identifies a checkpoint. Its recorded forward settings constrain a compatible merge.
+    meta = {**meta, "base_model_record": model_record(getattr(model, "config", None))}
     directory.mkdir(parents=True, exist_ok=True)
     weights = {n: p.detach().to("cpu", torch.bfloat16).contiguous()
                for n, p in model.named_parameters() if "lora_" in n}
@@ -130,6 +134,16 @@ def merge(model: torch.nn.Module, directory: str | Path) -> dict[str, Any]:
 
     directory = Path(directory)
     meta = json.loads((directory / META_FILE).read_text())
+    if "base_model_record" in meta:
+        from kotodama.training.checkpoint import model_record
+
+        expected = meta["base_model_record"]
+        if not isinstance(expected, dict):
+            raise ValueError("The adapter's base_model_record must be a dictionary")
+        actual = model_record(getattr(model, "config", None))
+        different = [k for k in sorted(expected.keys() | actual.keys()) if expected.get(k) != actual.get(k)]
+        if different:
+            raise ValueError(f"Adapter and base have different model settings for {', '.join(different)}")
     scale = meta["alpha"] / meta["rank"]
     weights = load_file(str(directory / WEIGHTS_FILE))
     modules = dict(model.named_modules())

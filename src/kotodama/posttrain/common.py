@@ -255,11 +255,17 @@ def pad_batch(seqs: list[list[int]], pad_id: int, multiple: int = 128) -> torch.
 
 
 def save_weights(path: Path, model: torch.nn.Module, step: int, meta: dict[str, Any]) -> Path:
-    """Weights-only checkpoint ``{"step", "model", "posttrain"}`` — loadable by load_model / the server."""
+    """Write post-training weights with the same forward record used by the pretraining loader."""
+    from kotodama.training.checkpoint import model_record
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    torch.save({"step": step, "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                "posttrain": meta}, tmp)
+    state: dict[str, Any] = {"step": step, "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                             "posttrain": meta}
+    record = model_record(getattr(model, "config", None))
+    if record:
+        state["model_record"] = record
+    torch.save(state, tmp)
     os.replace(tmp, path)
     logger.info("saved %s", path)
     return path
