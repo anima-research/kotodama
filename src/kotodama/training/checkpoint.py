@@ -32,6 +32,7 @@ import torch
 import torch.distributed as dist
 
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
+from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,8 @@ def save_weights_only(
     """Model-only checkpoint in the ``kotodama.ckpt`` format (``{"model", "step",
     "tokens_consumed"}``) — the formation-ladder cadence save. Never pruned.
     All ranks must call (barrier); rank 0 writes. A sharded (FSDP2) model is gathered first (collective) and
-    written as bf16, the same file the unsharded path writes."""
+    written as bf16, the same file the unsharded path writes. A TP model is gathered too (collective), and written
+    unsharded in its own dtype."""
     require_finite_params(model, f"weights at step {step}")
     path: Optional[Path] = None
     raw = model.module if hasattr(model, "module") else model
@@ -144,6 +146,9 @@ def save_weights_only(
     full_sd: Optional[dict[str, torch.Tensor]] = None
     if is_fsdp2(raw):
         full_sd = full_model_state_dict(raw, dtype=torch.bfloat16)
+    elif has_tp_shards(raw):
+        gathered = tp_full_states(raw, [], keep=rank == 0)
+        full_sd = gathered[0] if gathered is not None else None
     if rank == 0:
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
@@ -230,13 +235,47 @@ def load_checkpoint_file(path: Path, device: torch.device | str, rank: int = 0) 
             decompressed.unlink(missing_ok=True)
 
 
+def _save_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any,
+                 rank: int) -> Optional[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
+    """The model, Muon and AdamW state dicts that a checkpoint holds: on rank 0, None on the other ranks. A TP model's
+    states are unsharded first (:func:`tp_full_states`, collective over rank 0's TP group), so a TP checkpoint holds
+    the same full tensors as one written without TP. Every rank calls this."""
+    if has_tp_shards(raw_model):
+        full = tp_full_states(raw_model, [muon_opt, adamw_opt], keep=rank == 0)
+        if full is None:
+            return None
+        model_sd, (muon_sd, adamw_sd) = full
+        return model_sd, muon_sd, adamw_sd
+    if rank != 0:
+        return None
+    return raw_model.state_dict(), muon_opt.state_dict(), adamw_opt.state_dict()
+
+
+def _load_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any, state: dict[str, Any]) -> None:
+    """Load a checkpoint's model and optimizer states (``_orig_mod.`` key prefixes stripped). A TP model takes its
+    own rank's shards of the checkpoint's full tensors (:func:`tp_local_states`)."""
+    model_state = state["model"]
+    if any(k.startswith("_orig_mod.") for k in model_state):
+        model_state = {
+            k.replace("_orig_mod.", ""): v for k, v in model_state.items()
+        }
+    muon_sd, adamw_sd = state["muon_optimizer"], state["adamw_optimizer"]
+    if has_tp_shards(raw_model):
+        model_state, (muon_sd, adamw_sd) = tp_local_states(raw_model, model_state, [muon_opt, adamw_opt],
+                                                           [muon_sd, adamw_sd])
+    raw_model.load_state_dict(model_state)
+    muon_opt.load_state_dict(muon_sd)
+    adamw_opt.load_state_dict(adamw_sd)
+
+
 class CheckpointManager:
     """
     Save and load training checkpoints.
 
     Only rank 0 writes checkpoint files.  All ranks call :meth:`save`
     and synchronize via a barrier so that no rank races ahead while
-    rank 0 is writing.
+    rank 0 is writing. A TP model is saved unsharded and each rank
+    loads its own shards (:func:`_save_states`, :func:`_load_states`).
     """
 
     def __init__(
@@ -272,20 +311,24 @@ class CheckpointManager:
         require_finite_params(model, f"checkpoint step {step}")
         path: Optional[Path] = None
 
-        if self.rank == 0:
-            path = self.checkpoint_dir / f"step_{step:08d}.pt"
+        # Unwrap DDP and torch.compile to get clean state dict
+        raw_model = model.module if hasattr(model, "module") else model
+        if hasattr(raw_model, "_orig_mod"):
+            raw_model = raw_model._orig_mod
+        states = _save_states(raw_model, muon_opt, adamw_opt, self.rank)
 
-            # Unwrap DDP and torch.compile to get clean state dict
-            raw_model = model.module if hasattr(model, "module") else model
-            if hasattr(raw_model, "_orig_mod"):
-                raw_model = raw_model._orig_mod
+        if self.rank == 0:
+            if states is None:
+                raise RuntimeError("checkpoint save: rank 0 collected no model state")
+            path = self.checkpoint_dir / f"step_{step:08d}.pt"
+            model_sd, muon_sd, adamw_sd = states
 
             state: dict[str, Any] = {
                 "step": step,
                 "tokens_consumed": tokens_consumed,
-                "model": raw_model.state_dict(),
-                "muon_optimizer": muon_opt.state_dict(),
-                "adamw_optimizer": adamw_opt.state_dict(),
+                "model": model_sd,
+                "muon_optimizer": muon_sd,
+                "adamw_optimizer": adamw_sd,
                 "scheduler": _scheduler_state(scheduler),
             }
 
@@ -331,24 +374,15 @@ class CheckpointManager:
         _, latest = checkpoints[-1]
         logger.info("Loading checkpoint: %s", latest)
 
-        state = load_checkpoint_file(latest, device, self.rank)
-
         # Unwrap DDP and torch.compile to get the base model
         raw_model = model.module if hasattr(model, "module") else model
         # torch.compile wraps in OptimizedModule with _orig_mod attribute
         if hasattr(raw_model, "_orig_mod"):
             raw_model = raw_model._orig_mod
 
-        # Strip _orig_mod. prefix from checkpoint keys if present
-        model_state = state["model"]
-        if any(k.startswith("_orig_mod.") for k in model_state):
-            model_state = {
-                k.replace("_orig_mod.", ""): v for k, v in model_state.items()
-            }
-        raw_model.load_state_dict(model_state)
-
-        muon_opt.load_state_dict(state["muon_optimizer"])
-        adamw_opt.load_state_dict(state["adamw_optimizer"])
+        # A TP rank slices its shards out of the full tensors on the CPU (load_state_dict copies them to the device)
+        state = load_checkpoint_file(latest, "cpu" if has_tp_shards(raw_model) else device, self.rank)
+        _load_states(raw_model, muon_opt, adamw_opt, state)
 
         step = state["step"]
         tokens = state.get("tokens_consumed", 0)
@@ -477,26 +511,29 @@ class AsyncCheckpointManager(CheckpointManager):
         data_state: Optional[dict[str, Any]] = None,
         extra: Optional[dict[str, Any]] = None,
     ) -> Optional[Path]:
-        """Synchronous CPU clone + async SHM write (non-finite weights refused first, on every rank)."""
+        """Synchronous CPU clone + async SHM write (non-finite weights refused first, on every rank). A TP model
+        is unsharded first, a collective that every rank joins (:func:`_save_states`)."""
         require_finite_params(model, f"checkpoint step {step}")
+        t0 = time.time()
+        raw_model = model.module if hasattr(model, "module") else model
+        if hasattr(raw_model, "_orig_mod"):
+            raw_model = raw_model._orig_mod
+        states = _save_states(raw_model, muon_opt, adamw_opt, self.rank)
         if self.rank != 0:
             if dist.is_initialized() and dist.get_world_size() > 1:
                 dist.barrier()
             return None
-
-        t0 = time.time()
+        if states is None:
+            raise RuntimeError("checkpoint save: rank 0 collected no model state")
+        model_sd, muon_sd, adamw_sd = states
 
         # ── Synchronous: clone state to CPU ──
-        raw_model = model.module if hasattr(model, "module") else model
-        if hasattr(raw_model, "_orig_mod"):
-            raw_model = raw_model._orig_mod
-
         state: dict[str, Any] = {
             "step": step,
             "tokens_consumed": tokens_consumed,
-            "model": _deep_cpu(raw_model.state_dict()),
-            "muon_optimizer": _deep_cpu(muon_opt.state_dict()),
-            "adamw_optimizer": _deep_cpu(adamw_opt.state_dict()),
+            "model": _deep_cpu(model_sd),
+            "muon_optimizer": _deep_cpu(muon_sd),
+            "adamw_optimizer": _deep_cpu(adamw_sd),
             "scheduler": _scheduler_state(scheduler),
         }
         if data_state is not None:
