@@ -435,7 +435,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         ref = checkpoint_path if ckpt.is_hf_ref(checkpoint_path) else Path(checkpoint_path)
         if ckpt.is_hf_ref(ref) or Path(ref).exists():
             loaded = _load_checkpoint(ref)
-            rec = loaded.get("model_record") if isinstance(loaded, dict) else None
+            rec = ckpt.checked_model_record(loaded)
             if rec:
                 model_cfg.update(rec)
                 logger.info("Checkpoint record: %s", rec)

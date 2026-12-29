@@ -135,6 +135,24 @@ def recorded_numerics(values: dict[str, Any]) -> dict[str, bool]:
     return result
 
 
+def checked_model_record(state: dict[str, Any]) -> dict[str, Any]:
+    """Require a loader that understands every field of the checkpoint's model record.
+
+    Top-level bookkeeping and extra YAML keys are allowed. Silently discarding a field from the
+    model record itself can change the network even when all parameter names and shapes match.
+    """
+    rec = state.get("model_record", {})
+    if not isinstance(rec, dict):
+        raise ValueError("A checkpoint's model_record must be a dictionary")
+    if rec:
+        unknown = rec.keys() - _model_config_kwargs(rec).keys()
+        if unknown:
+            names = ", ".join(sorted(map(str, unknown)))
+            raise ValueError(f"Unsupported model_record fields: {names}. Load with a compatible Kotodama version.")
+        recorded_numerics(rec)  # the numerical switches must be booleans
+    return rec
+
+
 def is_hf_ref(path: str | Path) -> bool:
     """``hf:REPO[@REVISION]`` — published weights on the Hugging Face Hub."""
     return str(path).startswith(HF_PREFIX)
@@ -385,7 +403,7 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
         size = preset
     else:
         raise ValueError("the checkpoint carries no config: pass --model_size <preset>")
-    model_cfg.update(recorded_numerics(ckpt.get("model_record", {})))
+    model_cfg.update(recorded_numerics(checked_model_record(ckpt)))
     if rope_fp32:
         model_cfg["rope_fp32"] = True
     out: dict[str, Any] = asdict(KotodamaModelConfig(**model_cfg))

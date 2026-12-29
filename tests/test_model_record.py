@@ -168,3 +168,28 @@ def test_explicit_default_policy_is_distinct_from_absent_metadata(tmp_path):
     new = KotodamaModel(_cfg(rope_fp32=True, rope_table_exact=True))
     with pytest.raises(ValueError, match="rope_fp32"):
         manager.load_latest(new, first, MasterAdamW(new.parameters()), torch.device("cpu"))
+
+
+@pytest.mark.parametrize("read", ["eval", "export", "resume", "weights"])
+def test_unknown_checkpoint_field_is_never_filtered_like_a_yaml_extra(tmp_path, read):
+    from kotodama import ckpt
+    from kotodama.eval.model_loader import load_model
+    from kotodama.training.checkpoint import CheckpointManager, load_checkpoint_file
+    from kotodama.training.muon import MasterAdamW
+    from kotodama.training.train import _NoOpOptimizer
+
+    m = KotodamaModel(_cfg(rope_fp32=True))
+    blank, opt = _NoOpOptimizer(), MasterAdamW(m.parameters())
+    state = {"step": 1, "model": m.state_dict(), "model_record": {"rope_fp32": True, "unknown_rotation": True},
+             "muon_optimizer": blank.state_dict(), "adamw_optimizer": opt.state_dict()}
+    file = tmp_path / "step_00000001.pt"
+    torch.save(state, file)
+    with pytest.raises(ValueError, match="unknown_rotation"):
+        if read == "eval":
+            load_model(file, config_section="smoke", device="cpu")
+        elif read == "export":
+            ckpt.export_config(state, "smoke")
+        elif read == "weights":
+            load_checkpoint_file(file, "cpu")
+        else:
+            CheckpointManager(tmp_path).load_latest(m, blank, opt, torch.device("cpu"))

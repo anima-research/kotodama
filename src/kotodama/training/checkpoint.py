@@ -35,7 +35,7 @@ from typing import Any, Optional, TypeVar
 import torch
 import torch.distributed as dist
 
-from kotodama.ckpt import RECORDED_NUMERICS_FIELDS, recorded_numerics
+from kotodama.ckpt import RECORDED_NUMERICS_FIELDS, checked_model_record, recorded_numerics
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
 from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
 
@@ -253,20 +253,18 @@ def _add_model_record(payload: dict[str, Any], raw_model: torch.nn.Module) -> di
 
 def _check_recorded_numerics(raw_model: torch.nn.Module, saved: dict[str, Any], *, sharded: bool = False) -> None:
     """Check a full resume before loading any parameters. A module-only record has no numerical information."""
-    rec = saved.get("model_record", {})
     error = None
-    if not isinstance(rec, dict):
-        error = "A checkpoint's model_record must be a dictionary"
-    elif any(k in rec for k in RECORDED_NUMERICS_FIELDS):
-        try:
+    try:
+        rec = checked_model_record(saved)
+        if any(k in rec for k in RECORDED_NUMERICS_FIELDS):
             recorded = recorded_numerics(rec)
             current = recorded_numerics(model_record(getattr(raw_model, "config", None)))
             mismatch = [k for k in RECORDED_NUMERICS_FIELDS if current.get(k, False) != recorded.get(k, False)]
             if mismatch:
                 error = (f"Full resume needs matching numerical settings for {', '.join(mismatch)}. "
                          f"Checkpoint {recorded}, model {current}")
-        except ValueError as exc:
-            error = str(exc)
+    except ValueError as exc:
+        error = str(exc)
     # A sharded load is collective. One mismatch must stop every rank before any enters the load.
     if sharded:
         error = next((message for message in _reports(error) if message is not None), None)
@@ -352,9 +350,14 @@ def load_checkpoint_file(path: Path, device: torch.device | str, rank: int = 0) 
     The temporary file has a private name beside the source, visible to peers on shared storage.
     The final barrier keeps the file in place until every reader has opened and loaded it.
     """
+    def read(source: Path) -> dict[str, Any]:
+        state = torch.load(source, map_location=device, weights_only=False)
+        checked_model_record(state)
+        return state
+
     path = Path(path)
     if path.suffix != ".zst":
-        return torch.load(path, map_location=device, weights_only=False)
+        return read(path)
 
     distributed = dist.is_initialized() and dist.get_world_size() > 1
     with ExitStack() as cleanup:
@@ -373,7 +376,7 @@ def load_checkpoint_file(path: Path, device: torch.device | str, rank: int = 0) 
         if error or not name:
             raise RuntimeError(error or f"Missing temporary file for {path}")
         try:
-            return torch.load(path.with_name(name), map_location=device, weights_only=False)
+            return read(path.with_name(name))
         finally:
             _barrier()
 
