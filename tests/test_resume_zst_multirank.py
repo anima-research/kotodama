@@ -4,9 +4,7 @@ into one shared path and unlinking it kills rank 1 with FileNotFoundError.)"""
 
 from __future__ import annotations
 
-import os
 import shutil
-import socket
 import subprocess
 from pathlib import Path
 
@@ -39,16 +37,8 @@ def _write_compressed_ckpt(d: Path) -> torch.nn.Module:
     return m
 
 
-def _free_port() -> int:
-    """A port the OS reports free: parallel test workers each get their own rendezvous port."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str, manager: str) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+def _worker(rank: int, ckpt_dir: str, shm_dir: str, gloo_init_method: str, out_dir: str, manager: str) -> None:
+    dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=WORLD)
     try:
         import kotodama.training.checkpoint as ck
         real_run, calls = ck.subprocess.run, []
@@ -70,11 +60,10 @@ def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str, man
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")
 @pytest.mark.parametrize("manager", ["async", "sync"])
-def test_multirank_resume_from_zst(tmp_path, manager):
+def test_multirank_resume_from_zst(tmp_path, manager, gloo_init_method):
     ckpt_dir = tmp_path / "ckpt"; ckpt_dir.mkdir()
     ref = _write_compressed_ckpt(ckpt_dir)
-    port = _free_port()
-    mp.spawn(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), port, str(tmp_path), manager),
+    mp.spawn(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), gloo_init_method, str(tmp_path), manager),
              nprocs=WORLD, join=True)
     for r in range(WORLD):
         got = torch.load(tmp_path / f"rank{r}.pt")
@@ -100,12 +89,11 @@ def test_sync_manager_takes_the_newest_step_across_pt_and_zst(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["step_00000500.pt", "step_00000599.pt.zst"]
 
 
-def _slow_rank_worker(rank: int, path: str, port: int, out_dir: str) -> None:
+def _slow_rank_worker(rank: int, path: str, gloo_init_method: str, out_dir: str) -> None:
     """--resume_weights / --resume_warm / --resume_nca load: rank 1 opens the file 0.5 s after rank 0 has read it."""
     import time
 
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+    dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=WORLD)
     try:
         import kotodama.training.checkpoint as ck
         if rank == 1:
@@ -118,14 +106,13 @@ def _slow_rank_worker(rank: int, path: str, port: int, out_dir: str) -> None:
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")
-def test_weights_load_from_zst_waits_for_every_rank_before_removing_the_temp(tmp_path):
+def test_weights_load_from_zst_waits_for_every_rank_before_removing_the_temp(tmp_path, gloo_init_method):
     ckpt_dir = tmp_path / "ckpt"; ckpt_dir.mkdir()
     ref = _write_compressed_ckpt(ckpt_dir)
     sibling = ckpt_dir / "step_00000599.pt"  # an uncompressed file of the same name is neither overwritten nor removed
     torch.save({"model": {}}, sibling)
     sibling_bytes = sibling.read_bytes()
-    port = _free_port()
-    mp.spawn(_slow_rank_worker, args=(str(ckpt_dir / "step_00000599.pt.zst"), port, str(tmp_path)),
+    mp.spawn(_slow_rank_worker, args=(str(ckpt_dir / "step_00000599.pt.zst"), gloo_init_method, str(tmp_path)),
              nprocs=WORLD, join=True)
     for r in range(WORLD):
         got = torch.load(tmp_path / f"slow{r}.pt")

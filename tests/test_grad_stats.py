@@ -5,8 +5,6 @@ all-reduce) must equal that rank's own local accumulated gradient norm, and the 
 gradient unchanged."""
 from __future__ import annotations
 
-import os
-import socket
 from contextlib import nullcontext
 
 import pytest
@@ -85,22 +83,15 @@ def test_single_process_records_accumulated_norms() -> None:
     assert set(s) == {"gradstats/micro_jump_max_over_median", "gradstats/rank_norm_max_over_median"}
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, port: int, out: "mp.Queue") -> None:
+def _worker(rank: int, gloo_init_method: str, out: "mp.Queue") -> None:
     try:
-        _worker_body(rank, port, out)
+        _worker_body(rank, gloo_init_method, out)
     except Exception as e:  # surface the failure instead of a queue timeout
         out.put((rank, f"{type(e).__name__}: {e}", None, None))
 
 
-def _worker_body(rank: int, port: int, out: "mp.Queue") -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=2)
+def _worker_body(rank: int, gloo_init_method: str, out: "mp.Queue") -> None:
+    dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=2)
     from torch.nn.parallel import DistributedDataParallel as DDP
 
     torch.manual_seed(0)
@@ -133,11 +124,10 @@ def _worker_body(rank: int, port: int, out: "mp.Queue") -> None:
     dist.destroy_process_group()
 
 
-def test_ddp_comm_hook_reads_local_norm_before_allreduce() -> None:
+def test_ddp_comm_hook_reads_local_norm_before_allreduce(gloo_init_method) -> None:
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    port = _free_port()
-    procs = [ctx.Process(target=_worker, args=(r, port, q)) for r in range(2)]
+    procs = [ctx.Process(target=_worker, args=(r, gloo_init_method, q)) for r in range(2)]
     for p in procs:
         p.start()
     res = sorted(q.get(timeout=120) for _ in procs)

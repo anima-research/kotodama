@@ -5,8 +5,6 @@ schedule end to end, and 2-process gloo == single process."""
 from __future__ import annotations
 
 import json
-import os
-import socket
 from pathlib import Path
 from typing import Any
 
@@ -231,15 +229,8 @@ def test_setbind_in_the_schedule(tok, tmp_path, items_file):
     assert 99 not in resumed.plan(total_steps=100, decay_start=80, final_step=99)
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, world: int, port: int, out_dir: str, items: str) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def _worker(rank: int, world: int, gloo_init_method: str, out_dir: str, items: str) -> None:
+    dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=world)
     try:
         from transformers import AutoTokenizer
 
@@ -259,11 +250,11 @@ def _worker(rank: int, world: int, port: int, out_dir: str, items: str) -> None:
 
 
 @needs_bench
-def test_setbind_two_process_gloo_matches_single(tok, tmp_path, items_file):
+def test_setbind_two_process_gloo_matches_single(tok, tmp_path, items_file, gloo_init_method):
     single = _ev(tmp_path / "single", tok, items_file).run(0, _tiny(5))
     assert single is not None
     out = tmp_path / "ddp"
-    mp.spawn(_worker, args=(2, _free_port(), str(out), str(items_file)), nprocs=2, join=True)
+    mp.spawn(_worker, args=(2, gloo_init_method, str(out), str(items_file)), nprocs=2, join=True)
     got = json.loads((out / "metrics.json").read_text())
     for k, v in single.items():
         if k.endswith("time_s"):

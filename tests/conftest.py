@@ -2,6 +2,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 # Under pytest-xdist every worker is its own process; left alone, each one's torch and BLAS thread pools claim every
 # core and the workers fight over them. One thread per worker lets the workers be the parallelism.
 _XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
@@ -17,3 +19,9 @@ def pytest_configure(config):
         import torch
 
         torch.set_num_threads(1)
+
+
+@pytest.fixture
+def gloo_init_method(tmp_path: Path) -> str:
+    """Give each test a fresh local rendezvous. Selecting a free TCP port before spawning leaves it unreserved."""
+    return (tmp_path / "gloo-store").as_uri()

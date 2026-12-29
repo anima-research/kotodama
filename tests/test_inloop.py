@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import socket
 from pathlib import Path
 from typing import Any
 
@@ -455,15 +453,8 @@ def test_evaluator_nca_gates(tmp_path):
 
 # ── 2-process gloo == single process ───────────────────────────────────────────
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, world: int, port: int, out_dir: str) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def _worker(rank: int, world: int, gloo_init_method: str, out_dir: str) -> None:
+    dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=world)
     try:
         from transformers import AutoTokenizer
 
@@ -486,13 +477,13 @@ def _worker(rank: int, world: int, port: int, out_dir: str) -> None:
 
 
 @needs_bench
-def test_two_process_gloo_matches_single(tok, tmp_path):
+def test_two_process_gloo_matches_single(tok, tmp_path, gloo_init_method):
     single = InloopEvaluator(_cfg(), out_dir=tmp_path / "single", rank=0, world_size=1,
                              device=torch.device("cpu"), max_seq_len=1024,
                              vocab_size=VOCAB, tokenizer=tok).run(0, _tiny())
     assert single is not None
     out = tmp_path / "ddp"
-    mp.spawn(_worker, args=(2, _free_port(), str(out)), nprocs=2, join=True)
+    mp.spawn(_worker, args=(2, gloo_init_method, str(out)), nprocs=2, join=True)
     got = json.loads((out / "metrics.json").read_text())
     assert got["skipped"] is True
     a, b = _comparable(single), _comparable(got["m"])

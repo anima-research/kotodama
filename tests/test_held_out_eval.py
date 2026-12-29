@@ -2,8 +2,6 @@
 shard's, and the forward gets the FlexAttention block mask the training forward gets. Two gloo processes on CPU."""
 from __future__ import annotations
 
-import os
-import socket
 from pathlib import Path
 
 import torch
@@ -32,16 +30,8 @@ def _batches(rank: int) -> list[torch.Tensor]:
     return [torch.randint(0, hi, (2, 16), generator=g) for _ in range(N_BATCHES)]
 
 
-def _free_port() -> int:
-    """A port the OS reports free: parallel test workers each get their own rendezvous port."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, port: int, out_dir: str) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+def _worker(rank: int, gloo_init_method: str, out_dir: str) -> None:
+    dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=WORLD)
     try:
         res = train.held_out_loss(_model(), iter(_batches(rank)), N_BATCHES, torch.device("cpu"))
         torch.save(res, Path(out_dir) / f"eval{rank}.pt")
@@ -49,9 +39,8 @@ def _worker(rank: int, port: int, out_dir: str) -> None:
         dist.destroy_process_group()
 
 
-def test_every_rank_reports_the_global_eval_loss(tmp_path):
-    port = _free_port()
-    mp.spawn(_worker, args=(port, str(tmp_path)), nprocs=WORLD, join=True)
+def test_every_rank_reports_the_global_eval_loss(tmp_path, gloo_init_method):
+    mp.spawn(_worker, args=(gloo_init_method, str(tmp_path)), nprocs=WORLD, join=True)
     model = _model()
     with torch.no_grad():
         per_rank = [[float(model(b, labels=b)["loss"]) for b in _batches(r)] for r in range(WORLD)]
