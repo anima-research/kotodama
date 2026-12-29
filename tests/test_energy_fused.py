@@ -369,3 +369,37 @@ def test_layer_scope_regions_train_every_sigma():
     m(ids, labels=ids)["loss"].backward()
     opt.step()
     assert train.frozen_energy_sigmas(m) == []
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("partial_first", [False, True])
+@pytest.mark.parametrize("sigma_scale", [0., .3])
+def test_cached_block_restarts_the_mixture_gradient_on_each_reverse_pass(partial_first, sigma_scale):
+    """A retained graph can be differentiated twice, even if the first request prunes the block's backward."""
+    n = 3
+    committed, Uv, sites, dhs = _block_inputs(n, sigma_scale, 3)
+    if sigma_scale == 0:
+        for _, q, _, _ in sites:
+            q.zero_()
+    c = committed.cuda().requires_grad_()
+    U = Uv.cuda()
+    params = [[p.cuda().requires_grad_() for p in site] for site in sites]
+    upstream = [v.cuda().bfloat16() for v in dhs]
+
+    def forward():
+        caches, acc = ef.energy_block_terms(c, [s[2] for s in params], [s[1] for s in params], U, 1e-5)
+        return [ef.route_energy_cached(c, p, caches[i], acc, q, nw, 1e-5, U, sigma, 2)
+                for i, (p, q, nw, sigma) in enumerate(params)]
+
+    expected, = torch.autograd.grad(forward(), c, upstream)
+    assert expected.float().norm() > 0
+    saved = forward()
+    if partial_first:
+        torch.autograd.grad(saved[0], params[0][3], upstream[0], retain_graph=True)
+    else:
+        first, = torch.autograd.grad(saved, c, upstream, retain_graph=True)
+        assert torch.equal(first, expected)
+    again, = torch.autograd.grad(saved, c, upstream, retain_graph=True)
+    assert torch.equal(again, expected)
+    last, = torch.autograd.grad(saved, c, [-delta for delta in upstream])
+    assert torch.equal(last, -expected)

@@ -592,7 +592,7 @@ if AVAILABLE:
     @triton.jit
     def _g_acc_kernel(committed_ptr, partial_ptr, dh_ptr, a_ptr, gpart_ptr, acc_ptr, BT,
                       D: tl.constexpr, N_COMMITTED: tl.constexpr, S: tl.constexpr, BLOCK_T: tl.constexpr,
-                      BLOCK_D: tl.constexpr):
+                      BLOCK_D: tl.constexpr, RESET: tl.constexpr):
         """B-1 and the committed sources' mixture backward, per (token tile, D tile): this D tile's partial of
         g_s = dh · x_s for every source (gpart (D / BLOCK_D, S, BT)), and acc_s += α_s dh (in place) for the committed
         ones."""
@@ -609,7 +609,10 @@ if AVAILABLE:
             if s < N_COMMITTED:
                 a_s = tl.load(a_ptr + s * BT + t)
                 ap = acc_ptr + s * BT * D + off
-                tl.store(ap, (tl.load(ap).to(tl.float32) + a_s[:, None] * dh).to(acc_ptr.dtype.element_ty))
+                value = a_s[:, None] * dh
+                if not RESET:
+                    value = tl.load(ap).to(tl.float32) + value
+                tl.store(ap, value.to(acc_ptr.dtype.element_ty))
 
 
 def _cache_stride(plc: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -660,6 +663,19 @@ def _(committed, partial, plc, dacc, qw, nw, U, sigma, eps, steps, damped):
             torch.empty(S, BT, **f32))
 
 
+def _restart_accumulator(dacc: torch.Tensor) -> bool:
+    """Return true on the first write of a second or later backward through the same block.
+
+    A partial autograd.grad can execute a site's backward but prune the block's backward. Clearing after
+    the block would miss that case. Sites share storage even when their saved tensor views differ.
+    """
+    storage = dacc.untyped_storage()
+    task = torch._C._current_graph_task_id()
+    prior = getattr(storage, "_kotodama_mixture_task", None)
+    storage._kotodama_mixture_task = task
+    return prior is not None and prior != task
+
+
 # energy_cached_bwd writes into ``dacc`` but does not declare it mutated: a declared mutation bumps dacc's version
 # counter, and every later site of the block saved dacc for its own backward (autograd's saved-tensor check would
 # refuse it). Nothing reads dacc inside a graph; its one reader is the block op's backward, which autograd runs after
@@ -688,7 +704,7 @@ def energy_cached_bwd(dh: torch.Tensor, committed: torch.Tensor, partial: torch.
         raise ValueError("energy_cached_bwd: the committed-gradient accumulator must be contiguous")
     gpart = torch.empty(D // 128, S, BT, device=dev, dtype=torch.float32)
     _g_acc_kernel[(BT // 32, D // 128)](committed_c, part, dh, a, gpart, dacc, BT, D=D, N_COMMITTED=n, S=S,
-                                        BLOCK_T=32, BLOCK_D=128)
+                                        BLOCK_T=32, BLOCK_D=128, RESET=_restart_accumulator(dacc))
     g = gpart.sum(0)
     # B-S's ρ coefficient is used for the partial only; committed rows get ρ = 1 (their coefficient is unused)
     rho = torch.ones(S, BT, device=dev, dtype=torch.float32)
@@ -799,12 +815,15 @@ class _EnergyBlockTerms(torch.autograd.Function):
         del g
         dwcat = _mm_f32(x.t(), gr)
         dx = torch.empty_like(x)
+        # A loss on the block terms alone has no mixture contribution from any routing site.
+        active = getattr(dacc.untyped_storage(), "_kotodama_mixture_task", None) == torch._C._current_graph_task_id()
         acc = dacc.reshape(n * BT, D)
         for s in range(n):
             sl = slice(s * BT, (s + 1) * BT)
             z = _mm_f32(gr[sl], wb.t())
             z.addcmul_(coef[sl, None], x[sl], value=-1.0)
-            z += acc[sl]
+            if active:
+                z += acc[sl]
             dx[sl] = z
         return dx.view(ctx.committed_shape), dwcat.to(ctx.wdtype), None, None
 
