@@ -1,0 +1,4 @@
+# tsumugi-1b with numerics v2 (configs/base/numerics-v2.yaml): exact fp32 RoPE tables and an fp32 gradient norm.
+# The new-run recipe; tsumugi-1b itself is the lineage and keeps its numerics. Arms on this recipe compare against
+# a baseline trained on it, never against tsumugi-1b runs.
+extends: [tsumugi-1b.yaml, base/numerics-v2.yaml]

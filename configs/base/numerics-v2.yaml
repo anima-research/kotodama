@@ -1,0 +1,8 @@
+# Numerics v2: the precision fixes that change a run's numbers, for new runs only. A lineage keeps the numerics it
+# trained with by not extending this block.
+#   rope_table_exact: RoPE cos/sin computed in fp64 and kept exact in fp32 through the bf16 cast (rope_fp32 alone
+#                     leaves them bf16-rounded); recorded in every checkpoint, so loaders rebuild it
+#   clip_norm_fp32:   the gradient norm (logged and clipped to) taken in fp32 rather than in the bf16 gradients
+rope_fp32: true
+rope_table_exact: true
+clip_norm_fp32: true
