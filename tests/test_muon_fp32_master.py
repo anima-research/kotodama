@@ -122,3 +122,60 @@ def test_legacy_path_unchanged_bitwise():
     o2 = Muon([p2], lr=LR, weight_decay=WD, fp32_master=False)
     _steps(o1, [p1], grads); _steps(o2, [p2], grads)
     assert torch.equal(p1, p2)
+
+
+def _train(model, muon, adamw, n, seed):
+    torch.manual_seed(seed)
+    for _ in range(n):
+        ids = torch.randint(0, 256, (2, 16))
+        model(ids, labels=ids)["loss"].backward()
+        muon.step(); adamw.step(); muon.zero_grad(); adamw.zero_grad()
+
+
+def _matrices(muon):
+    return [p.detach().clone() for g in muon.param_groups for p in g["params"]]
+
+
+def test_flag_toggled_off_then_on_does_not_rewind_weights():
+    """fp32 masters on for 5 steps, off for 20, on again: the matrices stay where the off phase left them."""
+    model = _tiny()
+    on, adamw = build_hybrid_optimizer(model, muon_fp32_master=True)
+    _train(model, on, adamw, 5, seed=0)
+    at_5 = _matrices(on)
+    off, adamw = build_hybrid_optimizer(model, muon_fp32_master=False)
+    off.load_state_dict(copy.deepcopy(on.state_dict()))
+    _train(model, off, adamw, 20, seed=1)
+    at_25 = _matrices(off)
+    assert any(not torch.equal(a, b) for a, b in zip(at_5, at_25))
+    again, _ = build_hybrid_optimizer(model, muon_fp32_master=True)
+    again.load_state_dict(copy.deepcopy(off.state_dict()))
+    assert all(torch.equal(a, b) for a, b in zip(_matrices(again), at_25))
+    for p, s in again.state.items():
+        assert s["master"].dtype == torch.float32 and torch.equal(s["master"], p.detach().float())
+
+
+def test_legacy_state_carries_no_master():
+    model = _tiny()
+    on, adamw = build_hybrid_optimizer(model, muon_fp32_master=True)
+    _train(model, on, adamw, 2, seed=0)
+    off, _ = build_hybrid_optimizer(model, muon_fp32_master=False)
+    off.load_state_dict(copy.deepcopy(on.state_dict()))
+    sd = off.state_dict()
+    assert sd["fp32_master"] is False
+    assert all("master" not in s for s in sd["state"].values())
+
+
+@pytest.mark.parametrize("master_dtype,flag", [(torch.bfloat16, None), (torch.float32, False)])
+def test_untrusted_saved_master_is_rebuilt_from_params(master_dtype, flag):
+    """A bf16 master (carried by an older legacy run) or one in a state marked legacy is replaced by the weights."""
+    p = torch.nn.Parameter(torch.randn(8, 8))
+    opt = Muon([p], fp32_master=True)
+    stale = torch.zeros(8, 8, dtype=master_dtype)
+    sd = {"state": {0: {"momentum_buffer": torch.ones(8, 8), "master": stale}},
+          "param_groups": [{**opt.param_groups[0], "params": [0]}]}
+    if flag is not None:
+        sd["fp32_master"] = flag
+    before = p.detach().clone()
+    opt.load_state_dict(sd)
+    assert torch.equal(p, before)
+    assert torch.equal(opt.state[p]["master"], before)

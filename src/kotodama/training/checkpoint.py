@@ -184,6 +184,52 @@ class SIGTERMHandler:
         signal.signal(signal.SIGTERM, self._original_handler)
 
 
+def checkpoint_files(checkpoint_dir: Path) -> list[tuple[int, Path]]:
+    """Every ``step_<N>.pt`` and ``step_<N>.pt.zst`` in ``checkpoint_dir`` as (N, path), oldest first. When a step has
+    both files, the uncompressed one sorts last, so it is the one a resume takes."""
+    found: list[tuple[int, int, Path]] = []
+    if checkpoint_dir.exists():
+        for pattern in ("step_*.pt", "step_*.pt.zst"):
+            for ckpt in checkpoint_dir.glob(pattern):
+                name = ckpt.name.replace(".pt.zst", "").replace(".pt", "")
+                try:
+                    step = int(name.replace("step_", ""))
+                except ValueError:
+                    continue
+                found.append((step, 0 if ckpt.name.endswith(".zst") else 1, ckpt))
+    found.sort(key=lambda x: (x[0], x[1]))
+    return [(step, ckpt) for step, _, ckpt in found]
+
+
+def load_checkpoint_file(path: Path, device: torch.device | str, rank: int = 0) -> dict[str, Any]:
+    """``torch.load`` one checkpoint file on every rank, decompressing a ``.pt.zst`` first.
+
+    For a ``.pt.zst``, rank 0 alone decompresses it to ``<name>.pt.decomp`` beside it (tmp + rename), every rank loads
+    that file between two barriers, and rank 0 removes it only after every rank has loaded. (Every rank running
+    ``zstd -f`` into one shared path, or rank 0 removing it while another rank still has to open it, kills that rank
+    with a torn file or FileNotFoundError.) Every rank must call this for the same path."""
+    path = Path(path)
+    if not path.name.endswith(".pt.zst"):
+        return torch.load(path, map_location=device, weights_only=False)
+    if shutil.which("zstd") is None:
+        raise RuntimeError(f"Checkpoint {path} is zstd-compressed but zstd CLI not found")
+    decompressed = path.with_name(path.name.replace(".pt.zst", ".pt.decomp"))
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    if rank == 0:
+        tmp = decompressed.with_name(decompressed.name + ".tmp")
+        subprocess.run(["zstd", "-d", str(path), "-o", str(tmp), "-f"], check=True, capture_output=True)
+        tmp.rename(decompressed)
+    if distributed:
+        dist.barrier()
+    try:
+        return torch.load(decompressed, map_location=device, weights_only=False)
+    finally:
+        if distributed:
+            dist.barrier()
+        if rank == 0:
+            decompressed.unlink(missing_ok=True)
+
+
 class CheckpointManager:
     """
     Save and load training checkpoints.
@@ -272,18 +318,20 @@ class CheckpointManager:
         device: torch.device,
     ) -> Optional[dict[str, Any]]:
         """
-        Load the most recent checkpoint.  Returns the full state dict
-        (including ``step``, ``tokens_consumed``, ``data``) or None if
-        no checkpoint exists.
+        Load the most recent checkpoint, ``step_*.pt`` or ``step_*.pt.zst`` (:func:`load_checkpoint_file`).  Returns
+        the full state dict (including ``step``, ``tokens_consumed``, ``data``) or None if no checkpoint exists.
+
+        Only checkpoint_dir (durable storage) is searched, never an async manager's SHM directory: SHM is ephemeral
+        scratch, and checkpoints there may belong to other runs or be partially written.
         """
-        checkpoints = sorted(self.checkpoint_dir.glob("step_*.pt"))
+        checkpoints = checkpoint_files(self.checkpoint_dir)
         if not checkpoints:
             return None
 
-        latest = checkpoints[-1]
+        _, latest = checkpoints[-1]
         logger.info("Loading checkpoint: %s", latest)
 
-        state = torch.load(latest, map_location=device, weights_only=False)
+        state = load_checkpoint_file(latest, device, self.rank)
 
         # Unwrap DDP and torch.compile to get the base model
         raw_model = model.module if hasattr(model, "module") else model
@@ -499,88 +547,6 @@ class AsyncCheckpointManager(CheckpointManager):
             self._saved_checkpoints.append((step, path))
             self._rotate_old()
         return path
-
-    def load_latest(
-        self,
-        model: torch.nn.Module,
-        muon_opt: torch.optim.Optimizer,
-        adamw_opt: torch.optim.Optimizer,
-        device: torch.device,
-    ) -> Optional[dict[str, Any]]:
-        """Load the most recent checkpoint, handling .pt.zst compressed files.
-
-        Only searches checkpoint_dir (durable storage), NOT shm_dir.
-        SHM is ephemeral scratch — checkpoints there may belong to other
-        runs or be partially written.
-        """
-        candidates: list[tuple[int, Path]] = []
-        if self.checkpoint_dir.exists():
-            for pattern in ["step_*.pt", "step_*.pt.zst"]:
-                for ckpt in self.checkpoint_dir.glob(pattern):
-                    name = ckpt.name.replace(".pt.zst", "").replace(".pt", "")
-                    try:
-                        step = int(name.replace("step_", ""))
-                        candidates.append((step, ckpt))
-                    except ValueError:
-                        continue
-
-        if not candidates:
-            return None
-
-        candidates.sort(key=lambda x: x[0])
-        _, latest = candidates[-1]
-        logger.info("Loading checkpoint: %s", latest)
-
-        # Decompress .zst if needed
-        if latest.name.endswith(".pt.zst"):
-            if not self._check_zstd():
-                raise RuntimeError(
-                    f"Checkpoint {latest} is zstd-compressed but zstd CLI not found"
-                )
-            # Rank 0 alone decompresses (tmp + rename); every rank loads the
-            # same file between barriers; rank 0 removes it. (If every rank ran
-            # zstd -f into one shared path and unlinked it, a multi-rank resume
-            # from a compressed checkpoint would die on the first unlink.)
-            decompressed = latest.with_name(latest.name.replace(".pt.zst", ".pt.decomp"))
-            distributed = dist.is_initialized() and dist.get_world_size() > 1
-            if self.rank == 0:
-                tmp = decompressed.with_name(decompressed.name + ".tmp")
-                subprocess.run(
-                    ["zstd", "-d", str(latest), "-o", str(tmp), "-f"],
-                    check=True, capture_output=True,
-                )
-                tmp.rename(decompressed)
-            if distributed:
-                dist.barrier()
-            try:
-                state = torch.load(decompressed, map_location=device, weights_only=False)
-            finally:
-                if distributed:
-                    dist.barrier()
-                if self.rank == 0:
-                    decompressed.unlink(missing_ok=True)
-        else:
-            state = torch.load(latest, map_location=device, weights_only=False)
-
-        # Same unwrap/load logic as parent
-        raw_model = model.module if hasattr(model, "module") else model
-        if hasattr(raw_model, "_orig_mod"):
-            raw_model = raw_model._orig_mod
-
-        model_state = state["model"]
-        if any(k.startswith("_orig_mod.") for k in model_state):
-            model_state = {
-                k.replace("_orig_mod.", ""): v for k, v in model_state.items()
-            }
-        raw_model.load_state_dict(model_state)
-
-        muon_opt.load_state_dict(state["muon_optimizer"])
-        adamw_opt.load_state_dict(state["adamw_optimizer"])
-
-        step = state["step"]
-        tokens = state.get("tokens_consumed", 0)
-        logger.info("Resumed from step %d (%.2fB tokens)", step, tokens / 1e9)
-        return state
 
     # ── Background worker ────────────────────────────────────────────────
 

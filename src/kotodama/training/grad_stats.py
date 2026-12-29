@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import statistics
 from collections import deque
 from pathlib import Path
@@ -29,12 +30,13 @@ logger = logging.getLogger(__name__)
 
 
 def grad_sq_norm(params: Iterable[torch.nn.Parameter]) -> torch.Tensor:
-    """Sum of squared gradient entries over ``params`` (fp32, on device, no host sync)."""
+    """Sum of squared gradient entries over ``params`` (fp32, on device, no host sync). Each tensor's norm is
+    accumulated and returned in fp32 whatever the gradient dtype, so bf16 gradients lose no precision to the norm."""
     grads = [p.grad for p in params if p.grad is not None]
     if not grads:
         return torch.zeros(())
-    norms = torch._foreach_norm(grads, 2)
-    return torch.stack([n.float() for n in norms]).square().sum()
+    norms = torch._foreach_norm(grads, 2, dtype=torch.float32)
+    return torch.stack(norms).square().sum()
 
 
 def jumps(sq: list[float]) -> list[float]:
@@ -121,7 +123,9 @@ def summarize(rec: dict[str, Any]) -> dict[str, float]:
 
 class SpikeDetector:
     """``update(gn)`` → True when ``gn > factor × median(previous window)``, once ``min_history`` steps are in, and at
-    most ``max_captures`` times per run. Every value (spike or not) joins the window."""
+    most ``max_captures`` times per run. A non-finite ``gn`` (NaN or inf) is a spike whatever the history, within the
+    same ``max_captures``, and never joins the window, so the median stays finite. Every finite value (spike or not)
+    joins the window."""
 
     def __init__(self, factor: float, window: int = 200, min_history: int = 50, max_captures: int = 5) -> None:
         if factor <= 1.0:
@@ -134,6 +138,10 @@ class SpikeDetector:
         self.last_median = float("nan")
 
     def update(self, gn: float) -> bool:
+        if not math.isfinite(gn):
+            spike = self.captures < self.max_captures
+            self.captures += int(spike)
+            return spike
         spike = False
         if len(self.hist) >= self.min_history and self.captures < self.max_captures:
             self.last_median = statistics.median(self.hist)

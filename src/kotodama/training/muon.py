@@ -374,15 +374,22 @@ class Muon(Optimizer):
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict()
         state["ns_coefficients"] = self._ns_coefficients
+        state["fp32_master"] = self._fp32_master
         return state
 
     @torch.no_grad()
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Load a Muon state dict. The legacy (bf16) path drops any saved ``master``: it never updates one, so a
+        master it carried forward would go stale. The fp32-master path trusts a saved master only when it is fp32 and
+        the state does not come from a legacy run; otherwise it rebuilds the master from the current parameters."""
         state_dict = dict(state_dict)
         ns_coeff = state_dict.pop("ns_coefficients", None)
+        saved_fp32_master = state_dict.pop("fp32_master", None)
         if self._fp32_master:
-            self._load_fp32_state(state_dict)
+            self._load_fp32_state(state_dict, trust_master=saved_fp32_master is not False)
         else:
+            state_dict["state"] = {idx: {k: v for k, v in s.items() if k != "master"}
+                                   for idx, s in state_dict["state"].items()}
             super().load_state_dict(state_dict)
         if ns_coeff is not None:
             if self._ns_coefficients is not None and self._ns_coefficients != ns_coeff:
@@ -393,9 +400,12 @@ class Muon(Optimizer):
                 )
             self._ns_coefficients = ns_coeff
 
-    def _load_fp32_state(self, state_dict: dict[str, Any]) -> None:
+    def _load_fp32_state(self, state_dict: dict[str, Any], trust_master: bool = True) -> None:
         """Dtype-preserving load: torch's default casts float state to the param
-        dtype (bf16), which would silently re-break the master path on resume."""
+        dtype (bf16), which would silently re-break the master path on resume.
+
+        A saved master is used only when ``trust_master`` holds and it is fp32. Any other master (one a legacy run
+        carried forward, so it lags the weights) is replaced by the current parameters, upcast."""
         groups, saved_groups = self.param_groups, state_dict["param_groups"]
         if len(groups) != len(saved_groups) or any(
             len(g["params"]) != len(sg["params"]) for g, sg in zip(groups, saved_groups)
@@ -411,13 +421,16 @@ class Muon(Optimizer):
                 s = saved_state.get(idx, saved_state.get(str(idx)))
                 if not s:
                     continue
+                saved_master = s.get("master")
+                if saved_master is not None and not (trust_master and saved_master.dtype == torch.float32):
+                    saved_master = None
                 if is_dtensor(p):  # sharded fp32 params are their own masters
-                    if "master" in s:
-                        p.copy_(s["master"])
+                    if saved_master is not None:
+                        p.copy_(saved_master)
                     self.state[p] = {"momentum_buffer": s["momentum_buffer"].detach().to(dtype=torch.float32)}
                     continue
-                if "master" in s:
-                    master = s["master"].detach().to(device=p.device, dtype=torch.float32)
+                if saved_master is not None:
+                    master = saved_master.detach().to(device=p.device, dtype=torch.float32)
                 else:
                     legacy = True
                     master = p.detach().clone().to(torch.float32)
@@ -426,7 +439,7 @@ class Muon(Optimizer):
                 p.copy_(master.to(p.dtype))
         if legacy:
             logger.warning(
-                "Muon fp32_master: checkpoint had no fp32 masters (legacy bf16 state) — "
+                "Muon fp32_master: checkpoint had no usable fp32 masters (legacy bf16 state) — "
                 "masters initialized from the current params, momentum upcast."
             )
 
@@ -935,6 +948,10 @@ class HybridScheduler:
 
     Both optimizers follow the same schedule shape but with different base LRs. A group of the first optimizer
     that carries ``lr_mult`` gets that multiple of its base LR (an optimizer with per-group rates in that slot).
+
+    The multiplier is never negative. Past ``total_steps`` it holds its value at ``total_steps``. When the warmup
+    runs past the decay start, the warmup ramp runs to its end and the multiplier then steps down onto the decay
+    curve at that step's progress; the constructor logs a warning for that case.
     """
 
     def __init__(
@@ -961,6 +978,12 @@ class HybridScheduler:
         self.total_steps = total_steps
         self.decay_start_step = decay_start_step(total_steps, decay_start_pct)
         self.decay_type = decay_type
+        if warmup_steps > self.decay_start_step:
+            logger.warning(
+                "HybridScheduler: warmup (%d steps) runs past the decay start (step %d): the LR ramps until step %d, "
+                "then drops to the decay curve's value there (multiplier %.4f)",
+                warmup_steps, self.decay_start_step, warmup_steps, self.get_lr_multiplier(warmup_steps),
+            )
 
         # Store base LRs
         self.muon_base_lr = muon_opt.defaults["lr"]
@@ -975,17 +998,19 @@ class HybridScheduler:
             return 1.0
         else:
             # Decay to zero
+            # Decay to zero; past total_steps the progress stays at 1.
             decay_steps = self.total_steps - self.decay_start_step
-            progress = (step - self.decay_start_step) / max(decay_steps, 1)
+            progress = min((step - self.decay_start_step) / max(decay_steps, 1), 1.0)
 
             if self.decay_type == "sqrt":
-                return 1.0 - progress ** 0.5
+                mult = 1.0 - progress ** 0.5
             elif self.decay_type == "linear":
-                return 1.0 - progress
+                mult = 1.0 - progress
             elif self.decay_type == "cosine":
-                return 0.5 * (1 + torch.cos(torch.tensor(progress * 3.14159)).item())
+                mult = 0.5 * (1 + torch.cos(torch.tensor(progress * 3.14159)).item())
             else:
                 raise ValueError(f"Unknown decay type: {self.decay_type}")
+            return max(mult, 0.0)
 
     def step(self, step: int) -> None:
         mult = self.get_lr_multiplier(step)
@@ -1024,7 +1049,7 @@ class StrandDeltaMuon(Optimizer):
     raises them to full size within each strand's step.
 
     The scale is Muon's max(1, √(rows / cols)) of one strand's matrix in both modes. Parameters keep an fp32 master and
-    fp32 momentum.
+    fp32 momentum, and ``load_state_dict`` keeps both fp32 (torch's default load casts them to the parameter dtype).
     """
 
     def __init__(self, params: Any, lr: float = 0.02, momentum: float = 0.95, nesterov: bool = True,
@@ -1071,6 +1096,30 @@ class StrandDeltaMuon(Optimizer):
         r = min(u.shape[1], u.shape[2])
         norms = o.flatten(1).norm(dim=1)[:, None, None]
         return torch.where(norms > 1e-12, o * (r ** 0.5 / norms.clamp_min(1e-12)), torch.zeros_like(o))
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Dtype-preserving load: masters and momentum stay fp32, and each parameter is set from its master. A state
+        without a master takes the current parameter, upcast."""
+        groups, saved_groups = self.param_groups, state_dict["param_groups"]
+        if len(groups) != len(saved_groups) or any(
+            len(g["params"]) != len(sg["params"]) for g, sg in zip(groups, saved_groups)
+        ):
+            raise ValueError("loaded StrandDeltaMuon state dict has a different parameter layout")
+        saved_state = state_dict["state"]
+        for group, saved_group in zip(groups, saved_groups):
+            for k, v in saved_group.items():
+                if k != "params":
+                    group[k] = v
+            for p, idx in zip(group["params"], saved_group["params"]):
+                s = saved_state.get(idx, saved_state.get(str(idx)))
+                if not s:
+                    continue
+                master = (s["master"].detach().to(device=p.device, dtype=torch.float32) if "master" in s
+                          else p.detach().clone().float())
+                buf = s["momentum_buffer"].detach().to(device=p.device, dtype=torch.float32)
+                self.state[p] = {"momentum_buffer": buf, "master": master}
+                p.copy_(master.to(p.dtype))
 
     @torch.no_grad()
     def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:

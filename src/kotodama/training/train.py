@@ -69,6 +69,7 @@ from kotodama.training.checkpoint import (
     SIGTERMHandler,
     ShardedCheckpointManager,
     TokenThresholds,
+    load_checkpoint_file,
     parse_save_schedule,
     parse_token_count,
     save_weights_only,
@@ -168,6 +169,69 @@ def data_parallel_rank(rank: int, dp_group: Any) -> int:
     if dp_group is not None:
         return dist.get_rank(dp_group)
     return rank
+
+
+@torch.no_grad()
+def fold_attn_res_gains_after_load(model: KotodamaModel, optimizers: list[torch.optim.Optimizer]) -> int:
+    """``model.fold_attn_res_gains()`` on a model whose optimizers already hold fp32 masters (a full resume).
+
+    The fold edits the queries and gains in place. Each optimizer master of a parameter the fold changed is set to
+    the folded value, so the next step continues from the fold instead of writing the unfolded master back. Masters of
+    the other parameters are left as they are. Returns how many sites had a gain != 1."""
+    changed = [t for query, norm in model._attn_res_query_norm_pairs() if not bool((norm.weight == 1).all())
+               for t in (query, norm.weight)]
+    folded = model.fold_attn_res_gains()
+    if changed:
+        ids = {id(t) for t in changed}
+        for opt in optimizers:
+            for group in opt.param_groups:
+                for param in group["params"]:
+                    st = opt.state.get(param)
+                    if id(param) in ids and st and "master" in st:
+                        st["master"].copy_(param.detach())
+    return folded
+
+
+@torch.no_grad()
+def held_out_loss(model: torch.nn.Module, batches: Iterator[Any], max_batches: int, device: torch.device,
+                  flex_mask_builder: Optional["_FlexBlockMaskBuilder"] = None,
+                  group: Optional[Any] = None) -> Optional[tuple[float, int]]:
+    """Mean loss over up to ``max_batches`` held-out batches per rank, averaged over every batch of every rank in
+    ``group`` (an all-reduced sum and count), so every rank returns the same global value with the global batch count.
+    None when no rank had a batch. The forward takes the FlexAttention block mask the training forward takes. Every
+    rank in ``group`` must call this."""
+    totals = torch.zeros(2, dtype=torch.float64, device=device)  # (sum of batch losses, batch count)
+    for _ in range(max_batches):
+        try:
+            batch = next(batches)
+        except StopIteration:
+            break
+        if isinstance(batch, dict):
+            input_ids = batch["input_ids"].to(device)
+            cu_sq = batch.get("cu_seqlens", None)
+            if cu_sq is not None:
+                cu_sq = cu_sq.to(device)
+            ms = batch.get("max_seqlen", None)
+            pos = batch.get("position_ids", None)
+            if pos is not None:
+                pos = pos.to(device)
+        else:
+            input_ids = batch.to(device)
+            cu_sq = ms = pos = None
+        block_mask = flex_mask_builder.build(pos) if flex_mask_builder is not None and pos is not None else None
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output = model(
+                input_ids, labels=input_ids,
+                cu_seqlens=cu_sq, max_seqlen=ms, position_ids=pos, block_mask=block_mask,
+            )
+        totals[0] += output["loss"].detach().to(torch.float64)
+        totals[1] += 1
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1:
+        dist.all_reduce(totals, group=group)
+    total, count = totals.tolist()
+    if count == 0:
+        return None
+    return total / count, int(count)
 
 
 class GcTimer:
@@ -701,20 +765,8 @@ def train(args: argparse.Namespace) -> None:
         resume_path = Path(args.resume_weights)
         if is_main:
             logger.info("Loading weights for CPT: %s", resume_path)
-        load_path = resume_path
-        if resume_path.name.endswith(".pt.zst"):
-            import subprocess as _sp
-            load_path = resume_path.with_name(resume_path.name.replace(".pt.zst", ".pt"))
-            if is_main:
-                _sp.run(["zstd", "-d", str(resume_path), "-o", str(load_path), "-f"],
-                        check=True, capture_output=True)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
-
-        weight_state = torch.load(load_path, map_location=device, weights_only=False)
-
-        if resume_path.name.endswith(".pt.zst") and is_main:
-            load_path.unlink(missing_ok=True)
+        # A .pt.zst is decompressed once and its temp file removed only after every rank has loaded it.
+        weight_state = load_checkpoint_file(resume_path, device, rank)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
 
@@ -731,20 +783,8 @@ def train(args: argparse.Namespace) -> None:
         resume_path = Path(args.resume_warm)
         if is_main:
             logger.info("Warm resume (model weights only; fresh optimizer): %s", resume_path)
-        load_path = resume_path
-        if resume_path.name.endswith(".pt.zst"):
-            import subprocess as _sp
-            load_path = resume_path.with_name(resume_path.name.replace(".pt.zst", ".pt"))
-            if is_main:
-                _sp.run(["zstd", "-d", str(resume_path), "-o", str(load_path), "-f"],
-                        check=True, capture_output=True)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
-
-        ckpt = torch.load(load_path, map_location=device, weights_only=False)
-
-        if resume_path.name.endswith(".pt.zst") and is_main:
-            load_path.unlink(missing_ok=True)
+        # A .pt.zst is decompressed once and its temp file removed only after every rank has loaded it.
+        ckpt = load_checkpoint_file(resume_path, device, rank)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
 
@@ -773,23 +813,10 @@ def train(args: argparse.Namespace) -> None:
         if is_main:
             logger.info("Loading NCA checkpoint: %s", args.resume_nca)
         nca_path = Path(args.resume_nca)
-        load_path = nca_path
-        if nca_path.name.endswith(".pt.zst"):
-            import subprocess as _sp
-            load_path = nca_path.with_name(nca_path.name.replace(".pt.zst", ".pt"))
-            if is_main:
-                _sp.run(["zstd", "-d", str(nca_path), "-o", str(load_path), "-f"],
-                        check=True, capture_output=True)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
-
-        nca_state = torch.load(load_path, map_location=device, weights_only=False)
-
-        # Every rank must finish loading before rank 0 removes the temp file.
+        # A .pt.zst is decompressed once and its temp file removed only after every rank has loaded it.
+        nca_state = load_checkpoint_file(nca_path, device, rank)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
-        if nca_path.name.endswith(".pt.zst") and is_main:
-            load_path.unlink(missing_ok=True)
 
         nca_model_state = nca_state.get("model", nca_state)
 
@@ -1238,7 +1265,8 @@ def train(args: argparse.Namespace) -> None:
     tokens_consumed = 0
     ckpt_state = ckpt_mgr.load_latest(model, muon_opt, adamw_opt, device)
     if ckpt_state is not None and config.attn_res and config.attn_res_gain == "folded":
-        raw_model.fold_attn_res_gains()  # a folded run's own checkpoint: a no-op (its gains are already 1)
+        # A folded run's own checkpoint: a no-op (its gains are already 1).
+        fold_attn_res_gains_after_load(raw_model, [muon_opt, adamw_opt])
     if ckpt_state is not None:
         start_step = ckpt_state["step"] + 1
         tokens_consumed = ckpt_state.get("tokens_consumed", 0)
@@ -1399,44 +1427,20 @@ def train(args: argparse.Namespace) -> None:
         )
 
     # -- Eval helper -----------------------------------------------------------
-    @torch.no_grad()
+    # Every rank calls it (the loss is all-reduced over the data-parallel group).
     def run_eval(step: int) -> Optional[float]:
         if eval_iter_fn is None or eval_every <= 0:
             return None
         model.eval()
-        eval_it = eval_iter_fn()
-        total_loss = 0.0
-        count = 0
-        for _ in range(eval_batches):
-            try:
-                batch = next(eval_it)
-            except StopIteration:
-                break
-            if isinstance(batch, dict):
-                input_ids = batch["input_ids"].to(device)
-                cu_sq = batch.get("cu_seqlens", None)
-                if cu_sq is not None:
-                    cu_sq = cu_sq.to(device)
-                ms = batch.get("max_seqlen", None)
-                pos = batch.get("position_ids", None)
-                if pos is not None:
-                    pos = pos.to(device)
-            else:
-                input_ids = batch.to(device)
-                cu_sq = ms = pos = None
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                output = model(
-                    input_ids, labels=input_ids,
-                    cu_seqlens=cu_sq, max_seqlen=ms, position_ids=pos,
-                )
-            total_loss += output["loss"].item()
-            count += 1
-        model.train()
-        if count == 0:
+        try:
+            result = held_out_loss(model, eval_iter_fn(), eval_batches, device, flex_mask_builder, dp_group)
+        finally:
+            model.train()
+        if result is None:
             return None
-        avg = total_loss / count
+        avg, count = result
         if is_main:
-            logger.info("  eval: loss=%.4f ppl=%.2f (%d batches)", avg, math.exp(min(avg, 20)), count)
+            logger.info("  eval: loss=%.4f ppl=%.2f (%d batches over all ranks)", avg, math.exp(min(avg, 20)), count)
             if wb is not None:
                 wb.log_custom(step, {"eval/loss": avg, "eval/perplexity": math.exp(min(avg, 20))})
             hm_log(step, **{"eval/loss": avg, "eval/perplexity": math.exp(min(avg, 20))})
