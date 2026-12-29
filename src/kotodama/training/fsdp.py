@@ -25,6 +25,7 @@ from typing import Any, Optional
 
 import torch
 import torch.nn as nn
+from torch.nn.utils import parametrize
 
 logger = logging.getLogger(__name__)
 
@@ -366,9 +367,14 @@ class MonitorReplica:
     def __init__(self, model: nn.Module, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:
         raw = getattr(model, "_orig_mod", model)
         self.source = raw
-        with torch.device(device):
-            replica = type(raw)(raw.config, init_weights=False)  # type: ignore[call-arg]
-        self.model = replica.to(dtype=dtype)
+        # The model's own class: unit-norm routing queries make the root a torch parametrize subclass, whose
+        # injected properties a fresh instance would meet before its parametrizations exist.
+        cls = type(raw).__bases__[0] if parametrize.is_parametrized(raw) else type(raw)
+        # Built on CPU, then moved: the model's init draws from CPU generators (energy routing, unit-norm routing
+        # queries), which a CUDA device context refuses.
+        with torch.device("cpu"):
+            replica = cls(raw.config, init_weights=False)  # type: ignore[call-arg]
+        self.model = replica.to(device=device, dtype=dtype)
         src_names = [n for n, _ in raw.named_parameters()]
         dst_names = [n for n, _ in self.model.named_parameters()]
         if src_names != dst_names:

@@ -1015,6 +1015,36 @@ def test_monitor_replica_matches_the_unsharded_model(tmp_path):
     _spawn(_monitor_replica_worker, 2, tmp_path)
 
 
+def test_monitor_replica_builds_off_the_target_device(monkeypatch):
+    """The replica's init draws from CPU generators (energy routing's U, unit-norm routing queries), which CUDA refuses
+    on a CUDA device. On CPU, torch.randn is made to refuse a generator on another device than the default one, as
+    CUDA does, and the replica is built for 'meta': it must build off that device and then move there."""
+    import dataclasses
+
+    from kotodama.training.fsdp import MonitorReplica
+
+    torch.manual_seed(0)
+    source = KotodamaModel(dataclasses.replace(_cfg(query_norm=True), attn_res_energy_steps=2))
+    randn = torch.randn
+
+    def strict_randn(*args, generator=None, **kwargs):
+        default = torch.get_default_device()
+        if generator is not None and "device" not in kwargs and generator.device.type != default.type:
+            raise RuntimeError(f"Expected a '{default.type}' device type for generator but found "
+                               f"'{generator.device.type}'")
+        return randn(*args, generator=generator, **kwargs)
+
+    monkeypatch.setattr(torch, "randn", strict_randn)
+    on_meta = MonitorReplica(source, torch.device("meta"), dtype=torch.float32)
+    assert all(p.device.type == "meta" for p in on_meta.model.parameters())
+    on_cpu = MonitorReplica(source, torch.device("cpu"), dtype=torch.float32)
+    on_cpu.refresh()
+    for (name, p), q in zip(source.named_parameters(), on_cpu.model.parameters()):
+        assert torch.equal(p.detach(), q.detach()), name
+    for (name, b), (_, c) in zip(source.named_buffers(), on_cpu.model.named_buffers()):
+        assert torch.equal(b, c), name
+
+
 def test_sharded_manager_refuses_unsharded_checkpoints(tmp_path):
     from kotodama.training.checkpoint import ShardedCheckpointManager
 
