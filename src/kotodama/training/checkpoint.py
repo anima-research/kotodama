@@ -823,7 +823,7 @@ class ShardedCheckpointManager(CheckpointManager):
         t0 = time.time()
         if self.writer:
             raw = _unwrap(model)
-            msd, osd = get_state_dict(raw, [muon_opt, adamw_opt])
+            msd, osd = get_state_dict(raw, _stateful(muon_opt, adamw_opt))
             dcp.save({"model": msd, "optim": osd}, checkpoint_id=str(tmp), process_group=self.group)
         if self.leader:
             meta: dict[str, Any] = {
@@ -893,10 +893,11 @@ class ShardedCheckpointManager(CheckpointManager):
             return None
         logger.info("Loading sharded checkpoint: %s", latest)
         raw = _unwrap(model)
-        msd, osd = get_state_dict(raw, [muon_opt, adamw_opt])
+        optimizers = _stateful(muon_opt, adamw_opt)
+        msd, osd = get_state_dict(raw, optimizers)
         state = {"model": msd, "optim": osd}
         dcp.load(state, checkpoint_id=str(latest), process_group=self.group)
-        set_state_dict(raw, [muon_opt, adamw_opt], model_state_dict=state["model"], optim_state_dict=state["optim"])
+        set_state_dict(raw, optimizers, model_state_dict=state["model"], optim_state_dict=state["optim"])
         meta = torch.load(latest / self.META, map_location="cpu", weights_only=False)
         ns = meta.get("ns_coefficients")
         if ns is not None and getattr(muon_opt, "_ns_coefficients", ns) != ns:
@@ -921,6 +922,12 @@ class ShardedCheckpointManager(CheckpointManager):
                 shutil.rmtree(old)
             except OSError as e:
                 logger.warning("Failed to remove %s: %s", old, e)
+
+
+def _stateful(*optimizers: Any) -> list[torch.optim.Optimizer]:
+    """The optimizers a sharded checkpoint holds: the ``torch.optim.Optimizer`` ones. The ``--adamw_only`` Muon
+    stand-in is not one and has no state, so it is left out."""
+    return [o for o in optimizers if isinstance(o, torch.optim.Optimizer)]
 
 
 def _unwrap(model: torch.nn.Module) -> torch.nn.Module:

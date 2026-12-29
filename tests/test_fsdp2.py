@@ -715,6 +715,45 @@ def test_sharded_checkpoint_saves_a_step_again(tmp_path):
     assert sorted(d.name for d in ckpt.iterdir()) == ["step_00000002.dcp"]
 
 
+def _adamw_only_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: str, phase: str) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.checkpoint import ShardedCheckpointManager
+    from kotodama.training.muon import MasterAdamW
+    from kotodama.training.train import _NoOpOptimizer
+
+    _init(rank, world, init_file)
+    model = _sharded(_reference(), init_device_mesh("cpu", (world,)))
+    adamw = MasterAdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+    muon = _NoOpOptimizer()  # what --adamw_only passes in Muon's place
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
+    if phase == "save":
+        _train_steps(model, muon, adamw, sched, rank, 0, 3)
+        mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
+        _train_steps(model, muon, adamw, sched, rank, 3, 2)
+        final = full_model_state_dict(model)
+        if rank == 0:
+            torch.save(final, Path(out_dir) / "final.pt")
+    else:
+        assert mgr.load_latest(model, muon, adamw, torch.device("cpu"))["step"] == 2
+        _train_steps(model, muon, adamw, sched, rank, 3, 2)
+        final = full_model_state_dict(model)
+        if rank == 0:
+            for k, v in torch.load(Path(out_dir) / "final.pt").items():
+                assert torch.equal(final[k], v), k
+    dist.destroy_process_group()
+
+
+def test_sharded_checkpoint_adamw_only(tmp_path):
+    """--adamw_only (one MasterAdamW, a stateless stand-in for Muon) saves and resumes bitwise."""
+    ckpt, out = tmp_path / "ckpt", tmp_path / "out"
+    for d in (out, tmp_path / "a", tmp_path / "b"):
+        d.mkdir()
+    _spawn(_adamw_only_worker, 2, tmp_path / "a", str(ckpt), str(out), "save")
+    _spawn(_adamw_only_worker, 2, tmp_path / "b", str(ckpt), str(out), "resume")
+
+
 def _node_local_worker(rank: int, world: int, init_file: str, base: str, out_dir: str, phase: str) -> None:
     from kotodama.training.checkpoint import ShardedCheckpointManager
     from kotodama.training.fsdp import build_mesh
