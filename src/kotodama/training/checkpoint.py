@@ -36,7 +36,8 @@ import torch
 import torch.distributed as dist
 
 from kotodama.ckpt import (
-    RECORDED_NUMERICS_FIELDS, checked_model_record, match_routing, recorded_numerics, recorded_routing,
+    RECORDED_NUMERICS_FIELDS, ROUTING_EPS_FIELD, checked_model_record, match_routing, recorded_numerics,
+    recorded_routing,
 )
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
 from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
@@ -233,13 +234,17 @@ def restore_rank_rng(record: Any, device: torch.device, *, reset: bool = False) 
 
 def model_record(config: Any) -> dict[str, Any]:
     """Settings a preset cannot supply include routing geometry, the active pluggable modules and numerical
-    switches that are on (``RECORDED_NUMERICS_FIELDS``). Empty for a plain model with default numerics. Loaders
-    (``eval.model_loader``, the server) apply it before building the model."""
+    switches (``RECORDED_NUMERICS_FIELDS``). The epsilon bit describes compiled Triton AttnRes routing.
+    Eager Triton and the functional decode engine have their own arithmetic. A plain model with default
+    numerics has an empty record. Loaders apply the record before building the model."""
     if config is None:
         return {}
     out = {f: getattr(config, f) for f in EXTERNAL_MODULE_FIELDS if getattr(config, f, None) is not None}
     if getattr(config, "attn_res", False):
+        from kotodama.model.llama import routing_eps_compat
+
         out.update(recorded_routing(vars(config)))
+        out[ROUTING_EPS_FIELD] = routing_eps_compat(config)
     out.update({f: True for f in RECORDED_NUMERICS_FIELDS if getattr(config, f, False)})
     return out
 
@@ -249,7 +254,8 @@ def _add_model_record(payload: dict[str, Any], raw_model: torch.nn.Module) -> di
     rec = model_record(config)
     # Full saves distinguish a known default policy from files without numerical settings.
     if "scheduler" in payload:
-        rec.update({k: bool(getattr(config, k)) for k in RECORDED_NUMERICS_FIELDS if hasattr(config, k)})
+        rec.update({k: bool(getattr(config, k)) for k in RECORDED_NUMERICS_FIELDS
+                    if k != ROUTING_EPS_FIELD and hasattr(config, k)})
     if rec:
         payload["model_record"] = rec
     return payload
@@ -262,7 +268,9 @@ def check_weight_routing(raw_model: torch.nn.Module, state: dict[str, Any]) -> d
         config = getattr(raw_model, "config", None)
         if config is None:
             raise ValueError("AttnRes model_record requires a model config")
-        match_routing(record, vars(config))
+        from kotodama.model.llama import routing_eps_compat
+
+        match_routing(record, {**vars(config), ROUTING_EPS_FIELD: routing_eps_compat(config)})
     return record
 
 
@@ -274,7 +282,8 @@ def _check_resume_record(raw_model: torch.nn.Module, saved: dict[str, Any], *, s
         if any(k in rec for k in RECORDED_NUMERICS_FIELDS):
             recorded = recorded_numerics(rec)
             current = recorded_numerics(model_record(getattr(raw_model, "config", None)))
-            mismatch = [k for k in RECORDED_NUMERICS_FIELDS if current.get(k, False) != recorded.get(k, False)]
+            mismatch = [k for k in RECORDED_NUMERICS_FIELDS if (k != ROUTING_EPS_FIELD or k in rec)
+                        and current.get(k, False) != recorded.get(k, False)]
             if mismatch:
                 error = (f"Full resume needs matching numerical settings for {', '.join(mismatch)}. "
                          f"Checkpoint {recorded}, model {current}")

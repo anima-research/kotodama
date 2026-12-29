@@ -285,6 +285,7 @@ def phase_1_batched_attention_triton_op(
     pseudo_queries: torch.Tensor,
     eps: float,
     num_active: int | None = None,
+    eps_fp64_compat: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if num_active is None:
         num_active = block_representations.shape[0]
@@ -294,7 +295,7 @@ def phase_1_batched_attention_triton_op(
             pseudo_queries,
             eps,
             num_active,
-            EPS_FP64_COMPAT,  # an op input, so a compiled graph (and its cache key) carries the choice
+            EPS_FP64_COMPAT if eps_fp64_compat is None else eps_fp64_compat,
         )
     )
     return softmax_outputs, lses
@@ -683,9 +684,11 @@ def phase_1_route_chained(
     pseudo_queries: torch.Tensor,
     eps: float,
     link: torch.Tensor,
+    eps_fp64_compat: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`phase_1_batched_attention_triton_op` over the whole stack (num_active = S) whose stack gradient flows through
     the link chain (_Phase1RouteChained). Pass the stack itself as `link` for the first route on a stack and the
     returned link afterwards. Returns (softmax_outputs, lses, link)."""
     return _Phase1RouteChained.apply(
-        block_representations, pseudo_queries, link, eps, block_representations.shape[0], EPS_FP64_COMPAT)
+        block_representations, pseudo_queries, link, eps, block_representations.shape[0],
+        EPS_FP64_COMPAT if eps_fp64_compat is None else eps_fp64_compat)

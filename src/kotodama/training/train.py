@@ -665,6 +665,8 @@ def build_model_config(args: argparse.Namespace) -> KotodamaModelConfig:
             opts = getattr(args, f"{kind}_module_options", "")
             model_kwargs[f"{kind}_module_options"] = json.loads(opts) if opts else None
     model_kwargs["attn_res"] = args.attn_res
+    if args.attn_res:
+        model_kwargs["attnres_eps_fp64_compat"] = _routing_eps_choice(args)
     model_kwargs["attn_res_n_blocks"] = args.attn_res_n_blocks
     model_kwargs["attn_res_freeze_unused"] = getattr(args, "attn_res_freeze_unused", True)
     model_kwargs["attn_res_energy_steps"] = getattr(args, "attn_res_energy_steps", 0)
@@ -1147,7 +1149,7 @@ def train(args: argparse.Namespace) -> None:
     # Under TP, all ranks in a TP group must see the same data.
     # Partition by dp_rank so TP peers share batches.
     dp_rank = data_parallel_rank(rank, dp_group)
-    if apply_attnres_eps_compat(args) and is_main:
+    if config.attnres_eps_fp64_compat and is_main:
         logger.info("AttnRes eps fp64 compat ON: forward routing runs in fp64 under torch.compile (pre-constexpr numerics)")
     if apply_attnres_stack_grad_chain(args) and is_main:
         logger.info("AttnRes stack-gradient chain ON: routes sharing a committed stack sum its gradient in-kernel")
@@ -2639,18 +2641,21 @@ def training_data_seed(args: argparse.Namespace) -> int:
     return int(args.seed if ds is None else ds)
 
 
+def _routing_eps_choice(args: argparse.Namespace | None = None) -> bool:
+    choice = getattr(args, "attnres_eps_fp64_compat", None)
+    return os.environ.get("KOTODAMA_ATTNRES_EPS_FP64_COMPAT") == "1" if choice is None else bool(choice)
+
+
 def apply_attnres_eps_compat(args: argparse.Namespace) -> bool:
     """``--attnres_eps_fp64_compat``: the AttnRes forward kernels add the runtime eps, which inductor types as fp64
     inside a compiled graph (rms / logits / softmax in fp64), instead of the constexpr one (fp32 under any launcher).
-    For continuing a lineage trained before the constexpr existed. Also enabled by
-    KOTODAMA_ATTNRES_EPS_FP64_COMPAT=1. Returns whether compat is on."""
+    KOTODAMA_ATTNRES_EPS_FP64_COMPAT=1 supplies the default when neither the config nor the command line
+    states a choice. Returns whether compat is on."""
     from kotodama.model.flash_attn_res.ops import phase_1 as p1ops
     from kotodama.model.flash_attn_res.ops import phase_2 as p2ops
 
-    if getattr(args, "attnres_eps_fp64_compat", False):
-        p1ops.EPS_FP64_COMPAT = True
-        p2ops.EPS_FP64_COMPAT = True
-    return bool(p1ops.EPS_FP64_COMPAT and p2ops.EPS_FP64_COMPAT)
+    p1ops.EPS_FP64_COMPAT = p2ops.EPS_FP64_COMPAT = _routing_eps_choice(args)
+    return p1ops.EPS_FP64_COMPAT
 
 
 def apply_attnres_stack_grad_chain(args: argparse.Namespace) -> bool:
@@ -3377,7 +3382,7 @@ def parse_args() -> argparse.Namespace:
              "and boundary).",
     )
     p.add_argument(
-        "--attnres_eps_fp64_compat", action="store_true",
+        "--attnres_eps_fp64_compat", action="store_true", default=_routing_eps_choice(),
         help="AttnRes forward kernels use the runtime eps (fp64 inside a compiled graph) instead of the constexpr "
              "(fp32): reproduces the routing numerics of runs trained before the constexpr existed.",
     )

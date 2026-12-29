@@ -23,6 +23,7 @@ def phase_2_online_softmax_merge_triton_op(
     interblock_normalized_output: torch.Tensor,
     interblock_lse: torch.Tensor,
     eps: float,
+    eps_fp64_compat: bool | None = None,
 ) -> torch.Tensor:
     merged_output, _phase2_intrablock_logit, _intrablock_inverse_rms_norm = (
         _phase_2_online_softmax_merge_forward_with_aux_triton_op(
@@ -31,7 +32,7 @@ def phase_2_online_softmax_merge_triton_op(
             interblock_normalized_output,
             interblock_lse,
             eps,
-            EPS_FP64_COMPAT,  # an op input, so a compiled graph (and its cache key) carries the choice
+            EPS_FP64_COMPAT if eps_fp64_compat is None else eps_fp64_compat,
         )
     )
     return merged_output

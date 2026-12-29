@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from kotodama.model.llama import apply_rope, refuse_external_modules
+from kotodama.model.llama import apply_rope, refuse_external_modules, routing_eps_compat
 
 
 # ── the uncached walker (convention of record) ─────────────────────────────────
@@ -746,7 +746,6 @@ def capture_identity(model) -> dict:
     (``adapter_identity``, set by the server's load): the adapter changes the
     weights, so its captures are a lane of their own, not the base model's."""
     import hashlib
-    import os
     from pathlib import Path
 
     here = Path(__file__)
@@ -763,7 +762,8 @@ def capture_identity(model) -> dict:
         attn_res_boundaries=list(getattr(cfg, "attn_res_boundaries", None) or []),
         loop=[cfg.loop_start, cfg.loop_len, cfg.loop_times],
         rope_fp32=bool(getattr(cfg, "rope_fp32", False)),
-        attnres_eps_fp64_compat=os.environ.get("KOTODAMA_ATTNRES_EPS_FP64_COMPAT", "0") == "1",
+        rope_table_exact=bool(getattr(cfg, "rope_table_exact", False)),
+        attnres_eps_fp64_compat=routing_eps_compat(cfg),
     )
     adapter = getattr(model, "adapter_identity", None)
     if adapter is not None:  # absent for a base model, whose lane id is unchanged

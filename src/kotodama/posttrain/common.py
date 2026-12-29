@@ -5,10 +5,9 @@ Numerics follow pretraining: the model is bf16 with fp32 masters held by the opt
 ``MasterAdamW``) under bf16 autocast. An fp32 model under autocast computes the same forward at twice the weight
 memory, so the masters live in the optimizers instead.
 
-AttnRes routing runs in fp32, which is what the serving decode engine computes, so a post-trained model is trained
-on the numerics it is served with. ``--attnres_eps_fp64_compat`` restores the fp64 routing some lineages pretrained
-with; it takes effect only inside a compiled graph (inductor types the runtime eps fp64; eager Triton launches are
-fp32), so it needs ``--compile``.
+A model inherits the recorded compiled AttnRes epsilon policy. For an unrecorded model,
+``--attnres_eps_fp64_compat`` selects a runtime epsilon that Inductor types as fp64 in a compiled graph.
+Eager Triton launches use fp32. The serving decode engine has its own functional route.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from kotodama import presets
-from kotodama.model.llama import KotodamaModel
+from kotodama.model.llama import KotodamaModel, routing_eps_compat
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +58,9 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
                    help="comma list; default = presets.DEFAULT_BOUNDARIES[model_size]")
     g.add_argument("--no_attn_res", action="store_true", help="plain residual stack (non-AttnRes checkpoints)")
     g.add_argument("--rope_fp32", action=argparse.BooleanOptionalAction, default=True)
-    g.add_argument("--attnres_eps_fp64_compat", action=argparse.BooleanOptionalAction, default=False,
-                   help="fp64 AttnRes routing (a pretraining lineage's compiled numerics; needs --compile). Off = the "
-                        "fp32 routing the serving engine computes")
+    g.add_argument("--attnres_eps_fp64_compat", action=argparse.BooleanOptionalAction, default=None,
+                   help="Runtime epsilon for compiled AttnRes routing. Inherit the checkpoint mode when unspecified. "
+                        "An explicit choice must agree with a recorded mode.")
     g.add_argument("--attn_impl", default="auto", choices=["auto", "fa2", "fa4", "flex", "sdpa"])
     g.add_argument("--use_liger", action=argparse.BooleanOptionalAction, default=True,
                    help="Liger kernels incl. the fused linear+CE loss (no [B,S,V] logits in SFT)")
@@ -113,12 +112,13 @@ def boundaries(args: argparse.Namespace) -> Optional[list[int]]:
 def load_policy(args: argparse.Namespace, checkpoint: Optional[str] = None) -> KotodamaModel:
     """The model in train mode on ``args.device`` (bf16 on CUDA, fp32 on CPU), routing numerics applied."""
     from kotodama.eval.model_loader import load_model
-    from kotodama.training.train import apply_attnres_eps_compat
 
-    if apply_attnres_eps_compat(args):
-        logger.info("AttnRes routing: fp64 eps compat ON (takes effect in a compiled forward only)")
-    bnd = boundaries(args)
-    attn_cfg = {"attn_res": False} if bnd is None else {"attn_res": True, "attn_res_boundaries": bnd}
+    eps = args.attnres_eps_fp64_compat
+    attn_cfg: dict[str, Any] = {"attn_res": not args.no_attn_res}
+    if not args.no_attn_res and args.attn_res_boundaries:
+        attn_cfg["attn_res_boundaries"] = boundaries(args)
+    if eps is not None and not args.no_attn_res:
+        attn_cfg["attnres_eps_fp64_compat"] = eps
     on_cuda = str(args.device).startswith("cuda")
     model = load_model(
         checkpoint or args.checkpoint, config_section=args.model_size, attn_res_config=attn_cfg,
@@ -126,6 +126,10 @@ def load_policy(args: argparse.Namespace, checkpoint: Optional[str] = None) -> K
         overrides={"rope_fp32": bool(args.rope_fp32), "attn_impl": args.attn_impl,
                    "use_liger": bool(args.use_liger and on_cuda),
                    "activation_checkpointing": bool(args.activation_checkpointing)})
+    if model.config.attn_res and model.config.attn_res_boundaries is None:
+        raise ValueError("No recorded or preset AttnRes boundaries. Supply --attn_res_boundaries or --no_attn_res.")
+    if model.config.attn_res and routing_eps_compat(model.config):
+        logger.info("AttnRes runtime epsilon enabled for compiled routing")
     model.train()
     return model
 
@@ -137,7 +141,7 @@ def compiled(model: KotodamaModel, args: argparse.Namespace, dynamic_lengths: bo
     back to eager after the default 8."""
     on_cuda = str(args.device).startswith("cuda")
     if not (args.compile and on_cuda):
-        if on_cuda and args.attnres_eps_fp64_compat and not args.no_attn_res:
+        if on_cuda and not args.no_attn_res and routing_eps_compat(model.config):
             logger.warning("--attnres_eps_fp64_compat without --compile has no effect: eager routing runs fp32")
         return model
     from torch import _dynamo

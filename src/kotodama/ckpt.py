@@ -121,18 +121,19 @@ def resolve(name_or_path: str | Path) -> Path:
 
 HF_PREFIX = "hf:"
 HF_FILES = ("model.safetensors", "aliases.json", "config.json")
-RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact")
+ROUTING_EPS_FIELD = "attnres_eps_fp64_compat"
+RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact", ROUTING_EPS_FIELD)
 
 
 def recorded_numerics(values: dict[str, Any]) -> dict[str, bool]:
-    """Read the enabled numerical switches shared by published configs and checkpoint model records."""
+    """Read numerical switches. An explicit false epsilon mode also overrides a process default."""
     result: dict[str, bool] = {}
     for key in RECORDED_NUMERICS_FIELDS:
         if key in values:
             if not isinstance(values[key], bool):
                 raise ValueError(f"{key} must be a boolean")
-            if values[key]:
-                result[key] = True
+            if values[key] or key == ROUTING_EPS_FIELD:
+                result[key] = values[key]
     return result
 
 
@@ -181,6 +182,9 @@ def match_routing(record: dict[str, Any], stated: dict[str, Any] | None) -> dict
     from kotodama.presets import resolved_boundaries
 
     route = recorded_routing(record)
+    if (stated and ROUTING_EPS_FIELD in record and ROUTING_EPS_FIELD in stated and
+            stated[ROUTING_EPS_FIELD] is not record[ROUTING_EPS_FIELD]):
+        raise ValueError(f"Checkpoint {ROUTING_EPS_FIELD} disagrees with the requested routing mode")
     if not route or not stated:
         return route
     opts = dict(stated)
@@ -253,7 +257,8 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
     cfg: dict[str, Any] = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
     result = {"model": sd, "step": cfg.get("step"), "tokens_consumed": cfg.get("tokens_consumed"), "config": cfg}
     # A config also contains release metadata. Only recognized forward fields enter the record.
-    rec: dict[str, Any] = dict(recorded_numerics(cfg))
+    switches = {k: v for k, v in cfg.items() if k != ROUTING_EPS_FIELD or v is not None}
+    rec: dict[str, Any] = dict(recorded_numerics(switches))
     if "routing_record_version" in cfg:
         if type(cfg["routing_record_version"]) is not int or cfg["routing_record_version"] != 1:
             raise ValueError("Unsupported routing_record_version")
@@ -477,6 +482,8 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
     if rope_fp32:
         model_cfg["rope_fp32"] = True
     out: dict[str, Any] = asdict(KotodamaModelConfig(**model_cfg))
+    if out[ROUTING_EPS_FIELD] is None:
+        del out[ROUTING_EPS_FIELD]
     if recorded_routing(rec):
         out["routing_record_version"] = 1
     out.update(model_size=size, tokenizer=presets.TOKENIZER_NAME, step=ckpt.get("step"),

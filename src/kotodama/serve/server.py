@@ -77,7 +77,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from transformers import AutoTokenizer
 
 from kotodama import ckpt, presets
-from kotodama.model.llama import KotodamaModel, KotodamaModelConfig, use_reference_sdp_backends
+from kotodama.model.llama import KotodamaModel, KotodamaModelConfig, routing_eps_compat, use_reference_sdp_backends
 
 # Fast decode engine (static cache + compiled/CUDA-graphed step). Optional.
 try:
@@ -553,6 +553,8 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         store_fields = compile_cache.key_fields({
             "model_size": model_size, "rope_fp32": config.rope_fp32, "rope_table_exact": config.rope_table_exact,
             "attn_res": _attn_res_override,
+            "routing": ckpt.recorded_routing(vars(config)) if config.attn_res else None,
+            "attnres_eps_fp64_compat": routing_eps_compat(config),
             "attn_res_boundaries": _attn_res_boundaries_override, "max_seq_len": _max_seq_len, "engine": engine,
             "mode": mode, "prefix_cache": prefix_cache, "multi_rows": list(multi_rows),
             "xbatch_rows": list(xbatch_rows), "xbatch_refill": xbatch_refill,
@@ -1704,13 +1706,9 @@ _kv_session_idle_s_arg = 3600.0
 _kv_sessions: "Any" = None
 
 
-def attnres_routing() -> dict[str, Any]:
-    """The AttnRes forward ops' eps choice as they run it (bound when they were imported) beside the environment
-    variable that names it: a serve profile's env applies after the import, so the two can differ."""
-    from kotodama.model.flash_attn_res.ops import phase_1 as p1ops
-    from kotodama.model.flash_attn_res.ops import phase_2 as p2ops
-
-    return {"eps_fp64_compat": bool(p1ops.EPS_FP64_COMPAT and p2ops.EPS_FP64_COMPAT),
+def attnres_routing(config: KotodamaModelConfig | None = None) -> dict[str, Any]:
+    """The model's compiled routing mode and the environment variable that supplies its fallback."""
+    return {"eps_fp64_compat": routing_eps_compat(config),
             "env": os.environ.get("KOTODAMA_ATTNRES_EPS_FP64_COMPAT")}
 
 
@@ -1719,7 +1717,7 @@ def _record_startup() -> None:
     global _startup_info
     seconds = time.time() - _PROCESS_T0
     _startup_info = {"seconds": round(seconds, 1), "budget_s": _startup_budget_s_arg, "regional": _regional,
-                     "attnres_routing": attnres_routing(),
+                     "attnres_routing": attnres_routing(getattr(_model, "config", None)),
                      "compile_mode": _compile_mode, "autotune_min_rows": _autotune_min_rows,
                      "compile_store": _compile_store_state}
     if _startup_budget_s_arg and seconds > _startup_budget_s_arg:

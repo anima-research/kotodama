@@ -349,8 +349,12 @@ class KotodamaModelConfig:
     # pass 1 reads no feedback, each later pass reads the previous pass's top states, detached. W starts at zero, so a
     # model without feedback loads into this one unchanged. No feedback crosses a document start (position_ids == 0).
     latent_feedback: bool = False
+    # Compiled Triton routing uses a runtime epsilon when enabled. None inherits the operators' process default.
+    attnres_eps_fp64_compat: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.attnres_eps_fp64_compat is not None and type(self.attnres_eps_fp64_compat) is not bool:
+            raise ValueError("attnres_eps_fp64_compat must be a boolean or None")
         if self.liger_rmsnorm_tuned_scope not in LIGER_RMSNORM_TUNED_SCOPES:
             raise ValueError(f"liger_rmsnorm_tuned_scope={self.liger_rmsnorm_tuned_scope!r}; "
                              f"expected one of {LIGER_RMSNORM_TUNED_SCOPES}")
@@ -452,12 +456,26 @@ class KotodamaModelConfig:
         return total
 
 
+def routing_eps_compat(config: KotodamaModelConfig | None = None) -> bool:
+    """The compiled AttnRes epsilon mode. A checkpoint can override the process default in either direction."""
+    if getattr(config, "attnres_eps_fp64_compat", None) is not None:
+        return config.attnres_eps_fp64_compat
+    if not _TRITON_ATTN_RES_AVAILABLE:
+        return os.environ.get("KOTODAMA_ATTNRES_EPS_FP64_COMPAT", "0") == "1"
+    from .flash_attn_res.ops import phase_1, phase_2
+
+    if phase_1.EPS_FP64_COMPAT != phase_2.EPS_FP64_COMPAT:
+        raise ValueError("AttnRes phases disagree on the default routing epsilon mode")
+    return bool(phase_1.EPS_FP64_COMPAT)
+
+
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization."""
 
-    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+    def __init__(self, dim: int, eps: float = 1e-5, *, eps_fp64_compat: bool | None = None) -> None:
         super().__init__()
         self.eps = eps
+        self.eps_fp64_compat = eps_fp64_compat
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1184,9 +1202,11 @@ class TransformerBlock(nn.Module):
         # directly, and LigerRMSNorm stores it as .variance_epsilon.
         if config.attn_res:
             self.attn_res_query = nn.Parameter(torch.zeros(config.hidden_size))
-            self.attn_res_norm = RMSNorm(config.hidden_size, eps=config.norm_eps)
+            self.attn_res_norm = RMSNorm(config.hidden_size, eps=config.norm_eps,
+                                         eps_fp64_compat=config.attnres_eps_fp64_compat)
             self.mlp_res_query = nn.Parameter(torch.zeros(config.hidden_size))
-            self.mlp_res_norm = RMSNorm(config.hidden_size, eps=config.norm_eps)
+            self.mlp_res_norm = RMSNorm(config.hidden_size, eps=config.norm_eps,
+                                        eps_fp64_compat=config.attnres_eps_fp64_compat)
             if config.attn_res_energy_steps > 0:
                 # Energy routing: per-site weights of the mixture term (zero = the one-softmax router).
                 self.attn_res_energy_sigma = nn.Parameter(torch.zeros(config.attn_res_energy_rank))
@@ -1352,7 +1372,8 @@ class KotodamaModel(nn.Module):
         # Always use custom RMSNorm for AttnRes norms (see _select_norm_class).
         if config.attn_res:
             self.final_res_query = nn.Parameter(torch.zeros(config.hidden_size))
-            self.final_res_norm = RMSNorm(config.hidden_size, eps=config.norm_eps)
+            self.final_res_norm = RMSNorm(config.hidden_size, eps=config.norm_eps,
+                                          eps_fp64_compat=config.attnres_eps_fp64_compat)
             if config.attn_res_energy_steps > 0:
                 self.final_res_energy_sigma = nn.Parameter(torch.zeros(config.attn_res_energy_rank))
                 # The shared projection U (D x r). Drawn from its own generator, so the global RNG stream (and with it
@@ -1640,6 +1661,7 @@ class KotodamaModel(nn.Module):
             from .flash_attn_res.ops.phase_1 import phase_1_batched_attention_triton_op
             out, _lse = phase_1_batched_attention_triton_op(
                 buf, qw.unsqueeze(0), eps, num_active=num_active or int(active_mask.sum().item()),
+                eps_fp64_compat=getattr(norm, "eps_fp64_compat", None),
             )
             return out[0]
 
@@ -1716,13 +1738,14 @@ class KotodamaModel(nn.Module):
             # A runtime relative re-import here resolves through sys.modules
             # and breaks when an embedding process has purged/replaced the
             # package in sys.modules (e.g. to import it from another source tree).
+            compat = getattr(norm, "eps_fp64_compat", None)
             if link is not None:
-                p1_out, p1_lse, link = phase_1_route_chained(committed_stack, qw.unsqueeze(0), eps, link)
+                p1_out, p1_lse, link = phase_1_route_chained(committed_stack, qw.unsqueeze(0), eps, link, compat)
             else:
                 p1_out, p1_lse = phase_1_batched_attention_triton_op(
-                    committed_stack, qw.unsqueeze(0), eps, num_active=n_committed)
+                    committed_stack, qw.unsqueeze(0), eps, num_active=n_committed, eps_fp64_compat=compat)
             return phase_2_online_softmax_merge_triton_op(
-                partial, qw, p1_out[0], p1_lse[0], eps), link
+                partial, qw, p1_out[0], p1_lse[0], eps, compat), link
 
         # PyTorch fallback
         rsqrt_c = torch.rsqrt(committed_stack.pow(2).mean(-1) + eps)
@@ -1855,6 +1878,7 @@ class KotodamaModel(nn.Module):
             if self._energy_on and self.training:
                 # training caches every block's energy terms ahead of its routes; at eval each route reads the stack
                 raise NotImplementedError("block_hooks with energy routing in training")
+        compat = self.config.attnres_eps_fp64_compat
         batch_p1 = (_TRITON_ATTN_RES_AVAILABLE and _BATCH_PHASE1 and embed.is_cuda and not self._energy_on
                     and not hooks)
         chain = (_TRITON_ATTN_RES_AVAILABLE and _STACK_GRAD_CHAIN and embed.is_cuda and not batch_p1
@@ -1983,7 +2007,7 @@ class KotodamaModel(nn.Module):
                 h_attn = partial
             elif batch_p1:
                 h_attn = phase_2_online_softmax_merge_triton_op(
-                    partial, prev_bnd_qw, prev_bnd_p1_out, prev_bnd_p1_lse, eps)
+                    partial, prev_bnd_qw, prev_bnd_p1_out, prev_bnd_p1_lse, eps, compat)
             else:
                 h_attn, stack_link = self._route_p12(
                     committed_stack, n_committed, partial,
@@ -2013,14 +2037,14 @@ class KotodamaModel(nn.Module):
                 nq = len(qws)
                 if nq <= _P1_MAX_BATCH:
                     p1_outs, p1_lses = phase_1_batched_attention_triton_op(
-                        committed_stack, query_stack, eps, num_active=n_committed)
+                        committed_stack, query_stack, eps, num_active=n_committed, eps_fp64_compat=compat)
                 else:
                     p1_out_chunks: list[torch.Tensor] = []
                     p1_lse_chunks: list[torch.Tensor] = []
                     for s in range(0, nq, _P1_MAX_BATCH):
                         chunk_out, chunk_lse = phase_1_batched_attention_triton_op(
                             committed_stack, query_stack[s:s + _P1_MAX_BATCH],
-                            eps, num_active=n_committed)
+                            eps, num_active=n_committed, eps_fp64_compat=compat)
                         p1_out_chunks.append(chunk_out)
                         p1_lse_chunks.append(chunk_lse)
                     p1_outs = torch.cat(p1_out_chunks, dim=0)
@@ -2055,7 +2079,7 @@ class KotodamaModel(nn.Module):
                 if i != block_start:
                     if batch_p1:
                         h_attn = phase_2_online_softmax_merge_triton_op(
-                            partial, qws[qi], p1_outs[qi], p1_lses[qi], eps)
+                            partial, qws[qi], p1_outs[qi], p1_lses[qi], eps, compat)
                         qi += 1
                     else:
                         h_attn, stack_link = self._route_p12(
@@ -2082,7 +2106,7 @@ class KotodamaModel(nn.Module):
                 # Pre-MLP routing
                 if batch_p1:
                     h_mlp = phase_2_online_softmax_merge_triton_op(
-                        partial, qws[qi], p1_outs[qi], p1_lses[qi], eps)
+                        partial, qws[qi], p1_outs[qi], p1_lses[qi], eps, compat)
                     qi += 1
                 else:
                     h_mlp, stack_link = self._route_p12(
@@ -2115,7 +2139,7 @@ class KotodamaModel(nn.Module):
         # ── Final routing ─────────────────────────────────────────────
         if batch_p1:
             h_final = phase_2_online_softmax_merge_triton_op(
-                partial, prev_bnd_qw, prev_bnd_p1_out, prev_bnd_p1_lse, eps)
+                partial, prev_bnd_qw, prev_bnd_p1_out, prev_bnd_p1_lse, eps, compat)
         else:
             h_final, stack_link = self._route_p12(
                 committed_stack, len(committed), partial,

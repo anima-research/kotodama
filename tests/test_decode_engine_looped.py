@@ -94,3 +94,26 @@ def test_block_prefill_matches_full_forward(engine: DecodeEngine) -> None:
     step = engine.step_logits(torch.tensor([[nxt]]))[0, -1].float()
     full = engine.model(torch.cat([prompt, torch.tensor([[nxt]])], dim=1))["logits"][0, -1].float()
     assert torch.allclose(step, full, atol=2e-4, rtol=1e-4), (step - full).abs().max()
+
+
+@pytest.mark.parametrize("compat", [False, True])
+@torch.inference_mode()
+def test_saved_routing_keeps_the_fp32_decoder_and_reference_aligned(tmp_path, monkeypatch, compat):
+    """The recorded bit selects a compiled Triton mode. The fp32 functional decoder uses the eager math."""
+    from kotodama import presets
+    from kotodama.eval.model_loader import load_model
+    from kotodama.training.checkpoint import save_weights_only
+
+    torch.manual_seed(37)
+    ref = KotodamaModel(KotodamaModelConfig(**CFG, attnres_eps_fp64_compat=compat)).eval()
+    _perturb_per_position(ref)
+    monkeypatch.setitem(presets.SHAPES, "decode-loop", dict(CFG))
+    file = save_weights_only(tmp_path, 3, ref, 256)
+    loaded = load_model(file, config_section="decode-loop", device="cpu")
+    assert loaded.config.attnres_eps_fp64_compat is compat
+    engine = DecodeEngine(loaded, max_seq_len=96, dtype=torch.float32, prefill_backends=[SDPBackend.MATH])
+    ids = _ids(21, 80)
+    full = ref(ids)["logits"][0]
+    steps = [engine.prefill_reference(ids[:, :9])[0]]
+    steps.extend(engine.step_logits(token.view(1, 1))[0, -1] for token in ids[0, 9:])
+    torch.testing.assert_close(torch.stack(steps), full[8:], atol=1e-5, rtol=1e-5)
