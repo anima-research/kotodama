@@ -11,7 +11,7 @@
 # scripts/utils/fsdp2_parity.py (--test OUT/fsdp2 and --test OUT/fsdp2-resume against OUT/ddp, OUT/ddp-mb1).
 #
 # Usage: scripts/utils/fsdp2_g9.sh OUT DATA_PATH [STEPS]
-set -uo pipefail
+set -euo pipefail
 OUT="$1"; DATA="$2"; STEPS="${3:-200}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/tools/_env.sh"   # site.env; maps the scheduler's job id to KOTODAMA_SCHEDULER_JOB_ID
@@ -38,8 +38,10 @@ fi
 run() {  # run PORT_OFFSET ARM DIR [extra flags]
   local off="$1"; shift
   echo "=== g9 $2 node ${NODE_RANK:-0} $(date -u +%H:%M:%S) ==="
-  MASTER_PORT=$(( BASE_PORT + off )) "$GATE" "$1" "$WORLD" "$2" "$DATA" "$STEPS" "${@:3}"
-  echo "=== g9 $2 exit $? $(date -u +%H:%M:%S) ==="
+  local rc=0
+  MASTER_PORT=$(( BASE_PORT + off )) "$GATE" "$1" "$WORLD" "$2" "$DATA" "$STEPS" "${@:3}" || rc=$?
+  echo "=== g9 $2 exit $rc $(date -u +%H:%M:%S) ==="
+  return "$rc"
 }
 run 1 ddp "$OUT/ddp"
 run 2 ddp-mb1 "$OUT/ddp-mb1"

@@ -432,14 +432,11 @@ def test_logit_stats_top5_is_the_fp64_top5() -> None:
     assert torch.equal(logit_stats(logits, chosen)[:, 2:3], want)
 
 
-def test_weights_digest_matches_anamnesis() -> None:
+def test_weights_digest_matches_anamnesis(model: KotodamaModel) -> None:
     """The rule's pinned constant on anamnesis's own module, and anamnesis's implementation where it is installed."""
     assert weights_digest(_Pinned()) == _PINNED_DIGEST
     theirs = pytest.importorskip("anamnesis.extraction.weights_digest", reason="anamnesis weights_digest not installed")
-    torch.manual_seed(3)
-    tiny = KotodamaModel(KotodamaModelConfig(**dict(CFG, num_layers=4, loop_start=1, loop_len=2,
-                                                    loop_times=1, attn_res_boundaries=[0, 2])))
-    assert weights_digest(tiny) == theirs.weights_digest(tiny)
+    assert weights_digest(model) == theirs.weights_digest(model)
 
 
 @pytest.mark.parametrize("cls", [MultiSampleDecoder, CascadeDecoder])
