@@ -363,11 +363,21 @@ def test_ramped_progress_uses_consumed_tokens_and_reports_the_stop(cpu_args, mon
     args.wandb = True
     sink = Mock()
     panels = {}
-    monkeypatch.setattr(tr, "WandbLogger", lambda **kw: sink)
+    config = {}
+    logger = Mock(return_value=sink)
+    monkeypatch.setattr(tr, "WandbLogger", logger)
+    monkeypatch.setattr(tr, "hm_config", config.update)
     monkeypatch.setattr(tr, "hm_log", lambda step, **kw: panels.setdefault(step, {}).update(kw))
     with caplog.at_level("INFO", logger=tr.logger.name):
         tr.train(args)
     assert [panels[s]["tokens_seen"] for s in (0, 4, 5)] == [16, 176, 240]
+    for record in (config, logger.call_args.kwargs["config"]):
+        assert record["scheduled_tokens"] == 368
+        assert record["tokens_at_start"] == 0
+        assert record["planned_run_tokens"] == 240
+        assert record["planned_end_tokens"] == panels[5]["tokens_seen"]
+    assert config["total_tokens"] == args.total_tokens
+    assert logger.call_args.kwargs["config"]["total_tokens"] == 8 * 64
     wb_logs = {c.args[0]: c.args[1] for c in sink.log_custom.call_args_list if "perf/mfu" in c.args[1]}
     for s, steps, tokens in [(4, 4, 160), (0, 1, 16), (5, 1, 64)]:
         v = panels[s]
@@ -387,9 +397,13 @@ def test_first_log_after_resume_counts_only_new_batches(cpu_args, monkeypatch):
     tr.train(args)
     args.stop_at_step = 5
     panels = {}
+    config = {}
+    monkeypatch.setattr(tr, "hm_config", config.update)
     monkeypatch.setattr(tr, "hm_log", lambda step, **kw: panels.setdefault(step, {}).update(kw))
     tr.train(args)
     assert panels[4]["tokens_seen"] == 160
+    assert config["scheduled_tokens"] == config["planned_end_tokens"] == 160
+    assert config["tokens_at_start"] == 96 and config["planned_run_tokens"] == 64
     assert panels[4]["train/log_window_steps"] == 2
     assert panels[4]["train/log_window_tokens"] == 64
 
@@ -408,3 +422,18 @@ def test_shutdown_error_prevents_completion_message(cpu_args, monkeypatch, caplo
         with pytest.raises(OSError, match="cannot finish publication"):
             tr.train(cpu_args)
     assert not any(line.startswith("Training complete:") for line in caplog.messages)
+
+
+@pytest.mark.parametrize("start, end", [(0, 0), (0, 1), (3, 7), (3, 18), (10, 29), (20, 32), (32, 32)])
+@pytest.mark.parametrize("accum, initial, ramp", [(1, .25, .5), (8, .25, .5), (4, 1., .1), (3, .5, 0.)])
+def test_token_plan_counts_only_remaining_updates_from_the_saved_counter(start, end, accum, initial, ramp):
+    from kotodama.training import train as tr
+
+    calls = [16 * tr._compute_grad_accum_for_step(i, 32, accum, initial, ramp) for i in range(32)]
+    # A checkpoint can have consumed a different prefix from the schedule it branches into.
+    previous = 12345 if start else 0
+    remaining = sum(calls[start:end])
+    counts = tr._token_plan(total_steps=32, loop_end=end, start_step=start, tokens_at_start=previous,
+                            full_accum=accum, global_micro_tokens=16, initial_fraction=initial, ramp_pct=ramp)
+    assert counts == {"scheduled_tokens": sum(calls), "tokens_at_start": previous,
+                      "planned_run_tokens": remaining, "planned_end_tokens": previous + remaining}

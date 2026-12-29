@@ -1415,6 +1415,12 @@ def train(args: argparse.Namespace) -> None:
     # The model, optimizers, data and probe own their live state. Release the checkpoint's extra device copy.
     del ckpt_state
 
+    # The token flag can be superseded by a step count. Keep the resolved schedule distinct from this launch.
+    token_plan = _token_plan(total_steps=total_steps, loop_end=loop_end, start_step=start_step,
+                             tokens_at_start=tokens_consumed, full_accum=grad_accum,
+                             global_micro_tokens=tokens_per_global_micro, initial_fraction=args.batch_ramp_initial,
+                             ramp_pct=args.batch_ramp_pct) if is_main else {}
+
     # -- Wandb logger (rank 0 only) -------------------------------------------
     wb: Optional[WandbLogger] = None
     if is_main and args.wandb:
@@ -1424,6 +1430,7 @@ def train(args: argparse.Namespace) -> None:
             config={
                 "model_size": args.model_size,
                 "total_tokens": total_tokens,
+                **token_plan,
                 "total_steps": total_steps,
                 "grad_accum": grad_accum,
                 "tokens_per_step": tokens_per_step,
@@ -1539,6 +1546,7 @@ def train(args: argparse.Namespace) -> None:
         hm_config({
             **{k: (",".join(map(str, v)) if isinstance(v, (list, tuple)) else v)
                for k, v in vars(args).items()},
+            **token_plan,
             "total_steps": total_steps, "grad_accum": grad_accum,
             "tokens_per_step": tokens_per_step, "micro_batch_size": micro_batch,
             "sequence_length": seq_len, "world_size": world_size,
@@ -2223,6 +2231,31 @@ def _compute_grad_accum_for_step(
     progress = step / max(ramp_steps, 1)
     fraction = initial_batch_fraction + (1.0 - initial_batch_fraction) * progress
     return max(1, int(base_grad_accum * fraction))
+
+
+def _token_plan(*, total_steps: int, loop_end: int, start_step: int, tokens_at_start: int, full_accum: int,
+                global_micro_tokens: int, initial_fraction: float, ramp_pct: float) -> dict[str, int]:
+    """Token counts for the full schedule and the portion this launch plans to run, before any interruption.
+
+    The saved counter determines the starting point. A schedule change can put that counter somewhere other
+    than the current schedule's nominal prefix. Only the batch ramp needs a step-by-step count.
+    """
+    scheduled = total_steps * full_accum
+    remaining = max(0, loop_end - start_step) * full_accum
+    for step in range(total_steps):
+        actual = _compute_grad_accum_for_step(step, total_steps, full_accum, initial_fraction, ramp_pct)
+        if actual == full_accum:
+            break  # accumulation stays at the full batch once reached
+        scheduled -= full_accum - actual
+        if start_step <= step < loop_end:
+            remaining -= full_accum - actual
+    planned = remaining * global_micro_tokens
+    return {
+        "scheduled_tokens": scheduled * global_micro_tokens,
+        "tokens_at_start": tokens_at_start,
+        "planned_run_tokens": planned,
+        "planned_end_tokens": tokens_at_start + planned,
+    }
 
 
 class _NoOpOptimizer:
