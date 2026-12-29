@@ -192,6 +192,48 @@ def fold_attn_res_gains_after_load(model: KotodamaModel, optimizers: list[torch.
     return folded
 
 
+@torch.no_grad()
+def held_out_loss(model: torch.nn.Module, batches: Iterator[Any], max_batches: int, device: torch.device,
+                  flex_mask_builder: Optional["_FlexBlockMaskBuilder"] = None,
+                  group: Optional[Any] = None) -> Optional[tuple[float, int]]:
+    """Mean loss over up to ``max_batches`` held-out batches per rank, averaged over every batch of every rank in
+    ``group`` (an all-reduced sum and count), so every rank returns the same global value with the global batch count.
+    None when no rank had a batch. The forward takes the FlexAttention block mask the training forward takes. Every
+    rank in ``group`` must call this."""
+    totals = torch.zeros(2, dtype=torch.float64, device=device)  # (sum of batch losses, batch count)
+    for _ in range(max_batches):
+        try:
+            batch = next(batches)
+        except StopIteration:
+            break
+        if isinstance(batch, dict):
+            input_ids = batch["input_ids"].to(device)
+            cu_sq = batch.get("cu_seqlens", None)
+            if cu_sq is not None:
+                cu_sq = cu_sq.to(device)
+            ms = batch.get("max_seqlen", None)
+            pos = batch.get("position_ids", None)
+            if pos is not None:
+                pos = pos.to(device)
+        else:
+            input_ids = batch.to(device)
+            cu_sq = ms = pos = None
+        block_mask = flex_mask_builder.build(pos) if flex_mask_builder is not None and pos is not None else None
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output = model(
+                input_ids, labels=input_ids,
+                cu_seqlens=cu_sq, max_seqlen=ms, position_ids=pos, block_mask=block_mask,
+            )
+        totals[0] += output["loss"].detach().to(torch.float64)
+        totals[1] += 1
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1:
+        dist.all_reduce(totals, group=group)
+    total, count = totals.tolist()
+    if count == 0:
+        return None
+    return total / count, int(count)
+
+
 class GcTimer:
     """Counts and times the cyclic garbage collector's passes by generation (a ``gc.callbacks`` hook): a full
     (generation 2) pass rescans every tracked object, so a large long-lived object graph turns into periodic stalls.
@@ -1385,44 +1427,20 @@ def train(args: argparse.Namespace) -> None:
         )
 
     # -- Eval helper -----------------------------------------------------------
-    @torch.no_grad()
+    # Every rank calls it (the loss is all-reduced over the data-parallel group).
     def run_eval(step: int) -> Optional[float]:
         if eval_iter_fn is None or eval_every <= 0:
             return None
         model.eval()
-        eval_it = eval_iter_fn()
-        total_loss = 0.0
-        count = 0
-        for _ in range(eval_batches):
-            try:
-                batch = next(eval_it)
-            except StopIteration:
-                break
-            if isinstance(batch, dict):
-                input_ids = batch["input_ids"].to(device)
-                cu_sq = batch.get("cu_seqlens", None)
-                if cu_sq is not None:
-                    cu_sq = cu_sq.to(device)
-                ms = batch.get("max_seqlen", None)
-                pos = batch.get("position_ids", None)
-                if pos is not None:
-                    pos = pos.to(device)
-            else:
-                input_ids = batch.to(device)
-                cu_sq = ms = pos = None
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                output = model(
-                    input_ids, labels=input_ids,
-                    cu_seqlens=cu_sq, max_seqlen=ms, position_ids=pos,
-                )
-            total_loss += output["loss"].item()
-            count += 1
-        model.train()
-        if count == 0:
+        try:
+            result = held_out_loss(model, eval_iter_fn(), eval_batches, device, flex_mask_builder, dp_group)
+        finally:
+            model.train()
+        if result is None:
             return None
-        avg = total_loss / count
+        avg, count = result
         if is_main:
-            logger.info("  eval: loss=%.4f ppl=%.2f (%d batches)", avg, math.exp(min(avg, 20)), count)
+            logger.info("  eval: loss=%.4f ppl=%.2f (%d batches over all ranks)", avg, math.exp(min(avg, 20)), count)
             if wb is not None:
                 wb.log_custom(step, {"eval/loss": avg, "eval/perplexity": math.exp(min(avg, 20))})
             hm_log(step, **{"eval/loss": avg, "eval/perplexity": math.exp(min(avg, 20))})
