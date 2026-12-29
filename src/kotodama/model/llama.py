@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils import parametrize
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,47 @@ class UnitRoutingQuery(nn.Module):
     def forward(self, q: torch.Tensor) -> torch.Tensor:
         norm = q.float().norm().clamp_min(1e-12)
         return (self.gain * self.temperature.float() * q.float() / norm).to(q.dtype)
+
+
+_SHARED_PARAMETRIZED_CLASSES: dict[tuple[type, tuple[str, ...]], type] = {}
+
+
+def _parametrized_property(name: str) -> property:
+    """torch.nn.utils.parametrize's property for ``name``, read from ``self`` rather than from one module, so any
+    instance of a shared class can carry it (parametrize.cached() keys on the instance, as torch's own does)."""
+
+    def get(self: nn.Module) -> torch.Tensor:
+        plist = self.parametrizations[name]
+        if parametrize._cache_enabled:
+            key = (id(self), name)
+            tensor = parametrize._cache.get(key)
+            if tensor is None:
+                tensor = parametrize._cache[key] = plist()
+            return tensor
+        return plist()
+
+    def set_original(self: nn.Module, value: torch.Tensor) -> None:
+        self.parametrizations[name].right_inverse(value)
+
+    return property(get, set_original)
+
+
+def _shared_parametrized_class(module: nn.Module) -> type:
+    """One parametrized class per (original class, parametrized names), in place of the class per module that
+    torch.nn.utils.parametrize.register_parametrization builds. Dynamo guards a module's class, so a class per layer
+    makes regional compile trace every layer separately (and stop at its recompile limit). The state_dict, the
+    ``parametrizations`` modules and type_before_parametrizations are unchanged. remove_parametrizations on one
+    module would delete the shared property from every module of its class; the model never removes one."""
+    own = type(module)
+    base = parametrize.type_before_parametrizations(module)
+    names = tuple(module.parametrizations.keys())
+    key = (base, names)
+    if key not in _SHARED_PARAMETRIZED_CLASSES:
+        # torch's __getstate__ (refuses pickling) and __deepcopy__ read nothing module-specific: reuse them
+        dct: dict[str, Any] = {k: v for k, v in vars(own).items() if k in ("__getstate__", "__deepcopy__")}
+        dct.update({n: _parametrized_property(n) for n in names})
+        _SHARED_PARAMETRIZED_CLASSES[key] = type(own.__name__, (base,), dct)
+    return _SHARED_PARAMETRIZED_CLASSES[key]
 LIGER_RMSNORM_TUNED_SCOPES = ("all", "qk")
 
 
@@ -2360,9 +2402,8 @@ class KotodamaModel(nn.Module):
     def _parametrize_routing_queries(self) -> None:
         """Register UnitRoutingQuery on every routing query. Directions are drawn from a generator seeded off
         torch.initial_seed(), so the global RNG (and with it every other weight's init) is the same as without the
-        option. A frozen query (the first boundary's pre-attn site) keeps its temperature frozen too."""
-        from torch.nn.utils import parametrize
-
+        option. A frozen query (the first boundary's pre-attn site) keeps its temperature frozen too. Every layer
+        then shares one parametrized class (_shared_parametrized_class)."""
         gen = torch.Generator().manual_seed(torch.initial_seed() + 0x5EED)
         for module, attr in self._routing_sites():
             q = getattr(module, attr)
@@ -2373,6 +2414,8 @@ class KotodamaModel(nn.Module):
             parametrize.register_parametrization(module, attr, UnitRoutingQuery(self.config.attn_res_query_temp_gain))
             if frozen:
                 module.parametrizations[attr][0].temperature.requires_grad_(False)
+        for module in {id(m): m for m, _ in self._routing_sites()}.values():
+            module.__class__ = _shared_parametrized_class(module)
 
     def routing_temperatures(self) -> list[nn.Parameter]:
         """The UnitRoutingQuery temperatures (empty unless attn_res_query_norm)."""

@@ -3,16 +3,23 @@
 Gates: a packed batch (cu_seqlens) on the SDPA path keeps every document to itself, whether or not flash-attn is
 importable, while a CUDA layer with a varlen kernel still gets the packed call and no dense mask. The PyTorch loss
 (use_liger=False) takes its z-loss in fp32 over the positions that cross-entropy scores (labels != -100), so an
-ignored position gets no gradient. AttnRes boundaries must start at layer 0 (every preset's do)."""
+ignored position gets no gradient. AttnRes boundaries must start at layer 0 (every preset's do). Unit-norm routing queries put every layer in one
+class (dynamo guards the class, so regional compile traces each sublayer kind once) with the state_dict keys of
+torch.nn.utils.parametrize."""
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
+import torch._dynamo
+from torch._dynamo.utils import counters
+from torch.nn.utils import parametrize
 
 import kotodama.model.llama as L
 from kotodama import presets
-from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+from kotodama.model.llama import KotodamaModel, KotodamaModelConfig, TransformerBlock
 
 TINY = dict(hidden_size=64, num_layers=4, num_attention_heads=4, num_kv_heads=2, head_dim=16, intermediate_size=128,
             vocab_size=256, attn_impl="sdpa", use_liger=False)
@@ -107,3 +114,48 @@ def test_valid_boundaries_and_every_preset_construct() -> None:
         KotodamaModelConfig(**presets.model_config(name))
     for name in presets.BOUNDARIES:
         assert min(presets.parse_boundaries(name)) == 0
+
+
+QUERY_NORM = dict(attn_res=True, attn_res_query_norm=True, attn_res_gain="frozen")
+
+
+def test_unit_norm_routing_queries_share_one_layer_class() -> None:
+    m = _model(**QUERY_NORM, attn_res_boundaries=[0, 2])
+    assert len({type(layer) for layer in m.layers}) == 1
+    assert all(parametrize.type_before_parametrizations(layer) is TransformerBlock for layer in m.layers)
+    keys = [k for k in m.state_dict() if "res_query" in k]
+    want = [f"layers.{i}.parametrizations.{site}_res_query.{leaf}" for i in range(4) for site in ("attn", "mlp")
+            for leaf in ("original", "0.temperature")]
+    assert keys == want + ["parametrizations.final_res_query.original", "parametrizations.final_res_query.0.temperature"]
+    with torch.no_grad():
+        for i, layer in enumerate(m.layers):
+            layer.parametrizations["attn_res_query"][0].temperature.fill_(1.0 + i)
+        queries = [layer.attn_res_query.clone() for layer in m.layers]   # each layer reads its own parametrization
+        with parametrize.cached():
+            assert all(torch.equal(layer.attn_res_query, q) for layer, q in zip(m.layers, queries))
+        assert len({float(q.norm()) for q in queries}) == 4
+        twin = copy.deepcopy(m)
+        twin.layers[1].parametrizations["attn_res_query"][0].temperature.fill_(9.0)
+        assert torch.equal(m.layers[1].attn_res_query, queries[1])
+        assert type(twin.layers[1]) is type(m.layers[1])
+        fresh = _model(seed=5, **QUERY_NORM, attn_res_boundaries=[0, 2])
+        fresh.load_state_dict(m.state_dict(), strict=True)
+        ids = _ids(2, 12)
+        assert torch.equal(fresh(ids)["logits"], m(ids)["logits"])
+
+
+def test_unit_norm_routing_queries_compile_once_per_sublayer_kind() -> None:
+    """Regional compile traces one graph per sublayer kind, as without unit-norm queries, rather than one per layer
+    class (which also hits dynamo's recompile limit past 8 layers)."""
+    graphs = []
+    for kw in ({}, QUERY_NORM):
+        m = _model(**{**ATTN_RES, **kw, "num_layers": 12, "attn_res_boundaries": [0, 6]}).train()
+        torch._dynamo.reset()
+        counters.clear()
+        m.compile_regions(scope="sublayer", backend="eager")
+        for _ in range(2):
+            m(_ids(1, 16), labels=_ids(1, 16))["loss"].backward()
+        graphs.append(counters["stats"]["unique_graphs"])
+    torch._dynamo.reset()
+    assert graphs[1] == graphs[0] == 3
+
