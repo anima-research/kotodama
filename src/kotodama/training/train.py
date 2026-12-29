@@ -69,6 +69,7 @@ from kotodama.training.checkpoint import (
     SIGTERMHandler,
     ShardedCheckpointManager,
     TokenThresholds,
+    load_checkpoint_file,
     parse_save_schedule,
     parse_token_count,
     save_weights_only,
@@ -722,20 +723,8 @@ def train(args: argparse.Namespace) -> None:
         resume_path = Path(args.resume_weights)
         if is_main:
             logger.info("Loading weights for CPT: %s", resume_path)
-        load_path = resume_path
-        if resume_path.name.endswith(".pt.zst"):
-            import subprocess as _sp
-            load_path = resume_path.with_name(resume_path.name.replace(".pt.zst", ".pt"))
-            if is_main:
-                _sp.run(["zstd", "-d", str(resume_path), "-o", str(load_path), "-f"],
-                        check=True, capture_output=True)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
-
-        weight_state = torch.load(load_path, map_location=device, weights_only=False)
-
-        if resume_path.name.endswith(".pt.zst") and is_main:
-            load_path.unlink(missing_ok=True)
+        # A .pt.zst is decompressed once and its temp file removed only after every rank has loaded it.
+        weight_state = load_checkpoint_file(resume_path, device, rank)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
 
@@ -752,20 +741,8 @@ def train(args: argparse.Namespace) -> None:
         resume_path = Path(args.resume_warm)
         if is_main:
             logger.info("Warm resume (model weights only; fresh optimizer): %s", resume_path)
-        load_path = resume_path
-        if resume_path.name.endswith(".pt.zst"):
-            import subprocess as _sp
-            load_path = resume_path.with_name(resume_path.name.replace(".pt.zst", ".pt"))
-            if is_main:
-                _sp.run(["zstd", "-d", str(resume_path), "-o", str(load_path), "-f"],
-                        check=True, capture_output=True)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
-
-        ckpt = torch.load(load_path, map_location=device, weights_only=False)
-
-        if resume_path.name.endswith(".pt.zst") and is_main:
-            load_path.unlink(missing_ok=True)
+        # A .pt.zst is decompressed once and its temp file removed only after every rank has loaded it.
+        ckpt = load_checkpoint_file(resume_path, device, rank)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
 
@@ -794,23 +771,10 @@ def train(args: argparse.Namespace) -> None:
         if is_main:
             logger.info("Loading NCA checkpoint: %s", args.resume_nca)
         nca_path = Path(args.resume_nca)
-        load_path = nca_path
-        if nca_path.name.endswith(".pt.zst"):
-            import subprocess as _sp
-            load_path = nca_path.with_name(nca_path.name.replace(".pt.zst", ".pt"))
-            if is_main:
-                _sp.run(["zstd", "-d", str(nca_path), "-o", str(load_path), "-f"],
-                        check=True, capture_output=True)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
-
-        nca_state = torch.load(load_path, map_location=device, weights_only=False)
-
-        # Every rank must finish loading before rank 0 removes the temp file.
+        # A .pt.zst is decompressed once and its temp file removed only after every rank has loaded it.
+        nca_state = load_checkpoint_file(nca_path, device, rank)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
-        if nca_path.name.endswith(".pt.zst") and is_main:
-            load_path.unlink(missing_ok=True)
 
         nca_model_state = nca_state.get("model", nca_state)
 

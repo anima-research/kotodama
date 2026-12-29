@@ -90,3 +90,37 @@ def test_sync_manager_takes_the_newest_step_across_pt_and_zst(tmp_path):
     assert state is not None and state["step"] == 599
     assert all(torch.equal(got.state_dict()[k], v) for k, v in ref.state_dict().items())
     assert sorted(p.name for p in tmp_path.iterdir()) == ["step_00000500.pt", "step_00000599.pt.zst"]
+
+
+def _slow_rank_worker(rank: int, path: str, port: int, out_dir: str) -> None:
+    """--resume_weights / --resume_warm / --resume_nca load: rank 1 opens the file 0.5 s after rank 0 has read it."""
+    import time
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+    try:
+        import kotodama.training.checkpoint as ck
+        if rank == 1:
+            real_load = ck.torch.load
+            ck.torch.load = lambda *a, **k: (time.sleep(0.5), real_load(*a, **k))[1]
+        state = ck.load_checkpoint_file(Path(path), torch.device("cpu"), rank)
+        torch.save(state["model"], Path(out_dir) / f"slow{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")
+def test_weights_load_from_zst_waits_for_every_rank_before_removing_the_temp(tmp_path):
+    ckpt_dir = tmp_path / "ckpt"; ckpt_dir.mkdir()
+    ref = _write_compressed_ckpt(ckpt_dir)
+    sibling = ckpt_dir / "step_00000599.pt"  # an uncompressed file of the same name is neither overwritten nor removed
+    torch.save({"model": {}}, sibling)
+    sibling_bytes = sibling.read_bytes()
+    port = 29500 + (os.getpid() % 1000) + 13
+    mp.spawn(_slow_rank_worker, args=(str(ckpt_dir / "step_00000599.pt.zst"), port, str(tmp_path)),
+             nprocs=WORLD, join=True)
+    for r in range(WORLD):
+        got = torch.load(tmp_path / f"slow{r}.pt")
+        assert all(torch.equal(got[k], ref.state_dict()[k]) for k in ref.state_dict())
+    assert sorted(p.name for p in ckpt_dir.iterdir()) == ["step_00000599.pt", "step_00000599.pt.zst"]
+    assert sibling.read_bytes() == sibling_bytes
