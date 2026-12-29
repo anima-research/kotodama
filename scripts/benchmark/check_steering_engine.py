@@ -51,7 +51,8 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
-torch.set_num_threads(2)
+if __name__ == "__main__":
+    torch.set_num_threads(2)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)

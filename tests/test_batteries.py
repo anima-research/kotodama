@@ -33,6 +33,18 @@ def _run_main(mod, argv: list[str]) -> int:
         sys.argv = old
 
 
+@pytest.mark.parametrize("name", ["check_steering_engine", "check_prefix_cache", "decode_parity"])
+def test_import_keeps_the_callers_cpu_thread_budget(name, monkeypatch):
+    monkeypatch.setenv("LUXIA_SERVE_THREADS", "1")
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        _load(name)
+        assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(previous)
+
+
 def test_steering_engine_cpu():
     mod = _load("check_steering_engine")
     assert _run_main(mod, ["--device", "cpu"]) == 0, mod._FAILURES
