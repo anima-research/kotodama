@@ -22,11 +22,15 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
+import uuid
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from queue import Empty, Queue
-from typing import Any, Optional
+from queue import Full, Queue
+from typing import Any, Optional, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -128,6 +132,34 @@ def require_finite_params(model: torch.nn.Module, what: str) -> None:
                            "(the existing checkpoints are untouched)")
 
 
+_T = TypeVar("_T")
+
+
+def _reports(value: _T) -> list[_T]:
+    """Exchange small checkpoint status messages on the whole world, including read-only replicas."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return [value]
+    received: list[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(received, value)
+    return received
+
+
+@contextmanager
+def _publication(phase: str) -> Iterator[None]:
+    """All ranks finish the local file operation or learn of the failed write before proceeding."""
+    failure: str | None = None
+    try:
+        yield
+    except Exception as exc:
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            raise
+        failure = f"{phase} failed on rank {dist.get_rank()}: {exc}"
+        logger.exception(failure)
+    for error in _reports(failure):
+        if error is not None:
+            raise RuntimeError(error)
+
+
 EXTERNAL_MODULE_FIELDS = ("ffn_module", "ffn_module_layers", "ffn_module_options", "attn_module",
                           "attn_module_layers", "attn_module_options", "embed_module", "embed_module_options")
 
@@ -171,10 +203,8 @@ def _check_recorded_numerics(raw_model: torch.nn.Module, saved: dict[str, Any], 
         except ValueError as exc:
             error = str(exc)
     # A sharded load is collective. One mismatch must stop every rank before any enters the load.
-    if sharded and dist.is_initialized() and dist.get_world_size() > 1:
-        messages: list[Any] = [None] * dist.get_world_size()
-        dist.all_gather_object(messages, error)
-        error = next((message for message in messages if message is not None), None)
+    if sharded:
+        error = next((message for message in _reports(error) if message is not None), None)
     if error:
         raise ValueError(error)
 
@@ -201,19 +231,19 @@ def save_weights_only(
     elif has_tp_shards(raw):
         gathered = tp_full_states(raw, [], keep=rank == 0)
         full_sd = gathered[0] if gathered is not None else None
-    if rank == 0:
-        d = Path(directory)
-        d.mkdir(parents=True, exist_ok=True)
-        path = d / f"step_{step:08d}.pt"
-        t0 = time.time()
-        tmp = path.with_suffix(".tmp")
-        torch.save(_add_model_record({"model": full_sd if full_sd is not None else raw.state_dict(), "step": step,
-                                      "tokens_consumed": tokens_consumed}, raw), tmp)
-        tmp.rename(path)
-        logger.info("Weights saved: %s (%.1fs, %.2fB tokens)",
-                    path, time.time() - t0, tokens_consumed / 1e9)
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        dist.barrier()
+    with _publication("Weights save"):
+        if rank == 0:
+            d = Path(directory)
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / f"step_{step:08d}.pt"
+            t0 = time.time()
+            tmp = path.with_suffix(".tmp")
+            saved = {"model": full_sd if full_sd is not None else raw.state_dict(), "step": step,
+                     "tokens_consumed": tokens_consumed}
+            torch.save(_add_model_record(saved, raw), tmp)
+            tmp.rename(path)
+            logger.info("Weights saved: %s (%.1fs, %.2fB tokens)",
+                        path, time.time() - t0, tokens_consumed / 1e9)
     return path
 
 
@@ -242,49 +272,45 @@ class SIGTERMHandler:
 
 
 def checkpoint_files(checkpoint_dir: Path) -> list[tuple[int, Path]]:
-    """Every ``step_<N>.pt`` and ``step_<N>.pt.zst`` in ``checkpoint_dir`` as (N, path), oldest first. When a step has
-    both files, the uncompressed one sorts last, so it is the one a resume takes."""
-    found: list[tuple[int, int, Path]] = []
-    if checkpoint_dir.exists():
-        for pattern in ("step_*.pt", "step_*.pt.zst"):
-            for ckpt in checkpoint_dir.glob(pattern):
-                name = ckpt.name.replace(".pt.zst", "").replace(".pt", "")
-                try:
-                    step = int(name.replace("step_", ""))
-                except ValueError:
-                    continue
-                found.append((step, 0 if ckpt.name.endswith(".zst") else 1, ckpt))
-    found.sort(key=lambda x: (x[0], x[1]))
-    return [(step, ckpt) for step, _, ckpt in found]
+    """Published numeric steps only. Omit staging files, backups, unrelated names and directories."""
+    found = []
+    for path in checkpoint_dir.glob("step_*.pt*"):
+        match = re.fullmatch(r"step_(\d+)\.pt(?:\.zst)?", path.name)
+        if match and path.is_file():
+            found.append((int(match[1]), path))
+    return sorted(found, key=lambda pair: (pair[0], pair[1].suffix != ".zst", pair[1].name))
 
 
 def load_checkpoint_file(path: Path, device: torch.device | str, rank: int = 0) -> dict[str, Any]:
-    """``torch.load`` one checkpoint file on every rank, decompressing a ``.pt.zst`` first.
+    """Load a shared training checkpoint on every rank. Only rank zero expands a compressed file.
 
-    For a ``.pt.zst``, rank 0 alone decompresses it to ``<name>.pt.decomp`` beside it (tmp + rename), every rank loads
-    that file between two barriers, and rank 0 removes it only after every rank has loaded. (Every rank running
-    ``zstd -f`` into one shared path, or rank 0 removing it while another rank still has to open it, kills that rank
-    with a torn file or FileNotFoundError.) Every rank must call this for the same path."""
+    The temporary file has a private name beside the source, visible to peers on shared storage.
+    The final barrier keeps the file in place until every reader has opened and loaded it.
+    """
     path = Path(path)
-    if not path.name.endswith(".pt.zst"):
+    if path.suffix != ".zst":
         return torch.load(path, map_location=device, weights_only=False)
-    if shutil.which("zstd") is None:
-        raise RuntimeError(f"Checkpoint {path} is zstd-compressed but zstd CLI not found")
-    decompressed = path.with_name(path.name.replace(".pt.zst", ".pt.decomp"))
+
     distributed = dist.is_initialized() and dist.get_world_size() > 1
-    if rank == 0:
-        tmp = decompressed.with_name(decompressed.name + ".tmp")
-        subprocess.run(["zstd", "-d", str(path), "-o", str(tmp), "-f"], check=True, capture_output=True)
-        tmp.rename(decompressed)
-    if distributed:
-        dist.barrier()
-    try:
-        return torch.load(decompressed, map_location=device, weights_only=False)
-    finally:
+    with ExitStack() as cleanup:
+        status: list[str | None] = [None, None]
+        if not distributed or rank == 0:
+            try:
+                tmp = cleanup.enter_context(tempfile.NamedTemporaryFile(
+                    dir=path.parent, prefix=".kotodama-", suffix=".decomp"))
+                subprocess.run(["zstd", "-d", "-q", "-c", str(path)], check=True, stdout=tmp, stderr=subprocess.PIPE)
+                status[0] = Path(tmp.name).name
+            except (OSError, subprocess.CalledProcessError) as exc:
+                status[1] = f"Cannot decompress {path}: {exc}"
         if distributed:
-            dist.barrier()
-        if rank == 0:
-            decompressed.unlink(missing_ok=True)
+            dist.broadcast_object_list(status, src=0)
+        name, error = status
+        if error or not name:
+            raise RuntimeError(error or f"Missing temporary file for {path}")
+        try:
+            return torch.load(path.with_name(name), map_location=device, weights_only=False)
+        finally:
+            _barrier()
 
 
 def _save_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any,
@@ -326,7 +352,7 @@ class CheckpointManager:
     Save and load training checkpoints.
 
     Only rank 0 writes checkpoint files.  All ranks call :meth:`save`
-    and synchronize via a barrier so that no rank races ahead while
+    and exchange publication status so that no rank races ahead while
     rank 0 is writing. A TP model is saved unsharded and each rank
     loads its own shards (:func:`_save_states`, :func:`_load_states`).
     """
@@ -362,6 +388,7 @@ class CheckpointManager:
         (:func:`require_finite_params`) before writing or rotating anything.
         """
         require_finite_params(model, f"checkpoint step {step}")
+        destination = self.checkpoint_dir / f"step_{step:08d}.pt"
         path: Optional[Path] = None
 
         # Unwrap DDP and torch.compile to get clean state dict
@@ -370,42 +397,57 @@ class CheckpointManager:
             raw_model = raw_model._orig_mod
         states = _save_states(raw_model, muon_opt, adamw_opt, self.rank)
 
-        if self.rank == 0:
-            if states is None:
-                raise RuntimeError("checkpoint save: rank 0 collected no model state")
-            path = self.checkpoint_dir / f"step_{step:08d}.pt"
-            model_sd, muon_sd, adamw_sd = states
+        with _publication("Checkpoint save"):
+            if self.rank == 0:
+                if states is None:
+                    raise RuntimeError("checkpoint save: rank 0 collected no model state")
+                self._check_encoding(destination, step)
+                path = destination
+                model_sd, muon_sd, adamw_sd = states
 
-            state: dict[str, Any] = {
-                "step": step,
-                "tokens_consumed": tokens_consumed,
-                "model": model_sd,
-                "muon_optimizer": muon_sd,
-                "adamw_optimizer": adamw_sd,
-                "scheduler": _scheduler_state(scheduler),
-            }
-            _add_model_record(state, raw_model)
+                state: dict[str, Any] = {
+                    "step": step,
+                    "tokens_consumed": tokens_consumed,
+                    "model": model_sd,
+                    "muon_optimizer": muon_sd,
+                    "adamw_optimizer": adamw_sd,
+                    "scheduler": _scheduler_state(scheduler),
+                }
+                _add_model_record(state, raw_model)
 
-            if data_state is not None:
-                state["data"] = data_state
-            if extra is not None:
-                state.update(extra)
+                if data_state is not None:
+                    state["data"] = data_state
+                if extra is not None:
+                    state.update(extra)
 
-            t0 = time.time()
-            # Save to temp file first, then rename for atomicity
-            tmp_path = path.with_suffix(".tmp")
-            torch.save(state, tmp_path)
-            tmp_path.rename(path)
-            elapsed = time.time() - t0
+                t0 = time.time()
+                # Save to temp file first, then rename for atomicity
+                tmp_path = path.with_suffix(".tmp")
+                torch.save(state, tmp_path)
+                tmp_path.rename(path)
+                elapsed = time.time() - t0
 
-            logger.info("Checkpoint saved: %s (%.1fs)", path, elapsed)
-            self._cleanup_old(keep=self.keep_last_n)
-
-        # Synchronize so no rank races ahead during save
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            dist.barrier()
+                logger.info("Checkpoint saved: %s (%.1fs)", path, elapsed)
+                self._cleanup_old(keep=self.keep_last_n)
 
         return path
+
+    @staticmethod
+    def has_checkpoint(directory: Path) -> bool:
+        """Agree on whether full resume takes precedence over an initialization checkpoint."""
+        _check_replacements(directory)
+        found = bool(checkpoint_files(directory)) or any(
+            _DCP_NAME.match(p.name) and (p / ShardedCheckpointManager.META).is_file()
+            for p in directory.glob("step_*.dcp"))
+        if len(set(_reports(found))) != 1:
+            raise RuntimeError("Checkpoint visibility differs across ranks before initialization")
+        return found
+
+    def _check_encoding(self, path: Path, step: int) -> None:
+        """Do not create two independently loadable representations of one step."""
+        for other_step, other in checkpoint_files(self.checkpoint_dir):
+            if other_step == step and other != path:
+                raise RuntimeError(f"Step {step} already exists as {other.name}. Cannot also write {path.name}.")
 
     def load_latest(
         self,
@@ -421,11 +463,22 @@ class CheckpointManager:
         Only checkpoint_dir (durable storage) is searched, never an async manager's SHM directory: SHM is ephemeral
         scratch, and checkpoints there may belong to other runs or be partially written.
         """
-        checkpoints = checkpoint_files(self.checkpoint_dir)
-        if not checkpoints:
+        _check_replacements(self.checkpoint_dir)
+        files = checkpoint_files(self.checkpoint_dir)
+        latest_step = max((step for step, _ in files), default=-1)
+        matches = [path for step, path in files if step == latest_step]
+        sharded = [d.name for d in self.checkpoint_dir.glob("step_*.dcp")
+                   if (m := _DCP_NAME.match(d.name)) and int(m[1]) >= latest_step]
+        choices = _reports((tuple(sorted(p.name for p in matches)), tuple(sorted(sharded))))
+        if len(set(choices)) != 1:
+            raise RuntimeError(f"Checkpoint candidates differ across ranks: {choices}")
+        if sharded:
+            raise RuntimeError(f"{sharded} indicate a sharded checkpoint. Resume it with --fsdp2.")
+        if not files:
             return None
-
-        _, latest = checkpoints[-1]
+        if len(matches) != 1:
+            raise RuntimeError(f"Multiple checkpoints for step {latest_step} in {self.checkpoint_dir}: {matches}")
+        latest = matches[0]
         logger.info("Loading checkpoint: %s", latest)
 
         # Unwrap DDP and torch.compile to get the base model
@@ -436,6 +489,8 @@ class CheckpointManager:
 
         # A TP rank slices its shards out of the full tensors on the CPU (load_state_dict copies them to the device)
         state = load_checkpoint_file(latest, "cpu" if has_tp_shards(raw_model) else device, self.rank)
+        if state.get("step") != latest_step:
+            raise ValueError(f"{latest.name} contains step {state.get('step')}, expected {latest_step}")
         _load_states(raw_model, muon_opt, adamw_opt, state)
 
         step = state["step"]
@@ -446,18 +501,21 @@ class CheckpointManager:
 
     # -- Helpers ---------------------------------------------------------------
 
-    def _cleanup_old(self, keep: int = 5) -> None:
-        """Remove old checkpoints, keeping the most recent ``keep`` (<=0 keeps all)."""
+    def _prune_files(self, directory: Path, keep: int, protect: int | None = None) -> None:
+        """Count distinct numeric steps across encodings. Unmanaged and partial files are left alone."""
         if keep <= 0:
             return
-        checkpoints = sorted(self.checkpoint_dir.glob("step_*.pt"))
-        if len(checkpoints) > keep:
-            for old_ckpt in checkpoints[:-keep]:
+        files = checkpoint_files(directory)
+        retained = set(sorted({step for step, _ in files})[-keep:])
+        for step, path in files:
+            if step not in retained and step != protect:
                 try:
-                    old_ckpt.unlink()
-                    logger.debug("Removed old checkpoint: %s", old_ckpt)
-                except OSError as e:
-                    logger.warning("Failed to remove %s: %s", old_ckpt, e)
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Failed to remove rotated checkpoint %s: %s", path, exc)
+
+    def _cleanup_old(self, keep: int = 5) -> None:
+        self._prune_files(self.checkpoint_dir, keep)
 
 
 def _scheduler_state(scheduler: Any) -> dict[str, Any]:
@@ -499,7 +557,7 @@ class AsyncCheckpointManager(CheckpointManager):
       _bg_worker (daemon thread):
         1. torch.save to /dev/shm (RAM bandwidth, ~300 GB/s)
         2. Optionally compress with zstd
-        3. Rotate old checkpoints
+        3. Copy and rename on disk, then rotate by distinct step
 
       save_blocking():
         SIGTERM path — synchronous save, no background thread.
@@ -526,13 +584,13 @@ class AsyncCheckpointManager(CheckpointManager):
         self.compress = compress
         self._queue: Queue[Any] = Queue(maxsize=5)
         self._worker: Optional[threading.Thread] = None
-        self._saved_checkpoints: list[tuple[int, Path]] = []  # (step, path) for rotation
-        self._on_disk: set[int] = set()  # steps whose checkpoint reached checkpoint_dir (async manager)
+        self._failure: str | None = None
+        self._failed_copy: tuple[int, str] | None = None
+        self._rotation_lock = threading.Lock()
         self._has_zstd: Optional[bool] = None
 
         if rank == 0:
             self.shm_dir.mkdir(parents=True, exist_ok=True)
-            self._scan_existing()
             self._worker = threading.Thread(
                 target=self._bg_worker, name="async-ckpt", daemon=True
             )
@@ -574,8 +632,7 @@ class AsyncCheckpointManager(CheckpointManager):
             raw_model = raw_model._orig_mod
         states = _save_states(raw_model, muon_opt, adamw_opt, self.rank)
         if self.rank != 0:
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.barrier()
+            self._check_worker()
             return None
         if states is None:
             raise RuntimeError("checkpoint save: rank 0 collected no model state")
@@ -598,9 +655,8 @@ class AsyncCheckpointManager(CheckpointManager):
 
         clone_time = time.time() - t0
 
-        # ── Barrier: all ranks sync after CPU clone ──
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            dist.barrier()
+        # The clone is complete. All ranks also learn of any earlier disk failure here.
+        self._check_worker()
 
         # ── Warn on backpressure ──
         queue_depth = self._queue.qsize()
@@ -630,65 +686,56 @@ class AsyncCheckpointManager(CheckpointManager):
         extra: Optional[dict[str, Any]] = None,
     ) -> Optional[Path]:
         """SIGTERM path: synchronous save, no background thread."""
-        path = super().save(
+        return super().save(
             step, model, muon_opt, adamw_opt, scheduler,
             tokens_consumed, data_state, extra,
         )
-        # Register in bookkeeping so rotation tracks it
-        if path is not None:
-            self._saved_checkpoints.append((step, path))
-            self._rotate_old()
-        return path
 
-    # ── Background worker ────────────────────────────────────────────────
+    def _check_worker(self) -> None:
+        """Collective at save and shutdown. A background error invalidates the save on every rank."""
+        errors = [self._failure]
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.broadcast_object_list(errors, src=0)
+        if errors[0] is not None:
+            raise RuntimeError(errors[0])
 
     def _bg_worker(self) -> None:
-        """Background: serialize to SHM, optionally compress, rotate."""
+        """Drain the queue even after failure so a producer cannot get stuck behind a dead worker."""
         while True:
-            try:
-                item = self._queue.get(timeout=1.0)
-            except Empty:
-                continue
-
+            item = self._queue.get()
             if item is _SHUTDOWN:
-                # Drain remaining items
-                while not self._queue.empty():
-                    try:
-                        remaining = self._queue.get_nowait()
-                        if remaining is not _SHUTDOWN:
-                            self._process_item(remaining)
-                    except Empty:
-                        break
-                break
+                return
+            if self._failure is None:
+                try:
+                    self._process_item(item)
+                except Exception as exc:
+                    self._failure = f"Async checkpoint step {item[0]} failed: {exc}"
+                    logger.exception(self._failure)
+            del item  # release the CPU snapshot while waiting for the next save
 
-            self._process_item(item)
-
-    def _persist_to_disk(self, src: Path, step: int) -> bool:
-        """Atomically copy a checkpoint from SHM to checkpoint_dir for durability; True if it reached disk.
-
-        Writes to a .tmp file first, then renames. If the process dies during
-        the copy, the partial .tmp file won't be picked up by load_latest().
-        """
+    def _persist_to_disk(self, src: Path, step: int) -> None:
+        """Publish on disk before counting this step toward retention. Keep the scratch copy on failure."""
         dest = self.checkpoint_dir / src.name
+        self._check_encoding(dest, step)
         tmp = dest.with_suffix(dest.suffix + ".tmp")
         try:
             shutil.copy2(str(src), str(tmp))
             tmp.rename(dest)
-            self._on_disk.add(step)
+        except OSError as exc:
+            message = f"Failed to persist step {step} to disk: {exc}. The new checkpoint is in scratch only."
+            logger.error(message)
+            self._failed_copy = (step, message)
+            # A changed retention limit must not retire any durable copy on a failed publication.
+            with self._rotation_lock:
+                self._prune_files(self.shm_dir, self.keep_last_n, protect=step)
+            return
+        else:
+            if self._failed_copy is not None and step >= self._failed_copy[0]:
+                self._failed_copy = None
             logger.info("Checkpoint step %d: persisted to %s", step, dest)
-            return True
-        except OSError as e:
-            logger.error(
-                "Failed to persist step %d to disk: %s. It stays in SHM only; the older checkpoints on disk "
-                "are kept until newer ones reach disk.", step, e,
-            )
-            # Clean up partial temp file
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
-            return False
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._cleanup_old(keep=self.keep_last_n)
 
     def _process_item(self, item: tuple[int, dict[str, Any]]) -> None:
         """Write checkpoint to SHM, optionally compress, then persist to disk."""
@@ -701,14 +748,8 @@ class AsyncCheckpointManager(CheckpointManager):
         try:
             torch.save(state, shm_tmp)
             shm_tmp.rename(shm_path)
-        except Exception as e:
-            logger.error("Background save failed for step %d: %s", step, e)
-            if shm_tmp.exists():
-                try:
-                    shm_tmp.unlink()
-                except OSError:
-                    pass
-            return
+        finally:
+            shm_tmp.unlink(missing_ok=True)
 
         save_time = time.time() - t0
         file_size = shm_path.stat().st_size
@@ -724,7 +765,6 @@ class AsyncCheckpointManager(CheckpointManager):
                     ["zstd", "-3", "-T0", "-f", str(shm_path), "-o", str(zst_path)],
                     check=True, capture_output=True,
                 )
-                shm_path.unlink()
                 zst_size = zst_path.stat().st_size
                 compress_time = time.time() - t1
                 logger.info(
@@ -733,14 +773,13 @@ class AsyncCheckpointManager(CheckpointManager):
                     step, file_size / 1e6, zst_size / 1e6,
                     100 * zst_size / file_size, save_time, compress_time,
                 )
-                self._saved_checkpoints.append((step, zst_path))
-                self._persist_to_disk(zst_path, step)
+                shm_path.unlink()
+                shm_path = zst_path
             except (subprocess.CalledProcessError, OSError) as e:
                 logger.warning(
                     "Compression failed for step %d: %s. Keeping uncompressed.", step, e,
                 )
-                self._saved_checkpoints.append((step, shm_path))
-                self._persist_to_disk(shm_path, step)
+                zst_path.unlink(missing_ok=True)
         else:
             if skip_compress and self.compress:
                 logger.info(
@@ -753,92 +792,47 @@ class AsyncCheckpointManager(CheckpointManager):
                     "Checkpoint step %d: %.0f MB in SHM, save=%.1fs",
                     step, file_size / 1e6, save_time,
                 )
-            self._saved_checkpoints.append((step, shm_path))
-            self._persist_to_disk(shm_path, step)
 
-        self._rotate_old()
+        self._persist_to_disk(shm_path, step)
 
-    def _rotate_old(self) -> None:
-        """Keep the newest ``keep_last_n`` checkpoints in SHM, and the newest ``keep_last_n`` that reached disk on disk.
-
-        Disk copies are rotated only by newer checkpoints that themselves reached disk, so a persist that fails (a full
-        disk) never pushes a durable checkpoint out of checkpoint_dir, where load_latest looks.
-        """
-        if self.keep_last_n <= 0:
+    def _cleanup_old(self, keep: int = 5) -> None:
+        """Count distinct, published steps across both encodings, including blocking stop saves."""
+        if keep <= 0:
             return
-        entries = sorted(self._saved_checkpoints, key=lambda x: x[0])
-        newest = {step for step, _ in entries[-self.keep_last_n:]}
-        durable = [step for step, _ in entries if step in self._on_disk]
-        keep_disk = set(durable[-self.keep_last_n:])
-        kept: list[tuple[int, Path]] = []
-        for step, path in entries:
-            if step in newest:
-                kept.append((step, path))
-                continue
-            if path.parent == self.shm_dir:
-                try:
-                    if path.is_file():
-                        path.unlink()
-                    elif path.is_dir():
-                        shutil.rmtree(path)
-                except OSError as e:
-                    logger.warning("Failed to delete SHM checkpoint step %d: %s", step, e)
-            disk_path = self.checkpoint_dir / path.name
-            if step in keep_disk and disk_path.exists():
-                kept.append((step, disk_path))  # still one of the newest checkpoints on disk
-                continue
-            try:
-                if disk_path.exists():
-                    disk_path.unlink()
-            except OSError as e:
-                logger.warning("Failed to delete disk checkpoint step %d: %s", step, e)
-            self._on_disk.discard(step)
-            logger.info("Rotated out checkpoint step %d", step)
-        self._saved_checkpoints = kept
-
-    def _scan_existing(self) -> None:
-        """Scan SHM and checkpoint_dir for existing checkpoints.
-
-        Tracks both so rotation works correctly even after resume with
-        empty SHM (e.g. node restart clears /dev/shm).
-        """
-        seen_steps: set[int] = set()
-        for search_dir in [self.shm_dir, self.checkpoint_dir]:
-            if not search_dir.exists():
-                continue
-            for pattern in ["step_*.pt", "step_*.pt.zst"]:
-                for ckpt in search_dir.glob(pattern):
-                    name = ckpt.name.replace(".pt.zst", "").replace(".pt", "")
-                    try:
-                        step = int(name.replace("step_", ""))
-                    except ValueError:
-                        continue
-                    # Prefer SHM copy if both exist (avoids double-counting)
-                    if step not in seen_steps:
-                        self._saved_checkpoints.append((step, ckpt))
-                        seen_steps.add(step)
-        self._saved_checkpoints.sort(key=lambda x: x[0])
-        for step, ckpt in self._saved_checkpoints:
-            if (self.checkpoint_dir / ckpt.name).exists():
-                self._on_disk.add(step)
-        if self._saved_checkpoints:
-            logger.info(
-                "Found %d existing checkpoints (SHM + disk)",
-                len(self._saved_checkpoints),
-            )
+        with self._rotation_lock:
+            super()._cleanup_old(keep)
+            protect = self._failed_copy[0] if self._failed_copy is not None else None
+            self._prune_files(self.shm_dir, keep, protect)
 
     def shutdown(self) -> None:
-        """Drain queue and stop background worker."""
-        if self._worker is None or not self._worker.is_alive():
-            return
-        logger.info("Shutting down async checkpoint worker...")
-        self._queue.put(_SHUTDOWN)
-        self._worker.join(timeout=120)
-        if self._worker.is_alive():
-            logger.warning("Async checkpoint worker did not finish within timeout")
+        """Drain queued saves and report any error to all ranks before acknowledging a stop."""
+        if self._worker is not None and self._worker.is_alive():
+            try:
+                self._queue.put(_SHUTDOWN, timeout=120)
+            except Full:
+                self._failure = self._failure or "Async checkpoint queue did not drain within timeout"
+            else:
+                self._worker.join(timeout=120)
+                if self._worker.is_alive():
+                    self._failure = self._failure or "Async checkpoint worker did not finish within timeout"
+        # A later successful copy or blocking stop save can supersede a transient disk error.
+        if self._failure is None and self._failed_copy is not None:
+            step, message = self._failed_copy
+            if not any(s > step for s, _ in checkpoint_files(self.checkpoint_dir)):
+                self._failure = message
+        self._check_worker()
 
 
 _DCP_NAME = re.compile(r"^step_(\d{8})\.dcp$")
+
+
+def _check_replacements(directory: Path) -> None:
+    """A failed replacement can leave the only good generation under its backup name."""
+    here = [p.name for p in directory.glob("step_*.dcp.old") if _DCP_NAME.fullmatch(p.stem)]
+    backups = {name for names in _reports(here) for name in names}
+    if backups:
+        raise RuntimeError(f"Unresolved sharded checkpoint replacement: {sorted(backups)}. "
+                           "Reconcile the complete generation on every replica before resuming.")
 
 
 class ShardedCheckpointManager(CheckpointManager):
@@ -895,63 +889,114 @@ class ShardedCheckpointManager(CheckpointManager):
 
         require_finite_params(model, f"sharded checkpoint step {step}")
         path = self.checkpoint_dir / f"step_{step:08d}.dcp"
+        _check_replacements(self.checkpoint_dir)
+        occupied = _reports(path.exists())
+        replacing = all(occupied)
+        if any(occupied) and not replacing:
+            raise RuntimeError(f"Sharded checkpoint {path.name} already exists on only some replicas. "
+                               "Reconcile the saved generations before retrying this step.")
+        if replacing and path not in self._common_steps():
+            raise RuntimeError(f"Cannot replace an incomplete sharded checkpoint: {path}")
+        generation = _reports(uuid.uuid4().hex if self.rank == 0 else None)[0]
         tmp = path.with_name(path.name + ".tmp")
-        if self.leader and tmp.exists():
-            shutil.rmtree(tmp)  # an earlier interrupted save of this very step
-        _barrier()
+        with _publication("Sharded checkpoint setup"):
+            if self.leader and tmp.exists():
+                shutil.rmtree(tmp)  # an earlier interrupted save of this very step
         t0 = time.time()
-        if self.writer:
-            raw = _unwrap(model)
-            msd, osd = get_state_dict(raw, _stateful(muon_opt, adamw_opt))
-            dcp.save({"model": msd, "optim": osd}, checkpoint_id=str(tmp), process_group=self.group)
+        with _publication("Sharded checkpoint write"):
+            if self.writer:
+                raw = _unwrap(model)
+                msd, osd = get_state_dict(raw, _stateful(muon_opt, adamw_opt))
+                try:
+                    dcp.save({"model": msd, "optim": osd}, checkpoint_id=str(tmp), process_group=self.group)
+                except dcp.CheckpointException as exc:
+                    # This exception derives directly from BaseException. Inform the non-writing replicas too.
+                    raise RuntimeError(str(exc)) from exc
+            if self.leader:
+                meta: dict[str, Any] = {
+                    "step": step,
+                    "tokens_consumed": tokens_consumed,
+                    "scheduler": _scheduler_state(scheduler),
+                    "ns_coefficients": getattr(muon_opt, "_ns_coefficients", None),
+                    "world_size": dist.get_world_size() if dist.is_initialized() else 1,
+                    "generation_id": generation,
+                }
+                if data_state is not None:
+                    meta["data"] = data_state
+                if extra is not None:
+                    meta.update(extra)
+                _add_model_record(meta, _unwrap(model))
+                torch.save(meta, tmp / self.META)
+        self._publish(tmp, path, replacing)
         if self.leader:
-            meta: dict[str, Any] = {
-                "step": step,
-                "tokens_consumed": tokens_consumed,
-                "scheduler": _scheduler_state(scheduler),
-                "ns_coefficients": getattr(muon_opt, "_ns_coefficients", None),
-                "world_size": dist.get_world_size() if dist.is_initialized() else 1,
-            }
-            if data_state is not None:
-                meta["data"] = data_state
-            if extra is not None:
-                meta.update(extra)
-            _add_model_record(meta, _unwrap(model))
-            torch.save(meta, tmp / self.META)
-        _barrier()
-        if self.leader:
-            if path.exists():  # this step was saved before (a final save on a save step, a relaunched finished run)
-                old = path.with_name(path.name + ".old")
-                if old.exists():
-                    shutil.rmtree(old)
-                path.rename(old)
-                tmp.rename(path)
-                shutil.rmtree(old)
-            else:
-                tmp.rename(path)
             logger.info("Sharded checkpoint saved: %s (%.1fs)", path, time.time() - t0)
-            self._cleanup_old(keep=self.keep_last_n)
+        if self.keep_last_n > 0:
+            published = self._common_steps()
+            if path not in published:
+                raise RuntimeError(f"Sharded checkpoint {path.name} is missing after publication")
+            if self.leader:
+                self._retire_common([p for p in published if p.name <= path.name], self.keep_last_n)
         _barrier()
         return path if self.leader else None
 
     def save_blocking(self, **kwargs: Any) -> Optional[Path]:
         return self.save(**kwargs)
 
-    def latest(self) -> Optional[Path]:
-        """The newest complete ``step_*.dcp`` directory, or None. Node-local: the newest step complete on every node
-        (collective; a crash between two nodes' renames leaves them a step apart)."""
-        found = sorted(d for d in self.checkpoint_dir.glob("step_*.dcp")
-                       if _DCP_NAME.match(d.name) and (d / self.META).exists())
-        if self.group is None or not dist.is_initialized():
-            return found[-1] if found else None
+    def _publish(self, tmp: Path, path: Path, replacing: bool) -> None:
+        """Keep the prior generation until all replicas can see the replacement.
+
+        Live peers roll back together on an I/O error. A crash during the
+        exchange leaves a visible backup marker that blocks an unsafe relaunch.
+        """
+        old = path.with_name(path.name + ".old")
+        try:
+            if replacing:
+                with _publication("Sharded checkpoint backup"):
+                    if self.leader:
+                        path.rename(old)
+            with _publication("Sharded checkpoint rename"):
+                if self.leader:
+                    tmp.rename(path)
+            with _publication("Sharded checkpoint visibility"):
+                if not (path / self.META).is_file() or not (path / ".metadata").is_file():
+                    raise RuntimeError(f"Missing metadata after publication of {path.name}")
+        except Exception:
+            if replacing:
+                with _publication("Sharded checkpoint rollback"):
+                    if self.leader and old.exists():
+                        if path.exists():
+                            path.rename(tmp)
+                        old.rename(path)
+            raise
+        if replacing:
+            with _publication("Sharded checkpoint backup retirement"):
+                if self.leader:
+                    shutil.rmtree(old)
+
+    def _common_steps(self) -> list[Path]:
+        """Complete steps available on every replica, in step order. A partial publish cannot evict a shared step."""
+        _check_replacements(self.checkpoint_dir)
+        candidates = sorted(d for d in self.checkpoint_dir.glob("step_*.dcp") if _DCP_NAME.match(d.name))
+        found = [d for d in candidates if (d / self.META).is_file() and (d / ".metadata").is_file()]
         mine = {d.name for d in found}
-        everyone: list[Any] = [None] * dist.get_world_size()
-        dist.all_gather_object(everyone, sorted(mine))
+        partial = [d.name for d in candidates if d.name not in mine]
+        reports = _reports((sorted(mine), partial))
+        incomplete = sorted({name for _, errors in reports for name in errors})
+        if incomplete:
+            raise RuntimeError(f"Sharded checkpoint directories are missing metadata: {incomplete}")
+        everyone = [names for names, _ in reports]
         common = set(mine).intersection(*[set(e) for e in everyone])
-        if common != mine and found:
-            logger.warning("Node-local checkpoints differ across nodes; resuming from the newest common one (%s)",
-                           max(common) if common else "none")
-        return self.checkpoint_dir / max(common) if common else None
+        if not common and any(everyone):
+            raise RuntimeError("Distributed checkpoints exist but have no common step across replicas. "
+                               "Restore one complete step on every node before resuming.")
+        if common != mine:
+            logger.warning("Node-local checkpoints differ across nodes. Newest common step: %s", max(common))
+        return [d for d in found if d.name in common]
+
+    def latest(self) -> Optional[Path]:
+        """Newest complete sharded checkpoint present on all nodes, or None for a fresh run."""
+        steps = self._common_steps()
+        return steps[-1] if steps else None
 
     def load_latest(
         self,
@@ -964,16 +1009,20 @@ class ShardedCheckpointManager(CheckpointManager):
         from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict, set_state_dict
 
         latest = self.latest()
+        expected = int(latest.stem.removeprefix("step_")) if latest else -1
+        plain = max((s for s, _ in checkpoint_files(self.checkpoint_dir)), default=-1)
+        newest = max(_reports(plain))
+        if newest >= 0 and newest >= expected:
+            raise RuntimeError(f"{self.checkpoint_dir} has an unsharded checkpoint at step {newest}. "
+                               "An FSDP2 run resumes only from step_*.dcp.")
         if latest is None:
-            unsharded = sorted(self.checkpoint_dir.glob("step_*.pt")) + sorted(self.checkpoint_dir.glob("step_*.pt.zst"))
-            if unsharded:
-                raise RuntimeError(
-                    f"{self.checkpoint_dir} holds unsharded checkpoints ({unsharded[-1].name}) but no sharded ones; "
-                    "an FSDP2 run resumes only from step_*.dcp (refusing to start over at step 0)")
             return None
         logger.info("Loading sharded checkpoint: %s", latest)
-        raw = _unwrap(model)
         meta = torch.load(latest / self.META, map_location="cpu", weights_only=False)
+        versions = _reports((meta.get("step"), meta.get("tokens_consumed"), meta.get("generation_id")))
+        if len(set(versions)) != 1 or versions[0][0] != expected:
+            raise ValueError(f"{latest.name} has inconsistent checkpoint metadata across replicas: {versions}")
+        raw = _unwrap(model)
         _check_recorded_numerics(raw, meta, sharded=True)
         optimizers = _stateful(muon_opt, adamw_opt)
         msd, osd = get_state_dict(raw, optimizers)
@@ -1000,12 +1049,8 @@ class ShardedCheckpointManager(CheckpointManager):
                     meta.get("tokens_consumed", 0) / 1e9, meta.get("world_size"))
         return meta
 
-    def _cleanup_old(self, keep: int = 5) -> None:
-        """Remove old sharded checkpoints, keeping the newest ``keep`` (<=0 keeps all). Only directories named
-        ``step_XXXXXXXX.dcp`` directly inside the checkpoint dir, holding a DCP ``.metadata``, are removed."""
-        if keep <= 0:
-            return
-        found = sorted(d for d in self.checkpoint_dir.glob("step_*.dcp") if _DCP_NAME.match(d.name))
+    def _retire_common(self, found: list[Path], keep: int) -> None:
+        """Only retire checkpoint directories acknowledged by all replicas."""
         for old in found[:-keep]:
             if old.parent != self.checkpoint_dir or not old.is_dir() or not (old / ".metadata").exists():
                 logger.warning("Not removing %s: not a complete sharded checkpoint", old)

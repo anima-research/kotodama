@@ -2,7 +2,8 @@
 
 A kotodama checkpoint is a ``torch.save`` dict: ``{"model": state_dict, "step",
 "tokens_consumed"}`` plus ``"optimizer"``/``"scheduler"`` for resumable training
-checkpoints. Files may be zstd-compressed (``.pt.zst``). The pickles contain
+checkpoints. The hybrid trainer uses separate ``muon_optimizer`` and
+``adamw_optimizer`` entries. Files may be zstd-compressed (``.pt.zst``). The pickles contain
 only torch/collections objects, so they load independent of package layout.
 
 Published weights use the Hugging Face layout instead: a directory with
@@ -217,9 +218,6 @@ def decompress_cached(path: str | Path) -> Path:
     path = resolve(path)
     if path.suffix != ".zst":
         return path
-    beside = path.with_suffix("")
-    if beside.exists():
-        return beside
     tmp_dir = Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "kotodama_checkpoints"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     # Key on the SOURCE (absolute path + size + mtime), not the basename: every
@@ -227,7 +225,7 @@ def decompress_cached(path: str | Path) -> Path:
     # serve one run's weights for another's.
     st = path.stat()
     key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
-    out = tmp_dir / f"{key}_{beside.name}"
+    out = tmp_dir / f"{key}_{path.stem}"
     if out.exists():
         return out
     # Process-unique partial + atomic rename: racing shards never read a half file.
@@ -265,7 +263,7 @@ def info(path: str | Path) -> dict[str, Any]:
         "params_b": round(sum(t.numel() for t in tensors) / 1e9, 4),
         "dtypes": sorted({str(t.dtype) for t in tensors}),
         "attn_res": any("attn_res" in k for k in state),
-        "has_optimizer": "optimizer" in ckpt,
+        "has_optimizer": any(key in ckpt for key in ("optimizer", "muon_optimizer", "adamw_optimizer")),
     }
 
 
@@ -284,15 +282,18 @@ def strip(src: str | Path, dst: str | Path, *, bf16: bool = False) -> Path:
     out = {"model": state, "step": ckpt.get("step"), "tokens_consumed": ckpt.get("tokens_consumed")}
     if "model_record" in ckpt:
         out["model_record"] = ckpt["model_record"]
-    compress = dst.suffix == ".zst"
-    pt_path = dst.with_suffix("") if compress else dst
-    tmp = pt_path.with_name(pt_path.name + ".tmp")
-    torch.save(out, tmp)
-    tmp.rename(pt_path)
-    if compress:
-        if shutil.which("zstd") is None:
-            raise RuntimeError("zstd not on PATH")
-        subprocess.run(["zstd", "-T0", "-q", "-f", str(pt_path), "-o", str(dst), "--rm"], check=True)
+    # The plain sibling of a compressed destination can be the source itself.
+    # A same-filesystem link publishes the complete file without replacing a concurrent writer.
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".strip-") as temp:
+        plain = Path(temp) / "model.pt"
+        torch.save(out, plain)
+        ready = plain
+        if dst.suffix == ".zst":
+            if shutil.which("zstd") is None:
+                raise RuntimeError("zstd not on PATH")
+            ready = plain.with_suffix(".pt.zst")
+            subprocess.run(["zstd", "-T0", "-q", str(plain), "-o", str(ready)], check=True)
+        os.link(ready, dst)
     return dst
 
 

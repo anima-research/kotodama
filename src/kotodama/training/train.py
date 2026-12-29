@@ -433,9 +433,6 @@ def _upload_checkpoint_to_hf(
     try:
         from huggingface_hub import HfApi
 
-        api = HfApi()
-        api.create_repo(repo_id, repo_type="model", exist_ok=True, private=True)
-
         ckpt_name = f"step_{step:08d}"
         candidates = [
             checkpoint_dir / f"{ckpt_name}.pt.zst",
@@ -446,6 +443,8 @@ def _upload_checkpoint_to_hf(
             logger.warning("HF upload: final checkpoint not found at %s", checkpoint_dir)
             return
 
+        api = HfApi()
+        api.create_repo(repo_id, repo_type="model", exist_ok=True, private=True)
         logger.info("Uploading %s to %s ...", ckpt_path.name, repo_id)
         api.upload_file(
             path_or_fileobj=str(ckpt_path),
@@ -787,6 +786,8 @@ def train(args: argparse.Namespace) -> None:
             logger.info("CPT weights loaded (step %d, %.2fB tokens from prior run)",
                         weight_state.get("step", -1),
                         weight_state.get("tokens_consumed", 0) / 1e9)
+        # A full input can include both optimizers. Only the copied model weights belong to this run.
+        del cleaned_state, model_state, weight_state
 
     # -- Warm resume (model weights only; step, data and schedule reset) ----------
     if getattr(args, "resume_warm", None):
@@ -813,12 +814,14 @@ def train(args: argparse.Namespace) -> None:
                 ckpt.get("step", -1),
                 ckpt.get("tokens_consumed", 0) / 1e9,
             )
+        del cleaned_state, model_state, ckpt
 
     # -- NCA → language transition ---------------------------------------------
     # Skip if checkpoint dir already has saves (restart after preemption).
     if args.reset_routing_layers and not args.resume_nca:
         raise ValueError("--reset_routing_layers only applies at the NCA -> language handoff (needs --resume_nca)")
-    _has_existing_ckpts = (any(Path(args.checkpoint_dir).glob("step_*.pt")) or any(Path(args.checkpoint_dir).glob("step_*.pt.zst"))) if args.checkpoint_dir else False
+    _has_existing_ckpts = bool(args.resume_nca and args.checkpoint_dir and
+                               CheckpointManager.has_checkpoint(Path(args.checkpoint_dir)))
     if args.resume_nca and not _has_existing_ckpts:
         if is_main:
             logger.info("Loading NCA checkpoint: %s", args.resume_nca)
@@ -831,13 +834,11 @@ def train(args: argparse.Namespace) -> None:
         nca_model_state = nca_state.get("model", nca_state)
 
         # Strip _orig_mod. prefix from torch.compile'd checkpoints
-        cleaned_state: dict[str, torch.Tensor] = {}
-        for k, v in nca_model_state.items():
-            clean_key = k.replace("_orig_mod.", "")
-            cleaned_state[clean_key] = v
+        cleaned_state = {k.replace("_orig_mod.", ""): v for k, v in nca_model_state.items()}
         # strict=False: AttnRes params (queries, norms) won't be in NCA checkpoint
         # and stay at their defaults (zero queries = uniform weighting, ones for norms)
         missing, unexpected = model.load_state_dict(cleaned_state, strict=False)
+        del cleaned_state, nca_model_state, nca_state
         if is_main:
             if missing:
                 logger.info("NCA load — missing keys (expected for AttnRes): %d keys", len(missing))
@@ -1272,12 +1273,28 @@ def train(args: argparse.Namespace) -> None:
     start_step = 0
     tokens_consumed = 0
     ckpt_state = ckpt_mgr.load_latest(model, muon_opt, adamw_opt, device)
+    if _has_existing_ckpts and ckpt_state is None:
+        raise RuntimeError("NCA initialization was skipped for full resume but no checkpoint could be loaded")
     if ckpt_state is not None and config.attn_res and config.attn_res_gain == "folded":
         # A folded run's own checkpoint: a no-op (its gains are already 1).
         fold_attn_res_gains_after_load(raw_model, [muon_opt, adamw_opt])
     if ckpt_state is not None:
         start_step = ckpt_state["step"] + 1
         tokens_consumed = ckpt_state.get("tokens_consumed", 0)
+        if start_step >= loop_end:
+            if is_main:
+                logger.info("Checkpoint step %d covers the requested end step %d. Leaving it in place.",
+                            start_step - 1, loop_end - 1)
+            if hasattr(ckpt_mgr, "shutdown"):
+                ckpt_mgr.shutdown()
+            if is_main and start_step == loop_end and getattr(args, "hf_upload_repo", None):
+                _upload_checkpoint_to_hf(
+                    repo_id=args.hf_upload_repo, checkpoint_dir=Path(args.checkpoint_dir),
+                    step=start_step - 1, tokens_consumed=tokens_consumed,
+                    config_file=getattr(args, "_config_file", None),
+                )
+            cleanup_distributed()
+            return
         # Restore data loader position
         if "data" in ckpt_state and hasattr(dataset, "load_state_dict"):
             dataset.load_state_dict(ckpt_state["data"])
@@ -1392,6 +1409,9 @@ def train(args: argparse.Namespace) -> None:
             monitor.set_probe_batch(_probe_obj[0])
             if is_main:
                 logger.info("Geo monitor sharded over %d ranks", dist.get_world_size())
+
+    # The model, optimizers, data and probe own their live state. Release the checkpoint's extra device copy.
+    del ckpt_state
 
     # -- Wandb logger (rank 0 only) -------------------------------------------
     wb: Optional[WandbLogger] = None
@@ -1527,6 +1547,7 @@ def train(args: argparse.Namespace) -> None:
 
     model.train()
     step_t0 = time.time()
+    interval_start_tokens = tokens_consumed
     log_loss_accum = 0.0
     log_loss_rank0_accum = 0.0
     if is_main:
@@ -1567,6 +1588,7 @@ def train(args: argparse.Namespace) -> None:
         if is_main:
             logger.info("Manual garbage collection: automatic off, a full collection every %d steps on every rank",
                         _manual_gc)
+    last_periodic_step: int | None = None
     for step in range(start_step, loop_end):
         # Start profiler at the configured step
         if _profiler is None and is_main and step == getattr(args, "profile_start_step", -1) and getattr(args, "profile", False):
@@ -1826,7 +1848,10 @@ def train(args: argparse.Namespace) -> None:
             elapsed = time.time() - step_t0
             avg_loss = log_loss_accum / max(log_steps, 1)
             avg_z_loss = log_z_loss_accum / max(log_steps, 1)
-            tokens_per_sec = (log_steps * current_tokens_per_step) / max(elapsed, 1e-6)
+            # Accumulation can change inside a log window, and the first window after a resume can be short.
+            interval_tokens = tokens_consumed - interval_start_tokens
+            window_metrics = {"train/log_window_steps": log_steps, "train/log_window_tokens": interval_tokens}
+            tokens_per_sec = interval_tokens / max(elapsed, 1e-6)
             iters_per_sec = log_steps / max(elapsed, 1e-6)
             lrs = scheduler.get_last_lr()
             gpu_mem = torch.cuda.max_memory_allocated(device) / 1e9
@@ -1878,6 +1903,7 @@ def train(args: argparse.Namespace) -> None:
                     step_time_s=elapsed / max(log_steps, 1),
                 )
                 wb.log_custom(step, {
+                    **window_metrics,
                     "perf/mfu": mfu,
                     "perf/data_wait_s_per_step": data_wait_per_step,
                 })
@@ -1887,6 +1913,7 @@ def train(args: argparse.Namespace) -> None:
                 hm_log(
                     step,
                     **{"train/loss": avg_loss, "train/grad_norm": _grad_norm_scalar,
+                       **window_metrics,
                        "train/loss_rank0": log_loss_rank0_accum / max(log_steps, 1),
                        "train/perplexity": math.exp(min(avg_loss, 20)),
                        "train/loss_max": _loss_win_max,
@@ -1922,6 +1949,7 @@ def train(args: argparse.Namespace) -> None:
             _gn_win_clipped = torch.zeros((), device=device)
             _loss_win_max = -math.inf
             log_steps = 0
+            interval_start_tokens = tokens_consumed
             log_data_wait = 0.0
             step_t0 = time.time()
 
@@ -1997,6 +2025,7 @@ def train(args: argparse.Namespace) -> None:
                 data_state=data_state,
                 extra=_extra or None,
             )
+            last_periodic_step = step
 
         if weight_saves is not None and weight_saves.due(tokens_consumed):
             save_weights_only(Path(args.checkpoint_dir) / "weights", step, model,
@@ -2036,12 +2065,10 @@ def train(args: argparse.Namespace) -> None:
             if args.save_every <= 0:
                 if is_main:
                     logger.info("Stop request — exiting, checkpoint skipped (save_every<=0)")
-                mark_stop_saved(stop_file, is_main)
                 break
             if should_save:  # this step's periodic save already holds it (the same on every rank)
                 if is_main:
                     logger.info("Stop request — exiting; step %d was just saved", step)
-                mark_stop_saved(stop_file, is_main)
                 break
             if is_main:
                 logger.info("Stop request — saving checkpoint at step %d", step)
@@ -2065,7 +2092,6 @@ def train(args: argparse.Namespace) -> None:
                 data_state=data_state,
                 extra=_extra_sigterm or None,
             )
-            mark_stop_saved(stop_file, is_main)
             break
 
     # -- Final -----------------------------------------------------------------
@@ -2073,20 +2099,8 @@ def train(args: argparse.Namespace) -> None:
     # save_every <= 0 disables ALL saves (benchmark/canary runs): a 7B final
     # checkpoint is ~30GB+, more than a small root filesystem holds, and an
     # ENOSPC on that final save crashes a run that already completed.
-    if not stopping and args.save_every <= 0:
-        if is_main:
-            logger.info(
-                "Training complete: %d steps, %.2fB tokens (no checkpoint — save_every<=0)",
-                total_steps, tokens_consumed / 1e9,
-            )
-    elif not stopping:
-        if is_main:
-            logger.info(
-                "Training complete: %d steps%s, %.2fB tokens",
-                loop_end,
-                f" (stopped early; schedule {total_steps})" if loop_end < total_steps else "",
-                tokens_consumed / 1e9,
-            )
+    # A periodic save can already own the final step, including its data cursor and probe.
+    if not stopping and args.save_every > 0 and start_step < loop_end and last_periodic_step != loop_end - 1:
         data_state = _current_data_state()
         _extra_final: dict[str, Any] = {}
         if monitor is not None and monitor._probe_batch is not None:
@@ -2109,6 +2123,18 @@ def train(args: argparse.Namespace) -> None:
     # Flush async checkpoint queue before shutting down
     if hasattr(ckpt_mgr, "shutdown"):
         ckpt_mgr.shutdown()
+    if stopping:
+        mark_stop_saved(stop_file, is_main)
+
+    if is_main and not stopping:
+        completed_steps = max(start_step, loop_end)
+        logger.info(
+            "Training complete: %d steps%s, %.2fB tokens%s",
+            completed_steps,
+            f" (stopped early, schedule {total_steps})" if completed_steps < total_steps else "",
+            tokens_consumed / 1e9,
+            " (no checkpoint — save_every<=0)" if args.save_every <= 0 else "",
+        )
 
     # Upload final checkpoint to HuggingFace
     if is_main and not stopping and getattr(args, "hf_upload_repo", None):
