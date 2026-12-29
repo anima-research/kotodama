@@ -1688,20 +1688,7 @@ def train(args: argparse.Namespace) -> None:
             from kotodama.training.tensor_parallel import sync_tp_replicated_grads
             sync_tp_replicated_grads(raw_model, tp_group)
 
-        # Gradient clipping — TP-aware norm when TP is active
-        if args.gradient_clip > 0:
-            if tp_group is not None:
-                from kotodama.training.tensor_parallel import tp_clip_grad_norm
-                grad_norm = tp_clip_grad_norm(model, args.gradient_clip, tp_group)
-            else:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), args.gradient_clip
-                )
-        elif use_fsdp2:
-            # max_norm=inf: the total norm of the sharded grads, and a x1.0 (exact) scale
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
-        else:
-            grad_norm = _compute_grad_norm(model.parameters())
+        grad_norm = step_grad_norm(model, args.gradient_clip, tp_group=tp_group, sharded=use_fsdp2)
         if is_dtensor(grad_norm):
             grad_norm = grad_norm.full_tensor()
 
@@ -2216,6 +2203,21 @@ class _NoOpOptimizer:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         pass
+
+
+def step_grad_norm(model: torch.nn.Module, gradient_clip: float, tp_group: Any = None,
+                   sharded: bool = False) -> Any:
+    """The step's total gradient norm, taken before any clipping. ``gradient_clip > 0`` also clips the gradients to it
+    (the TP-aware norm under ``tp_group``). ``gradient_clip == 0`` measures only and leaves every gradient as it is,
+    a non-finite one included; ``sharded`` (FSDP2) takes the norm over the sharded gradients (a DTensor result)."""
+    if gradient_clip > 0:
+        if tp_group is not None:
+            from kotodama.training.tensor_parallel import tp_clip_grad_norm
+            return tp_clip_grad_norm(model, gradient_clip, tp_group)
+        return torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+    if sharded:
+        return torch.nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None])
+    return _compute_grad_norm(model.parameters())
 
 
 def _compute_grad_norm(params: Any) -> torch.Tensor:

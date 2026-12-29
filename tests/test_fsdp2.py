@@ -615,6 +615,47 @@ def test_hsdp_replicas_stay_identical(tmp_path):
     _spawn(_hsdp_worker, 4, tmp_path)
 
 
+def _grad_norm_worker(rank: int, world: int, init_file: str) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.train import step_grad_norm
+
+    _init(rank, world, init_file)
+    ref = _reference()
+    model = _sharded(ref, init_device_mesh("cpu", (world,)))
+    batch = _batch(0, 0)  # the same batch on every rank: the sharded (rank-mean) gradient equals the plain one
+    ref(batch, labels=batch)["loss"].backward()
+    model(batch, labels=batch)["loss"].backward()
+
+    def local_grads() -> list[torch.Tensor]:
+        return [p.grad.to_local().clone() for p in model.parameters() if p.grad is not None]
+
+    # finite gradients: the norm is the unsharded one, and the gradients are left as they are
+    before = local_grads()
+    norm = _full(step_grad_norm(model, 0.0, sharded=True))
+    want = torch.nn.utils.get_total_norm([p.grad for p in ref.parameters() if p.grad is not None])
+    assert _rel(norm, want) < 1e-6, (norm, want)
+    assert all(torch.equal(a, b) for a, b in zip(before, local_grads()))
+
+    # one inf element on one rank: the norm is inf, and every other gradient keeps its value (none turns NaN)
+    big = max((p for p in model.parameters() if p.grad is not None), key=lambda p: p.grad.to_local().numel())
+    if rank == 0:
+        big.grad.to_local().view(-1)[0] = float("inf")
+    before = local_grads()
+    norm = _full(step_grad_norm(model, 0.0, sharded=True))
+    assert math.isinf(norm.item()), norm
+    after = local_grads()
+    assert all(torch.equal(a, b) for a, b in zip(before, after))
+    assert not any(g.isnan().any() for g in after)
+    dist.destroy_process_group()
+
+
+def test_clip_zero_measures_the_sharded_grad_norm_only(tmp_path):
+    """--gradient_clip 0 under FSDP2: the step's grad norm is measured over the shards and no gradient is rescaled,
+    so one inf gradient element leaves every finite gradient finite."""
+    _spawn(_grad_norm_worker, 2, tmp_path)
+
+
 # ── sharded checkpoints ──────────────────────────────────────────────────────
 
 
