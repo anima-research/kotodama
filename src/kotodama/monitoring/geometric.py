@@ -748,6 +748,7 @@ class GeometricMonitor:
         use_attn_res = getattr(self.model.config, "attn_res", False)
         rope_cos, rope_sin = self.model.rope_cos, self.model.rope_sin
         mlp_inputs = getattr(self, "_mlp_inputs", {})
+        attn_inputs = getattr(self, "_attn_inputs", {})
 
         def _record(site: str, r: _PowerIterResult) -> None:
             metrics[f"eoc/jacobian_sigma/{site}"] = r.sigma
@@ -759,7 +760,7 @@ class GeometricMonitor:
             if layer_idx not in hidden_states:
                 continue
             layer = self.model.layers[layer_idx]
-            h_attn = cut(hidden_states[layer_idx]).detach()
+            h_attn = cut(attn_inputs.get(layer_idx, hidden_states[layer_idx])).detach()
             base = f"layer_{layer_idx}"
             if use_attn_res:
                 h_mlp = cut(mlp_inputs.get(layer_idx, hidden_states[layer_idx])).detach()
@@ -900,9 +901,12 @@ class GeometricMonitor:
             logger.warning("compute_all failed: %s", e, exc_info=True)
             if shard.on:
                 raise  # carrying on would leave the other ranks waiting in a collective this rank never reaches
-
-        if was_training:
-            self.model.train()
+        finally:
+            # No probe activations need to survive into the next training step.
+            self._attn_inputs = {}
+            self._mlp_inputs = {}
+            if was_training:
+                self.model.train()
 
         elapsed = time.time() - t0
         metrics["geo/compute_all_time_s"] = elapsed
@@ -1082,29 +1086,42 @@ class GeometricMonitor:
         # MLP neuron activity: the SwiGLU output feeding down_proj, reduced per
         # neuron inside the hook (the residual stream has no "dead" dims to find).
         self._mlp_mean_abs = {}
-        self._mlp_inputs: dict[int, torch.Tensor] = {}  # AttnRes pre-MLP routed inputs
+        self._mlp_inputs: dict[int, torch.Tensor] = {}
+        self._attn_inputs: dict[int, torch.Tensor] = {}
         mlp_hooks: list[Any] = []
+        sampled = set(self.config.tier1_sample_layers)
+        position = -1
 
-        def _make_mlp_hook(layer_idx: int):
+        # Looped positions share a down projection but have their own pre-FFN norms. Tag every call,
+        # including unsampled repeats, and reduce the activation once at the projection.
+        def _mark_position(i: int):
             def hook(_module: nn.Module, args: tuple) -> None:
-                act = args[0].detach().float().abs()
-                self._mlp_mean_abs[layer_idx] = act.reshape(-1, act.shape[-1]).mean(dim=0)
+                nonlocal position
+                position = i
+                if use_attn_res and i in sampled:
+                    self._mlp_inputs[i] = args[0].detach()
             return hook
 
-        for i in self.config.tier1_sample_layers:
-            ffn = getattr(self.model.layers[i], "ffn", None)
-            if ffn is not None and hasattr(ffn, "down_proj"):
-                mlp_hooks.append(ffn.down_proj.register_forward_pre_hook(_make_mlp_hook(i)))
+        def _activity(_module: nn.Module, args: tuple) -> None:
+            if position in sampled:
+                act = args[0].detach().float().abs()
+                self._mlp_mean_abs[position] = act.reshape(-1, act.shape[-1]).mean(dim=0)
 
         try:
+            watched: set[nn.Module] = set()
+            for i, layer in enumerate(self.model.layers):
+                mlp_hooks.append(layer.ffn_norm.register_forward_pre_hook(_mark_position(i)))
+                proj = getattr(getattr(layer, "ffn", None), "down_proj", None)
+                if i in sampled and proj is not None and proj not in watched:
+                    mlp_hooks.append(proj.register_forward_pre_hook(_activity))
+                    watched.add(proj)
             self._probe_forward_inner(input_ids, needed_layers, use_attn_res,
                                       hidden_states, attn_weights)
         finally:
             for h in mlp_hooks:
                 h.remove()
-
-        if was_training:
-            self.model.train()
+            if was_training:
+                self.model.train()
 
         return hidden_states, attn_weights
 
@@ -1127,13 +1144,15 @@ class GeometricMonitor:
                 rope_sin = self.model.rope_sin
 
                 for i, layer in enumerate(self.model.layers):
+                    if i in self.config.tier1_sample_layers:
+                        self._attn_inputs[i] = x.detach()
                     x = layer(x, rope_cos, rope_sin)
                     if i in needed_layers:
                         hidden_states[i] = x.detach()
 
                         if i in self.config.tier1_sample_layers:
                             attn_w = self._get_attention_weights(
-                                layer, self.model.layers[i].attn_norm(x),
+                                layer, layer.attn_norm(self._attn_inputs[i]),
                                 rope_cos, rope_sin, input_ids.shape[1]
                             )
                             if attn_w is not None:
@@ -1182,15 +1201,9 @@ class GeometricMonitor:
             return hook
 
         def _final_norm_hook(_module: nn.Module, args: tuple) -> None:
+            # RankMe describes the final read. The last attention Jacobian is evaluated at its own input.
+            self._attn_inputs[last_layer_idx] = hidden_states[last_layer_idx]
             hidden_states[last_layer_idx] = args[0].detach()
-
-        # The MLP sub-layer reads its OWN routed input (pre-MLP AttnRes), not the
-        # pre-attn one; EoC must probe its Jacobian there (probing the MLP at the
-        # pre-attn input puts layer 0's MLP on the raw embedding it never sees).
-        def _make_ffn_norm_hook(layer_idx: int):
-            def hook(_module: nn.Module, args: tuple) -> None:
-                self._mlp_inputs[layer_idx] = args[0].detach()
-            return hook
 
         for i in needed_layers:
             if i < len(model.layers):
@@ -1199,12 +1212,6 @@ class GeometricMonitor:
                         _make_norm_hook(i)
                     )
                 )
-                if i in self.config.tier1_sample_layers:
-                    hooks.append(
-                        model.layers[i].ffn_norm.register_forward_pre_hook(
-                            _make_ffn_norm_hook(i)
-                        )
-                    )
         hooks.append(model.norm.register_forward_pre_hook(_final_norm_hook))
 
         # Sharded: the model also reports each site's token-mean routing weights, so _reduce_probe_stats can
@@ -1494,4 +1501,3 @@ def _twonn_id(X: torch.Tensor) -> Optional[float]:
         return d
     except Exception:
         return None
-
