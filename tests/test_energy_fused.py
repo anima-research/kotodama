@@ -403,3 +403,42 @@ def test_cached_block_restarts_the_mixture_gradient_on_each_reverse_pass(partial
     assert torch.equal(again, expected)
     last, = torch.autograd.grad(saved, c, [-delta for delta in upstream])
     assert torch.equal(last, -expected)
+
+
+def test_mixture_task_on_cpu_matches_fresh_graphs():
+    """Real block backward with two CPU hooks supplying the mixture writes made by the CUDA site kernel."""
+    c = torch.ones(3, 8, 32, dtype=torch.bfloat16, requires_grad=True)
+    zero = torch.zeros(32)
+    U = torch.zeros(32, 16)
+
+    def forward():
+        parts, acc = ef.energy_block_terms(c, [zero, zero], [zero, zero], U, 1e-5)
+        # Write to the same storage with a separate version counter, like the untracked Triton writes.
+        view = torch.empty(0, dtype=acc.dtype).set_(acc)
+        def write(grad):
+            if grad is not None:
+                if ef._restart_accumulator(acc.detach()):
+                    view.zero_()
+                view.add_(grad[..., :1] / 4)
+            return grad
+        for p in parts:
+            p.register_hook(write)
+        return parts[0].sum() + 2 * parts[1].sum()
+
+    first, = torch.autograd.grad(forward(), c)
+    second, = torch.autograd.grad(forward(), c)
+    assert torch.equal(first, torch.full_like(c, .75))
+    loss = forward()
+    a, = torch.autograd.grad(loss, c, retain_graph=True)
+    b, = torch.autograd.grad(loss, c)
+    assert torch.equal(first, a) and torch.equal(second, b)
+
+
+@pytest.mark.parametrize("value", [None, "unknown", True, -1])
+def test_block_refuses_invalid_autograd_task_identity(monkeypatch, value):
+    if value is None:
+        monkeypatch.delattr(torch._C, "_current_graph_task_id", raising=False)
+    else:
+        monkeypatch.setattr(torch._C, "_current_graph_task_id", lambda: value, raising=False)
+    with pytest.raises(RuntimeError, match="graph task"):
+        ef._restart_accumulator(torch.zeros(2))

@@ -663,6 +663,15 @@ def _(committed, partial, plc, dacc, qw, nw, U, sigma, eps, steps, damped):
             torch.empty(S, BT, **f32))
 
 
+def _mixture_task() -> int:
+    """One identity per autograd traversal, shared by the sites and their block."""
+    current = getattr(torch._C, "_current_graph_task_id", None)
+    task = current() if callable(current) else None
+    if type(task) is not int or task < 0:
+        raise RuntimeError("Batched energy routing needs an integer autograd graph task ID during backward")
+    return task
+
+
 def _restart_accumulator(dacc: torch.Tensor) -> bool:
     """Return true on the first write of a second or later backward through the same block.
 
@@ -670,7 +679,7 @@ def _restart_accumulator(dacc: torch.Tensor) -> bool:
     the block would miss that case. Sites share storage even when their saved tensor views differ.
     """
     storage = dacc.untyped_storage()
-    task = torch._C._current_graph_task_id()
+    task = _mixture_task()
     prior = getattr(storage, "_kotodama_mixture_task", None)
     storage._kotodama_mixture_task = task
     return prior is not None and prior != task
@@ -816,7 +825,7 @@ class _EnergyBlockTerms(torch.autograd.Function):
         dwcat = _mm_f32(x.t(), gr)
         dx = torch.empty_like(x)
         # A loss on the block terms alone has no mixture contribution from any routing site.
-        active = getattr(dacc.untyped_storage(), "_kotodama_mixture_task", None) == torch._C._current_graph_task_id()
+        active = getattr(dacc.untyped_storage(), "_kotodama_mixture_task", None) == _mixture_task()
         acc = dacc.reshape(n * BT, D)
         for s in range(n):
             sl = slice(s * BT, (s + 1) * BT)
