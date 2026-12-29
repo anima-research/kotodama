@@ -10,9 +10,10 @@ signatures, so it runs without a GPU.
 from __future__ import annotations
 
 import pytest
-import triton
 
-from kotodama.model.flash_attn_res.kernels import phase_1, phase_2
+triton = pytest.importorskip("triton", reason="the AttnRes kernels need Triton")
+
+from kotodama.model.flash_attn_res.kernels import phase_1, phase_2  # noqa: E402
 
 
 def _kernels():

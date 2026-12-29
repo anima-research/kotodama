@@ -1,9 +1,10 @@
 
+import pytest
 import torch
-import zstandard as zstd
 
+zstd = pytest.importorskip("zstandard", reason="compressed checkpoints need zstandard (kotodama[curation])")
 
-from kotodama.serve.server import _load_checkpoint
+from kotodama.serve.server import _load_checkpoint  # noqa: E402
 
 
 def test_load_checkpoint_supports_plain_and_zstd_payloads(tmp_path):
