@@ -60,7 +60,15 @@ from kotodama.data.dataset import (
 )
 from kotodama import presets
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
-from kotodama.monitoring.geometric import GeometricMonitor, MonitorConfig, MonitorSchedule
+from kotodama.monitoring.geometric import (
+    LAYER_RE as _LAYER_RE,
+    ROUTER_RE as _ROUTER_RE,
+    SHARPNESS_SPLITS,
+    GeometricMonitor,
+    MonitorConfig,
+    MonitorSchedule,
+    is_layer_projection,
+)
 from kotodama.monitoring.wandb_callback import WandbLogger
 from kotodama.training.balance import rebalance_step
 from kotodama.training.checkpoint import (
@@ -1321,6 +1329,7 @@ def train(args: argparse.Namespace) -> None:
             tier1_every=args.geo_monitor_tier1_every,
             tier2_every=args.geo_monitor_tier2_every,
             sharded=geo_sharded,
+            sharpness_split=getattr(args, "geo_sharpness_split", "none"),
         )
         if use_fsdp2:
             from kotodama.training.fsdp import MonitorReplica
@@ -2299,11 +2308,6 @@ def param_checksum_spread(model: torch.nn.Module) -> float:
     return spread.item()
 
 
-_LAYER_RE = re.compile(r"layers\.(\d+)\.")
-# An AttnRes routing query: plain (``attn_res_query``) or UnitRoutingQuery's direction / temperature.
-_ROUTER_RE = re.compile(r"(attn|mlp|final)_res_query(\.original|\.0\.temperature)?$")
-
-
 def _full_f32(p: torch.Tensor) -> torch.Tensor:
     """A parameter's full value in fp32 (a collective for a sharded DTensor)."""
     return (p.full_tensor() if is_dtensor(p) else p).detach().float()
@@ -2399,7 +2403,6 @@ def _layer_health_metrics(model: torch.nn.Module) -> dict[str, float]:
 
     for name, p in model.named_parameters():
         m = _LAYER_RE.search(name)
-        leaf = name.split(".")[-2] if name.endswith(".weight") else name.split(".")[-1]
         rq = _ROUTER_RE.search(name)
         if rq:
             where = f"layer_{m.group(1)}/{rq.group(1)}" if m and rq.group(1) != "final" else "final"
@@ -2413,7 +2416,8 @@ def _layer_health_metrics(model: torch.nn.Module) -> dict[str, float]:
             continue
         if p.ndim != 2:
             continue
-        if m and leaf.endswith("_proj"):
+        if m and is_layer_projection(name, p):
+            leaf = name.removesuffix(".weight").rsplit(".", 1)[-1]
             _read(f"weight_rms/layer_{m.group(1)}/{leaf}", "rms", p)
             if p.grad is not None:
                 _read(f"grad/layer_{m.group(1)}/{'attn' if '.attn.' in name else 'mlp'}", "sq", p.grad)
@@ -3031,6 +3035,13 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Compute the geometric probes on rank 0 only (the pre-sharding behaviour).",
     )
+    p.add_argument(
+        "--geo_sharpness_split", choices=SHARPNESS_SPLITS, default="none",
+        help="With --geo_monitor, split the directional sharpness probe into layer projection matrices or the "
+             "final AttnRes query and the remaining parameters. Both keep the full gradient normalization. "
+             "Logs both differences, their interaction and the final query's squared gradient share. "
+             "Costs four extra probe forwards when both parts have gradients.",
+    )
     p.add_argument("--geo_monitor_schedule", type=str, default=None,
                    help="Decaying cadence as 'step:interval,...' e.g. "
                         "'0:25,2000:50,10000:200,50000:500'. "
@@ -3376,6 +3387,10 @@ def parse_args() -> argparse.Namespace:
         args = p.parse_args()
         args._config_file = args.config
 
+    if args.geo_sharpness_split != "none" and not args.geo_monitor:
+        p.error("--geo_sharpness_split requires --geo_monitor")
+    if args.geo_sharpness_split != "none" and args.tp_size > 1:
+        p.error("--geo_sharpness_split needs full gradients on the monitor replica (--tp_size 1)")
     if args.stop_at_step is not None and args.stop_at_step <= 0:
         p.error(f"--stop_at_step must be > 0, got {args.stop_at_step}")
     return args

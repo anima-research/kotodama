@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Optional
@@ -41,6 +42,16 @@ logger = logging.getLogger(__name__)
 # The probe forward keeps eager attention weights, [batch, heads, T, T] per sampled layer: probe sequences are cut to
 # this many tokens (a 32K window would need 48 GiB per layer for 12 heads at fp32).
 PROBE_MAX_LEN = 4096
+SHARPNESS_SPLITS = ("none", "projections", "final_query")
+
+# Shared with layer health. A unit routing query has both an original direction and a scalar temperature.
+LAYER_RE = re.compile(r"layers\.(\d+)\.")
+ROUTER_RE = re.compile(r"(attn|mlp|final)_res_query(\.original|\.0\.temperature)?$")
+
+
+def is_layer_projection(name: str, p: torch.Tensor) -> bool:
+    """An attention or FFN projection matrix, counted once even when a loop reuses it."""
+    return p.ndim == 2 and LAYER_RE.search(name) is not None and name.removesuffix(".weight").endswith("_proj")
 
 
 @dataclass
@@ -121,6 +132,11 @@ class MonitorConfig:
 
     # General
     device: str = "cuda"
+    sharpness_split: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.sharpness_split not in SHARPNESS_SPLITS:
+            raise ValueError(f"sharpness_split must be one of {SHARPNESS_SPLITS}, got {self.sharpness_split!r}")
 
 
 class _ProbeShard:
@@ -349,8 +365,9 @@ class GeometricMonitor:
             sharpness = (L(θ+εĝ) - 2L(θ) + L(θ-εĝ)) / ε²
         where ĝ = g/‖g‖ is the unit gradient direction.
 
-        At edge of stability: sharpness ≈ 2/lr. Values exceeding this indicate
-        the optimizer is actively reducing sharpness.
+        This measures a finite difference along the gradient. The optimizer can take a different direction.
+        With sharpness_split, each part keeps the full gradient's normalization and the same denominator ε².
+        The interaction is the full difference minus the two parts, including cross terms and rounding.
 
         Note: ε=0.1 (not 0.01) because at 3B+ scale, unit-normalized gradient
         components are O(1/√D) ≈ 6e-6, and smaller ε causes per-parameter
@@ -398,8 +415,6 @@ class GeometricMonitor:
         embed_grad_frac = (embed_grad_sq / grad_norm.pow(2)).item()
 
         was_training = self.model.training
-        self.model.eval()
-
         metrics: dict[str, float] = {}
         # Exact snapshot — on the GPU when it fits beside the release margin, else on the CPU (so a 7B rank 0 does not
         # need 2x weight memory). In-place +e / -2e / +e adds on bf16 weights do not restore exactly and would leave a
@@ -410,29 +425,39 @@ class GeometricMonitor:
         snapshot = [p.detach().clone() if on_gpu else p.detach().to("cpu", copy=True) for p in params_with_grad]
         inv_norm = 1.0 / grad_norm
 
-        def _set_perturbed(sign: float) -> float:
+        pairs = list(zip(params_with_grad, snapshot))
+
+        def _set_perturbed(sign: float, group: list[tuple[nn.Parameter, torch.Tensor]]) -> float:
             """Weights := original + sign*eps*g_hat (computed in fp32, one rounding).
             Returns the norm of the displacement that actually landed."""
             landed_sq = torch.zeros((), device=device, dtype=torch.float32)
-            for p, orig in zip(params_with_grad, snapshot):
+            for p, orig in group:
                 o = orig.to(device, non_blocking=True).float()
                 new = (o + p.grad.float() * (sign * epsilon * inv_norm)).to(p.dtype)
                 landed_sq += (new.float() - o).pow(2).sum()
                 p.data.copy_(new)
             return landed_sq.sqrt().item()
 
-        def _restore() -> None:
-            for p, orig in zip(params_with_grad, snapshot):
+        def _restore(group: list[tuple[nn.Parameter, torch.Tensor]]) -> None:
+            for p, orig in group:
                 p.data.copy_(orig.to(device, non_blocking=True))
 
+        @torch.no_grad()
+        def _measure(group: list[tuple[nn.Parameter, torch.Tensor]]) -> tuple[float, float, float]:
+            landed = _set_perturbed(+1.0, group)
+            positive = _probe_loss()
+            _set_perturbed(-1.0, group)
+            return positive, _probe_loss(), landed
+
+        def _fraction(ids: set[int]) -> float:
+            squared = sum(p.grad.float().square().sum() for p in params_with_grad if id(p) in ids)
+            return (squared / grad_norm.square()).item()
+
         try:
+            self.model.eval()
             with torch.no_grad():
                 L0 = _probe_loss()
-                landed_plus = _set_perturbed(+1.0)
-                L_plus = _probe_loss()
-                _set_perturbed(-1.0)
-                L_minus = _probe_loss()
-
+            L_plus, L_minus, landed_plus = _measure(pairs)
             sharpness = (L_plus - 2.0 * L0 + L_minus) / (epsilon ** 2)
             metrics["eos/sharpness"] = sharpness
             metrics["eos/L0_probe"] = L0
@@ -443,6 +468,36 @@ class GeometricMonitor:
             # < 1 means bf16 rounding swallowed part of the probe step: sharpness
             # is then measured along a truncated direction (read it with that in mind).
             metrics["eos/eps_landed_frac"] = landed_plus / epsilon
+
+            split = self.config.sharpness_split
+            if split != "none":
+                final = {id(p) for n, p in self.model.named_parameters()
+                         if (match := ROUTER_RE.search(n)) and match.group(1) == "final"}
+                ids = (final if split == "final_query" else
+                       {id(p) for n, p in self.model.named_parameters() if is_layer_projection(n, p)})
+                selected = [pair for pair in pairs if id(pair[0]) in ids]
+                other = [pair for pair in pairs if id(pair[0]) not in ids]
+                if selected and other:
+                    # The full minus perturbation is live. Reset only the inactive part before each pair.
+                    _restore(other)
+                    pos, neg, landed = _measure(selected)
+                    part = (pos - 2.0 * L0 + neg) / epsilon**2
+                    _restore(selected)
+                    pos, neg, landed_other = _measure(other)
+                    rest = (pos - 2.0 * L0 + neg) / epsilon**2
+                elif selected:
+                    part, rest, landed, landed_other = sharpness, 0.0, landed_plus, 0.0
+                else:
+                    part, rest, landed, landed_other = 0.0, sharpness, 0.0, landed_plus
+                metrics["eos/final_query_grad_frac"] = _fraction(final)
+                if split == "projections":
+                    metrics["eos/projections_grad_frac"] = _fraction(ids)
+                metrics[f"eos/sharpness_{split}"] = part
+                metrics[f"eos/sharpness_except_{split}"] = rest
+                metrics[f"eos/sharpness_interaction_{split}"] = sharpness - part - rest
+                metrics[f"eos/eps_landed_frac_{split}"] = landed / epsilon
+                metrics[f"eos/eps_landed_frac_except_{split}"] = landed_other / epsilon
+
             metrics["eos/time_s"] = time.time() - t0
 
             logger.info(
@@ -458,13 +513,13 @@ class GeometricMonitor:
         finally:
             try:
                 with torch.no_grad():
-                    _restore()
+                    _restore(pairs)
             except Exception:
                 logger.error("CRITICAL: failed to restore weights after sharpness probe")
                 raise
-
-        if was_training:
-            self.model.train()
+            finally:
+                if was_training:
+                    self.model.train()
 
         return metrics
 
@@ -1439,5 +1494,4 @@ def _twonn_id(X: torch.Tensor) -> Optional[float]:
         return d
     except Exception:
         return None
-
 
