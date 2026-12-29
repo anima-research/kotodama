@@ -164,8 +164,9 @@ _SECRETISH = re.compile(r"(key|secret|passw|auth|credential|_token$|^token$)", r
 def data_parallel_rank(rank: int, dp_group: Any) -> int:
     """This process's data-partition index.
 
-    Under TP, TP peers must share data, so the rank inside the DP group is used. Without TP
-    (``dp_group is None``) every DDP rank is its own data-parallel replica: its global rank."""
+    Under TP, TP peers must share data, so the rank inside the DP group is used (0 on every rank under pure TP,
+    whose DP groups are single ranks). Without TP (``dp_group is None``) every DDP rank is its own data-parallel
+    replica: its global rank."""
     if dp_group is not None:
         return dist.get_rank(dp_group)
     return rank

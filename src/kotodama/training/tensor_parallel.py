@@ -81,13 +81,17 @@ def reduce_from_parallel_region(x: torch.Tensor, group: dist.ProcessGroup) -> to
 def create_process_groups(
     world_size: int,
     tp_size: int,
-) -> tuple[dist.ProcessGroup, Optional[dist.ProcessGroup]]:
+) -> tuple[dist.ProcessGroup, dist.ProcessGroup]:
     """Create tensor-parallel and data-parallel process groups.
 
     TP groups use contiguous ranks: TP=4 on 8 GPUs → [0,1,2,3], [4,5,6,7].
     DP groups span same-position ranks across TP groups: [0,4], [1,5], ...
+    Under pure TP (tp_size == world_size) each DP group is one rank, so every
+    TP peer is data-parallel rank 0 and reads the same batches, and the
+    collectives over the DP group (the rank-data guard, the window deal)
+    span the replicas only, never the TP peers.
 
-    Returns (tp_group, dp_group). dp_group is None when dp_size == 1.
+    Returns (tp_group, dp_group).
     """
     if world_size % tp_size != 0:
         raise ValueError(
@@ -105,14 +109,16 @@ def create_process_groups(
             tp_group = group
 
     dp_group: Optional[dist.ProcessGroup] = None
-    if dp_size > 1:
-        for tp_pos in range(tp_size):
-            ranks = list(range(tp_pos, world_size, tp_size))
-            group = dist.new_group(ranks)
-            if rank in ranks:
-                dp_group = group
+    for tp_pos in range(tp_size):
+        ranks = list(range(tp_pos, world_size, tp_size))
+        group = dist.new_group(ranks)
+        if rank in ranks:
+            dp_group = group
 
-    assert tp_group is not None
+    if tp_group is None or dp_group is None:
+        raise RuntimeError(f"rank {rank} is in no TP or DP group (world_size {world_size}, tp_size {tp_size})")
+    if dist.get_world_size(dp_group) != dp_size:
+        raise RuntimeError(f"DP group of rank {rank} has {dist.get_world_size(dp_group)} ranks, expected {dp_size}")
     return tp_group, dp_group
 
 

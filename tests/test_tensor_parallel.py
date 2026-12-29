@@ -5,13 +5,18 @@ Checked:
 - under TP x DP, the step's grads (the replicated QK-norm grads included) equal the unsharded model's grads averaged
   over the data-parallel batches, and every TP peer measures the same clip norm;
 - a looped model shards each loop-shared module once: its logits and grads (a shared weight's grad is the sum over
-  its passes, the shared QK norms included) equal the unsharded model's.
+  its passes, the shared QK norms included) equal the unsharded model's;
+- TP peers read the same data partition (pure TP and TP x DP), DP replicas read distinct ones, and the rank-data
+  guard runs over the DP replicas only: it passes on TP peers' identical batches and raises when two replicas share
+  one.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -137,3 +142,40 @@ def _looped_worker(rank: int, world: int, init_file: str) -> None:
 
 def test_looped_model_shards_shared_modules_once(tmp_path):
     _spawn(_looped_worker, 2, tmp_path)
+
+
+# ── data partition and the rank-data guard ──────────────────────────────────
+
+
+def _data_worker(rank: int, world: int, init_file: str, tp_size: int, data_path: str) -> None:
+    from kotodama.data.dataset import TokenizedDataset
+    from kotodama.training.train import check_rank_batches_distinct, data_parallel_rank
+
+    _init(rank, world, init_file)
+    try:
+        tp_group, dp_group = tpm.create_process_groups(world, tp_size)
+        dp_size = world // tp_size
+        dp_rank = data_parallel_rank(rank, dp_group)
+        assert dp_rank == rank // tp_size, (rank, dp_rank)
+
+        ds = TokenizedDataset(path=data_path, seq_len=16, rank=dp_rank, world_size=dp_size, seed=42)
+        first = torch.as_tensor(np.asarray(next(iter(ds)))).reshape(1, -1).to(torch.int64)
+        assert first.numel() == 16, first.shape
+        mine = check_rank_batches_distinct(first, dp_group, torch.device("cpu"), step=0, micro=0)
+        assert len(mine) == dp_size
+        peers = [torch.empty_like(first) for _ in range(tp_size)]
+        dist.all_gather(peers, first, group=tp_group)
+        assert all(torch.equal(t, first) for t in peers), "TP peers must read the same batch"
+
+        if dp_size > 1:  # two DP replicas holding one batch: the guard raises on every rank
+            with pytest.raises(RuntimeError, match="hold the same micro-batch"):
+                check_rank_batches_distinct(_batch(0), dp_group, torch.device("cpu"), step=0, micro=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world,tp_size", [(2, 2), (4, 2)])
+def test_tp_peers_share_data_and_the_guard_spans_dp_only(tmp_path, world, tp_size):
+    path = tmp_path / "toy.bin"
+    np.arange(64 * 16, dtype=np.uint16).tofile(path)
+    _spawn(_data_worker, world, tmp_path, tp_size, str(path))
