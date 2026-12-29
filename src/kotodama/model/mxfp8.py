@@ -20,6 +20,7 @@ smoke logits (scripts/utils/mxfp8_smoke.py) → canary loss overlay → proxy so
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 import torch
 from torch import nn
@@ -90,24 +91,27 @@ class MXFP8Linear(nn.Linear):
         return new
 
 
-def convert_to_mxfp8_training(model: nn.Module) -> int:
+def convert_to_mxfp8_training(model: nn.Module, *, keep_bf16: Iterable[nn.Module] = ()) -> int:
     """Swap every eligible nn.Linear for MXFP8Linear, in place.
 
-    Mirrors convert_to_float8_training's default scope (all nn.Linear);
-    skips (and logs) any layer whose contraction dims aren't divisible by
-    the MX block size — none exist in the 7B/3B shapes, but a silent
-    fallback beats a launch-time kernel error if shapes ever change.
-    Returns the number of swapped modules.
+    The modules in keep_bf16 retain their ordinary linears at every call site, including loop repeats.
+    A linear with a contraction dimension that is not a multiple of the MX block size also stays unchanged
+    and gets a warning. The return value counts converted modules.
     """
     if not MXFP8_AVAILABLE:
         raise ImportError(
             "MXFP8 requires torchao with prototype.mx_formats "
             "(needs the cu128 cp312 wheel: torchao==0.17.0+cu128)"
         )
+    modules = list(model.modules())
+    keep = set(keep_bf16)
+    if keep.difference(modules):
+        raise ValueError("keep_bf16 includes a module outside the model")
+    excluded = {id(m) for root in keep for m in root.modules()}
     swapped = 0
-    for parent in list(model.modules()):
+    for parent in modules:
         for name, child in list(parent.named_children()):
-            if type(child) is not nn.Linear:
+            if id(child) in excluded or type(child) is not nn.Linear:
                 continue
             if (
                 child.in_features % _MX_BLOCK_SIZE

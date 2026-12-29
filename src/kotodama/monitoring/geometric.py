@@ -133,6 +133,7 @@ class MonitorConfig:
     # General
     device: str = "cuda"
     sharpness_split: str = "none"
+    watch_ffn_sites: tuple[int, ...] = ()  # additional MLP Jacobians by effective layer
 
     def __post_init__(self) -> None:
         if self.sharpness_split not in SHARPNESS_SPLITS:
@@ -237,6 +238,8 @@ class GeometricMonitor:
 
         # Determine layer sampling positions
         num_layers = len(self.model.layers)
+        if any(i < 0 or i >= num_layers for i in self.config.watch_ffn_sites):
+            raise ValueError(f"watch_ffn_sites entries must be in 0..{num_layers - 1}")
         if not self.config.tier1_sample_layers:
             # Sample 5 evenly spaced layers + first and last
             step = max(1, num_layers // 4)
@@ -750,11 +753,12 @@ class GeometricMonitor:
         mlp_inputs = getattr(self, "_mlp_inputs", {})
         attn_inputs = getattr(self, "_attn_inputs", {})
 
-        def _record(site: str, r: _PowerIterResult) -> None:
+        def _record(site: str, r: _PowerIterResult, *, aggregate: bool = True) -> None:
             metrics[f"eoc/jacobian_sigma/{site}"] = r.sigma
             metrics[f"eoc/jacobian_gain/{site}"] = r.gain
             metrics[f"eoc/jacobian_drift/{site}"] = r.drift
-            drifts.append(r.drift)
+            if aggregate:
+                drifts.append(r.drift)
 
         for layer_idx in self.config.tier1_sample_layers:
             if layer_idx not in hidden_states:
@@ -776,6 +780,16 @@ class GeometricMonitor:
             else:
                 _record(base, self._power_iterate(
                     h_attn, lambda h, _l=layer: _l(h, rope_cos, rope_sin), device, budget))
+
+        # Extra FFNs contribute their per-call series only. Keep the aggregate layer and drift samples fixed.
+        for i in self.config.watch_ffn_sites:
+            site = f"layer_{i}/mlp"
+            if f"eoc/jacobian_sigma/{site}" in metrics:
+                continue
+            layer = self.model.layers[i]
+            h = cut(mlp_inputs[i]).detach()
+            _record(site, self._power_iterate(
+                h, lambda x, lyr=layer: x + lyr.ffn(lyr.ffn_norm(x)), device, budget), aggregate=False)
 
     # =========================================================================
     # Unified monitoring: shared probe forward, all metrics
@@ -1098,7 +1112,7 @@ class GeometricMonitor:
             def hook(_module: nn.Module, args: tuple) -> None:
                 nonlocal position
                 position = i
-                if use_attn_res and i in sampled:
+                if (use_attn_res and i in sampled) or i in self.config.watch_ffn_sites:
                     self._mlp_inputs[i] = args[0].detach()
             return hook
 

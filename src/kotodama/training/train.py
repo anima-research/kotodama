@@ -897,6 +897,10 @@ def train(args: argparse.Namespace) -> None:
             tp_param_count = sum(p.numel() for p in model.parameters())
             logger.info("After TP sharding: %.1fM params per rank", tp_param_count / 1e6)
 
+    bf16_sites, watch_sites = ffn_policy(args, model)
+    if is_main and (bf16_sites or watch_sites):
+        logger.info("FFN effective positions: keep bf16 %s, monitor MLP Jacobians %s", bf16_sites, watch_sites)
+
     # FP8 training: convert Linear layers to Float8Linear (before compile)
     if getattr(args, "fp8", False):
         fp8_recipe = getattr(args, "fp8_recipe", "tensorwise")
@@ -905,7 +909,7 @@ def train(args: argparse.Namespace) -> None:
             # number-format change (see kotodama.model.mxfp8).
             from ..model.mxfp8 import convert_to_mxfp8_training
 
-            convert_to_mxfp8_training(model)
+            convert_to_mxfp8_training(model, keep_bf16=(model.layers[i].ffn for i in bf16_sites))
             if is_main:
                 logger.info("FP8 training enabled via torchao (MXFP8Linear)")
         else:
@@ -1330,6 +1334,7 @@ def train(args: argparse.Namespace) -> None:
             tier2_every=args.geo_monitor_tier2_every,
             sharded=geo_sharded,
             sharpness_split=getattr(args, "geo_sharpness_split", "none"),
+            watch_ffn_sites=watch_sites,
         )
         if use_fsdp2:
             from kotodama.training.fsdp import MonitorReplica
@@ -2521,6 +2526,38 @@ def parse_layer_range(spec: Optional[str]) -> Optional[set[int]]:
     return out
 
 
+def ffn_policy(args: argparse.Namespace, model: torch.nn.Module) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return effective positions to keep in bf16 and watch. CLI indices count each FFN once in first-use order."""
+    def indices(flag: str) -> set[int]:
+        value = getattr(args, flag, "")
+        if value is None or value == "":
+            return set()
+        try:
+            result = parse_layer_range(str(value))
+        except ValueError as exc:
+            raise ValueError(f"--{flag} expects comma-separated unique FFN indices or ranges") from exc
+        if not result:
+            raise ValueError(f"--{flag} has no unique FFN indices")
+        return result
+
+    keep = indices("mxfp8_bf16_ffns")
+    watch = indices("geo_watch_ffns")
+    if not keep and not watch:
+        return (), ()
+    if keep and not (getattr(args, "fp8", False) and getattr(args, "fp8_recipe", "") == "mxfp8"):
+        raise ValueError("--mxfp8_bf16_ffns requires --fp8 --fp8_recipe mxfp8")
+    if watch and not getattr(args, "geo_monitor", False):
+        raise ValueError("--geo_watch_ffns requires --geo_monitor")
+    order: dict[int, int] = {}
+    physical = [order.setdefault(id(layer.ffn), len(order)) for layer in model.layers]
+    if max(keep | watch) >= len(order):
+        raise ValueError(f"unique FFN indices must be in 0..{len(order) - 1}")
+    if getattr(args, "geo_monitor", False):
+        watch.update(keep)
+    return (tuple(i for i, j in enumerate(physical) if j in keep),
+            tuple(i for i, j in enumerate(physical) if j in watch))
+
+
 def _attn_lr_scaled(args: argparse.Namespace) -> bool:
     """True iff the run scales the attention projections' LR for a window (needs their own Muon group)."""
     return (getattr(args, "attn_lr_scale", 1.0) != 1.0 and getattr(args, "attn_lr_scale_steps", 0) > 0)
@@ -3102,6 +3139,17 @@ def parse_args() -> argparse.Namespace:
         choices=["tensorwise", "mxfp8"],
         help="FP8 scaling recipe: tensorwise (Float8Linear, production) or "
         "mxfp8 (per-32-block scales, B200-native; validate before production use)",
+    )
+
+    p.add_argument(
+        "--mxfp8_bf16_ffns", default="", type=str,
+        help="With --fp8 --fp8_recipe mxfp8, leave these FFNs in bf16. Comma-separated zero-based indices or "
+             "ranges count unique FFNs in order of first use. With --geo_monitor each call gets an MLP Jacobian.",
+    )
+    p.add_argument(
+        "--geo_watch_ffns", default="", type=str,
+        help="With --geo_monitor, also measure MLP Jacobians at every call to these unique FFNs, indexed as "
+             "for --mxfp8_bf16_ffns. Works independently of precision and preserves the aggregate sample.",
     )
 
     # Liger fused kernels
