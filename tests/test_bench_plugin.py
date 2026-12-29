@@ -122,12 +122,18 @@ def test_the_koto_loader_skips_the_decode_engine(monkeypatch):
     from kotodama.serve import server
 
     seen = {}
+    monkeypatch.setattr(server, "_rope_fp32_override", False)
+    monkeypatch.setattr(server, "_attn_res_override", "off")
+    monkeypatch.setattr(server, "_attn_res_boundaries_override", "none")
+
+    def settings():
+        return server._rope_fp32_override, server._attn_res_override, server._attn_res_boundaries_override
 
     class Stop(Exception):
         pass
 
     def fake_load_model(path, **kw):
-        seen.update(kw, path=path)
+        seen.update(kw, path=path, settings=settings())
         raise Stop
 
     monkeypatch.setattr(server, "load_model", fake_load_model)
@@ -135,3 +141,14 @@ def test_the_koto_loader_skips_the_decode_engine(monkeypatch):
     with pytest.raises(Stop):
         bench_plugin.load_koto(spec, "cpu")
     assert seen["engine"] == "reference" and seen["path"] == "/x/ckpt.pt"
+    assert seen["settings"] == (True, spec.attn_res, spec.bounds)
+    assert settings() == (False, "off", "none")
+
+    from types import SimpleNamespace
+    from transformers import AutoTokenizer
+    model = torch.nn.Linear(4, 8)
+    model.config = SimpleNamespace(attn_res=False, max_position_embeddings=128)
+    monkeypatch.setattr(server, "load_model", lambda *args, **kw: (model, None))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kw: object())
+    bench_plugin.load_koto(spec, "cpu")
+    assert settings() == (False, "off", "none")

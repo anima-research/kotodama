@@ -26,12 +26,16 @@ def load_koto(spec: "ModelSpec", device: str) -> "LoadedModel":
     from kotodama.presets import TOKENIZER_NAME
     from kotodama.serve import server
 
-    server._rope_fp32_override = True
-    server._attn_res_override = spec.attn_res
-    server._attn_res_boundaries_override = spec.bounds
-    # The benchmark scores through a forward pass and never decodes, so the decode engine (minutes of max-autotune
-    # compile) is not built; the model and its logits are the same either way.
-    model, _ = server.load_model(spec.path, device=device, model_size=spec.size, engine="reference")
+    # These choices belong to the scorer. A later server load in this process keeps its own settings.
+    prior = server._rope_fp32_override, server._attn_res_override, server._attn_res_boundaries_override
+    try:
+        server._rope_fp32_override = True
+        server._attn_res_override = spec.attn_res
+        server._attn_res_boundaries_override = spec.bounds
+        # Scoring needs the reference forward only. No decode engine is compiled.
+        model, _ = server.load_model(spec.path, device=device, model_size=spec.size, engine="reference")
+    finally:
+        server._rope_fp32_override, server._attn_res_override, server._attn_res_boundaries_override = prior
     model.eval()
     tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
     if getattr(model.config, "attn_res", False) and getattr(model.config, "attn_res_energy_steps", 0) <= 0:
