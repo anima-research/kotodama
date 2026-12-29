@@ -365,11 +365,15 @@ class MonitorReplica:
     of the gradients while a sharpness probe holds them)."""
 
     def __init__(self, model: nn.Module, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:
+        from torch.distributed.fsdp import FSDPModule
+
         raw = getattr(model, "_orig_mod", model)
         self.source = raw
-        # The model's own class: unit-norm routing queries make the root a torch parametrize subclass, whose
-        # injected properties a fresh instance would meet before its parametrizations exist.
-        cls = type(raw).__bases__[0] if parametrize.is_parametrized(raw) else type(raw)
+        # fully_shard puts its mixin ahead of the model class. Unit queries add a second wrapper whose
+        # properties need live parametrizations. Construct the replica inside both wrappers.
+        cls = next(c for c in type(raw).__mro__ if not issubclass(c, FSDPModule))
+        if parametrize.is_parametrized(raw):
+            cls = cls.__bases__[0]
         # Built on CPU, then moved: the model's init draws from CPU generators (energy routing, unit-norm routing
         # queries), which a CUDA device context refuses.
         with torch.device("cpu"):

@@ -1020,14 +1020,15 @@ def test_anchors_follow_the_checkpoint_layout(layout, tmp_path):
         assert (run_dir / "anchors" / "step_00000000.dcp" / ".metadata").is_file(), run_dir
 
 
-def _monitor_replica_worker(rank: int, world: int, init_file: str) -> None:
+def _monitor_replica_worker(rank: int, world: int, init_file: str, query_norm: bool) -> None:
     from torch.distributed.device_mesh import init_device_mesh
 
     from kotodama.monitoring.geometric import GeometricMonitor, MonitorConfig, MonitorSchedule
     from kotodama.training.fsdp import MonitorReplica
 
     _init(rank, world, init_file)
-    ref = _reference()
+    ref = _reference(query_norm)
+    assert ref.config.attn_res_query_norm == query_norm
     model = _sharded(ref, init_device_mesh("cpu", (world,)))
     batch = _batch(0, 0)  # the same batch on every rank: the sharded (rank-mean) gradient equals the plain one
     ref(batch, labels=batch)["loss"].backward()
@@ -1060,8 +1061,9 @@ def _monitor_replica_worker(rank: int, world: int, init_file: str) -> None:
     dist.destroy_process_group()
 
 
-def test_monitor_replica_matches_the_unsharded_model(tmp_path):
-    _spawn(_monitor_replica_worker, 2, tmp_path)
+@pytest.mark.parametrize("query_norm", [False, True], ids=["plain-queries", "unit-queries"])
+def test_monitor_replica_matches_the_unsharded_model(tmp_path, query_norm):
+    _spawn(_monitor_replica_worker, 2, tmp_path, query_norm)
 
 
 def test_monitor_replica_builds_off_the_target_device(monkeypatch):
