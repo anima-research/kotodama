@@ -78,6 +78,7 @@ from kotodama.training.checkpoint import (
     ShardedCheckpointManager,
     TokenThresholds,
     capture_rank_rng,
+    check_weight_routing,
     load_checkpoint_file,
     parse_save_schedule,
     parse_token_count,
@@ -781,6 +782,7 @@ def train(args: argparse.Namespace) -> None:
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
 
+        check_weight_routing(model, weight_state)
         model_state = weight_state.get("model", weight_state)
         cleaned_state = {k.replace("_orig_mod.", ""): v for k, v in model_state.items()}
         model.load_state_dict(cleaned_state, strict=True)
@@ -802,6 +804,7 @@ def train(args: argparse.Namespace) -> None:
             dist.barrier()
 
         # Model weights
+        check_weight_routing(model, ckpt)
         model_state = ckpt.get("model", ckpt)
         cleaned_state = {k.replace("_orig_mod.", ""): v for k, v in model_state.items()}
         model.load_state_dict(cleaned_state, strict=True)

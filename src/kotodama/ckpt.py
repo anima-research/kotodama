@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -135,6 +136,63 @@ def recorded_numerics(values: dict[str, Any]) -> dict[str, bool]:
     return result
 
 
+def recorded_routing(values: dict[str, Any]) -> dict[str, Any]:
+    """Read the active routing fields of an AttnRes model record or a resolved model config.
+
+    Repeated layers can have the same parameter names at every position despite different tying.
+    Inactive settings (such as the rank of a disabled energy projection) do not constrain a load.
+    """
+    from kotodama.presets import resolved_boundaries
+
+    if "attn_res" not in values and "attn_res_boundaries" not in values:
+        return {}
+    if values.get("attn_res") is not True:
+        raise ValueError("An AttnRes model record needs attn_res=True")
+    required = ["attn_res", "num_layers", "attn_res_boundaries", "loop_start",
+                "attn_res_energy_steps", "attn_res_query_norm"]
+    for key in ("attn_res_query_norm", "attn_res_energy_damped"):
+        if key in values and type(values[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    if values.get("loop_start") is not None:
+        required.extend(("loop_len", "loop_times"))
+    if values.get("attn_res_energy_steps"):
+        required.extend(("attn_res_energy_rank", "attn_res_energy_damped"))
+    if values.get("attn_res_query_norm"):
+        required.extend(("attn_res_query_temp_gain", "attn_res_gain"))
+    missing = [k for k in required if k not in values]
+    if missing:
+        raise ValueError(f"Missing model_record fields: {', '.join(missing)}")
+    out = {k: values[k] for k in required}
+    for key in ("loop_start", "loop_len", "loop_times", "attn_res_energy_steps", "attn_res_energy_rank"):
+        if key == "loop_start" and out[key] is None:
+            continue
+        if key in out and (type(out[key]) is not int or out[key] < 0):
+            raise ValueError(f"Invalid {key} in model_record")
+    gain = out.get("attn_res_query_temp_gain", 1.)
+    if type(gain) not in (float, int) or not math.isfinite(gain):
+        raise ValueError("Invalid attn_res_query_temp_gain in model_record")
+    out["attn_res_boundaries"] = resolved_boundaries(
+        out["num_layers"], out["attn_res_boundaries"], values.get("attn_res_n_blocks", 0))
+    return out
+
+
+def match_routing(record: dict[str, Any], stated: dict[str, Any] | None) -> dict[str, Any]:
+    """Check explicitly supplied fields against a record, accepting equivalent block specifications."""
+    from kotodama.presets import resolved_boundaries
+
+    route = recorded_routing(record)
+    if not route or not stated:
+        return route
+    opts = dict(stated)
+    if opts.get("attn_res_boundaries") is not None or "attn_res_n_blocks" in opts:
+        opts["attn_res_boundaries"] = resolved_boundaries(
+            route["num_layers"], opts.get("attn_res_boundaries"), opts.get("attn_res_n_blocks", 0))
+    for key, value in route.items():
+        if key in opts and opts[key] != value:
+            raise ValueError(f"Checkpoint {key}={value!r} disagrees with requested {key}={opts[key]!r}")
+    return route
+
+
 def checked_model_record(state: dict[str, Any]) -> dict[str, Any]:
     """Require a loader that understands every field of the checkpoint's model record.
 
@@ -194,8 +252,15 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
     cfg_path = p / "config.json"
     cfg: dict[str, Any] = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
     result = {"model": sd, "step": cfg.get("step"), "tokens_consumed": cfg.get("tokens_consumed"), "config": cfg}
-    # Only these numerical settings cross from a published config to the model record.
-    rec = recorded_numerics(cfg)
+    # A config also contains release metadata. Only recognized forward fields enter the record.
+    rec: dict[str, Any] = dict(recorded_numerics(cfg))
+    if "routing_record_version" in cfg:
+        if type(cfg["routing_record_version"]) is not int or cfg["routing_record_version"] != 1:
+            raise ValueError("Unsupported routing_record_version")
+        routing = recorded_routing(cfg)
+        if not routing:
+            raise ValueError("Missing published AttnRes routing record")
+        rec.update(routing)
     if rec:
         result["model_record"] = rec
     return result
@@ -389,24 +454,31 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
     ``KotodamaModelConfig`` field is written, plus ``model_size``, ``tokenizer``, ``step``, ``tokens_consumed`` and
     ``name``."""
     from kotodama import presets
+    from kotodama.eval.model_loader import attn_res_geometry
     from kotodama.model.llama import KotodamaModelConfig
 
     state = model_state(ckpt)
+    rec = checked_model_record(ckpt)
     saved = ckpt.get("config")
     if isinstance(saved, dict) and saved:
         model_cfg = _model_config_kwargs(saved)
         size = model_size or saved.get("model_size")
+        if match_routing(rec, model_cfg):
+            model_cfg.update(attn_res_geometry(None, state, saved, None, record=rec))
     elif model_size:
-        from kotodama.eval.model_loader import attn_res_geometry
         preset = presets.resolve(model_size)
-        model_cfg = {**presets.shape(preset), **attn_res_geometry(None, state, {}, preset)}
+        model_cfg = presets.shape(preset)
+        match_routing(rec, model_cfg)
+        model_cfg.update(attn_res_geometry(None, state, {}, preset, record=rec))
         size = preset
     else:
         raise ValueError("the checkpoint carries no config: pass --model_size <preset>")
-    model_cfg.update(recorded_numerics(checked_model_record(ckpt)))
+    model_cfg.update(recorded_numerics(rec))
     if rope_fp32:
         model_cfg["rope_fp32"] = True
     out: dict[str, Any] = asdict(KotodamaModelConfig(**model_cfg))
+    if recorded_routing(rec):
+        out["routing_record_version"] = 1
     out.update(model_size=size, tokenizer=presets.TOKENIZER_NAME, step=ckpt.get("step"),
                tokens_consumed=ckpt.get("tokens_consumed"))
     if name:

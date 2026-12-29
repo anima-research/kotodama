@@ -7,6 +7,7 @@ configs from here, so a new model size is one entry below.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 TOKENIZER_NAME = "HuggingFaceTB/SmolLM2-135M"
@@ -130,6 +131,20 @@ def parse_boundaries(spec: str) -> list[int] | None:
     except ValueError as e:
         raise ValueError(f"AttnRes boundaries {spec!r}: want one of {sorted(BOUNDARIES)}, "
                          f"{'/'.join(NO_ATTN_RES)}, or comma-separated layer indices") from e
+
+
+def resolved_boundaries(num_layers: int, boundaries: Sequence[int] | None, n_blocks: int) -> list[int]:
+    """First layer of each executed AttnRes block, in effective layer order."""
+    if type(num_layers) is not int or num_layers < 1:
+        raise ValueError("num_layers must be a positive integer")
+    if boundaries is None:
+        if type(n_blocks) is not int or n_blocks < 1:
+            raise ValueError("attn_res_n_blocks must be a positive integer")
+        return list(range(0, num_layers, (num_layers + n_blocks - 1) // n_blocks))
+    if (not isinstance(boundaries, (tuple, list)) or 0 not in boundaries or
+            any(type(i) is not int or not 0 <= i < num_layers for i in boundaries)):
+        raise ValueError(f"attn_res_boundaries must include 0 and use layer indices below {num_layers}")
+    return sorted(set(boundaries))
 
 
 def resolve(name: str) -> str:

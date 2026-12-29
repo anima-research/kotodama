@@ -4,7 +4,7 @@ One loader for every eval entry point (lm-eval, Uncheatable, induction, NCA gate
 ``.pt.zst`` path, a ``kotodama.ckpt`` registry name, a published-weights directory or ``hf:REPO[@REVISION]``. It also
 decides the AttnRes geometry, so callers do not restate boundaries:
 
-  1. ``attn_res_config`` fields the caller states win (``attn_res``, ``attn_res_boundaries``, ``attn_res_n_blocks``);
+  1. The checkpoint record and the caller's explicit settings must agree. Either can state the geometry.
   2. ``attn_res`` not stated: read from the weights (AttnRes query keys present or not);
   3. AttnRes on with no boundaries stated: the published weights' ``config.json``, else the preset's trained
      boundaries (``kotodama.presets.DEFAULT_BOUNDARIES``), else the legacy 7 equal blocks, with a warning.
@@ -61,10 +61,26 @@ def load_model_config(
 
 
 def attn_res_geometry(stated: dict[str, Any] | None, state: dict[str, Any], published: dict[str, Any],
-                      preset: str | None) -> dict[str, Any]:
-    """The AttnRes fields for a model: what the caller stated, then the weights, the published config, the preset's
-    trained boundaries (``preset`` None: a YAML shape, no preset lookup), the legacy 7 blocks (module docstring)."""
+                      preset: str | None, *, record: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Recorded and explicit settings agree. Missing fields come from the weights, published config and preset."""
     out = dict(stated or {})
+    route = ckpt.match_routing(record or {}, stated)
+    if route:
+        out.update(route)
+        if not any("attn_res_query" in k for k in state):
+            raise ValueError("AttnRes model_record requires routing queries in the weights")
+        if ("parametrizations.final_res_query.original" in state) != route["attn_res_query_norm"]:
+            raise ValueError("attn_res_query_norm disagrees with the weights")
+        energy = "attn_res_energy_U" in state
+        if energy != bool(route["attn_res_energy_steps"]):
+            raise ValueError("attn_res_energy_steps disagrees with the weights")
+        if energy:
+            if "attn_res_energy_steps_buf" not in state:
+                raise ValueError("Missing attn_res_energy_steps_buf in the weights")
+            observed = {"attn_res_energy_steps": int(state["attn_res_energy_steps_buf"]),
+                        "attn_res_energy_rank": int(state["attn_res_energy_U"].shape[1]),
+                        "attn_res_energy_damped": "attn_res_energy_damped_buf" in state}
+            ckpt.match_routing(route, observed)
     if "attn_res" not in out:
         out["attn_res"] = any("attn_res_query" in k for k in state)
     if "attn_res_energy_U" in state and "attn_res_energy_steps" not in out:
@@ -107,7 +123,7 @@ def load_model(
     - AttnRes configuration (explicit or auto-detected)
     - State dict wrapped in {"model": ...} or bare
 
-    AttnRes geometry: :func:`attn_res_geometry` (stated fields, then the weights, the published config, the
+    AttnRes geometry comes from :func:`attn_res_geometry` (recorded and stated fields, weights, published config,
     preset's trained boundaries).
 
     Args:
@@ -152,11 +168,13 @@ def load_model(
         meta["step"] = state.get("step") if wrapped else None
         meta["tokens_consumed"] = state.get("tokens_consumed") if wrapped else None
 
+    rec = ckpt.checked_model_record(state)
+    route = ckpt.match_routing(rec, cfg)
+    ckpt.match_routing(rec, overrides)
     cfg.update(attn_res_geometry(attn_res_config, cleaned, published,
-                                 config_section if config_path is None else None))
+                                 config_section if config_path is None else None, record=rec))
     # a checkpoint records what a preset cannot supply (training.checkpoint.model_record: pluggable modules, numerics
     # switches such as rope_fp32); applied before the model is built, as the server does
-    rec = ckpt.checked_model_record(state)
     if rec:
         cfg.update(rec)
         # Callers can pass explicit rotation settings alongside the boundary spec.
@@ -176,6 +194,10 @@ def load_model(
         use_reference_sdp_backends()  # the server's SDPA backends, so eval tools and the server score alike
     model = KotodamaModel(KotodamaModelConfig(**cfg), init_weights=False)  # the checkpoint supplies the weights
     missing, unexpected = model.load_state_dict(cleaned, strict=False)
+
+    if route and (missing or unexpected):
+        raise ValueError(f"Parameters disagree with the recorded model: missing {missing[:6]}, "
+                         f"unexpected {unexpected[:6]}")
 
     # Report key mismatches (filter out expected AttnRes key mismatches)
     energy_mismatch = [k for k in list(missing) + list(unexpected) if "res_energy" in k]

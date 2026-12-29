@@ -22,7 +22,7 @@ two copies drift.
 | model shapes, AttnRes boundaries, the tokenizer | `kotodama/presets.py` (`shape`, `DEFAULT_BOUNDARIES`, `TOKENIZER_NAME`) |
 | a preset's full model config | `presets.model_config`: the shape, plus AttnRes at its trained boundaries |
 | a boundary spec given on a command line | `presets.parse_boundaries` (a preset name, a comma list, or `none`) |
-| a loaded checkpoint's AttnRes geometry | `kotodama.eval.model_loader.attn_res_geometry`, which takes the stated fields, then the weights, then the published config, then the preset |
+| a loaded checkpoint's AttnRes geometry | `kotodama.eval.model_loader.attn_res_geometry`, where recorded and explicitly stated fields must agree. Missing fields come from the weights, then the published config, then the preset |
 | the served model configs | `kotodama.serve.server.MODEL_CONFIGS`, built from `presets.model_config` |
 | checkpoint I/O and names | `kotodama/ckpt.py` with `configs/checkpoints.yaml` |
 | ChatML and stop tokens | `kotodama/serve/chatml.py` |

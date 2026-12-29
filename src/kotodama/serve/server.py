@@ -418,17 +418,16 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # Serve non-AttnRes checkpoints (e.g. proxy ablation arms) without
         # editing MODEL_CONFIGS — override via --attn_res off /
         # --attn_res_boundaries "0,3,7,12,21,25".
-        model_cfg = dict(model_cfg)
-        if _attn_res_override == "off":
-            model_cfg["attn_res"] = False
-        elif _attn_res_override == "on":
-            model_cfg["attn_res"] = True
+        stated: dict[str, Any] = {}
+        if _attn_res_override in ("on", "off"):
+            stated["attn_res"] = _attn_res_override == "on"
         if _attn_res_boundaries_override:
             b = presets.parse_boundaries(_attn_res_boundaries_override)
             if b is None:
-                model_cfg["attn_res"] = False
+                stated["attn_res"] = False
             else:
-                model_cfg["attn_res_boundaries"] = b
+                stated["attn_res_boundaries"] = b
+        model_cfg = {**model_cfg, **stated}
         # a checkpoint records what a preset cannot supply (training.checkpoint.model_record: pluggable modules,
         # numerics switches such as rope_fp32); they are applied before the model is built, and the weight load
         # below reuses this read
@@ -437,6 +436,12 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
             loaded = _load_checkpoint(ref)
             rec = ckpt.checked_model_record(loaded)
             if rec:
+                if ckpt.recorded_routing(rec):
+                    from kotodama.eval.model_loader import attn_res_geometry
+                    # The preset supplies the shape. Its default cuts yield to a recorded route.
+                    shape = {k: v for k, v in model_cfg.items() if not k.startswith("attn_res")}
+                    ckpt.match_routing(rec, shape)
+                    model_cfg.update(attn_res_geometry(stated, ckpt.model_state(loaded), {}, None, record=rec))
                 model_cfg.update(rec)
                 logger.info("Checkpoint record: %s", rec)
         if _rope_fp32_override:

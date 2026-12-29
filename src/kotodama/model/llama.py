@@ -34,6 +34,8 @@ import torch.nn.functional as F
 from torch.nn.utils import parametrize
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from kotodama.presets import resolved_boundaries
+
 logger = logging.getLogger(__name__)
 
 # ── Optional Liger kernel imports ────────────────────────────────────────────
@@ -1365,13 +1367,8 @@ class KotodamaModel(nn.Module):
                 if config.attn_res_energy_damped:   # absent otherwise, so undamped state dicts keep their keys
                     self.register_buffer("attn_res_energy_damped_buf", torch.tensor(1, dtype=torch.int64))
             # Precompute block boundaries — explicit list or derived from n_blocks
-            if config.attn_res_boundaries is not None:
-                self._attn_res_boundary_set = frozenset(config.attn_res_boundaries)
-            else:
-                block_size = math.ceil(config.num_layers / config.attn_res_n_blocks)
-                self._attn_res_boundary_set = frozenset(
-                    range(0, config.num_layers, block_size)
-                )
+            self._attn_res_boundary_set = frozenset(resolved_boundaries(
+                config.num_layers, config.attn_res_boundaries, config.attn_res_n_blocks))
             # Max sources = number of committed blocks + 1 (partial)
             self._attn_res_max_sources = len(self._attn_res_boundary_set) + 1
             # Precompute validity masks for each routing call:

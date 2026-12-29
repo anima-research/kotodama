@@ -340,8 +340,8 @@ def resolve_arch(checkpoint: str, config_section: str | None,
 
     Shape: ``config_section``, else the registry entry's size, else a published checkpoint's ``model_size``, else
     3b. AttnRes: ``boundaries`` when given (``none`` states no AttnRes), else the registry entry's boundaries, else
-    nothing is stated and :func:`kotodama.eval.model_loader.attn_res_geometry` decides from the weights, the
-    published config, then the preset's trained boundaries."""
+    nothing is stated. :func:`kotodama.eval.model_loader.attn_res_geometry` checks those settings against the
+    checkpoint record and fills missing fields from the weights, the published config and the preset."""
     from kotodama import ckpt, presets
     entry = None
     if not (Path(checkpoint).exists() or ckpt.is_hf_ref(checkpoint)):

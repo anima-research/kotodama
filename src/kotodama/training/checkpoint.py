@@ -35,7 +35,9 @@ from typing import Any, Optional, TypeVar
 import torch
 import torch.distributed as dist
 
-from kotodama.ckpt import RECORDED_NUMERICS_FIELDS, checked_model_record, recorded_numerics
+from kotodama.ckpt import (
+    RECORDED_NUMERICS_FIELDS, checked_model_record, match_routing, recorded_numerics, recorded_routing,
+)
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
 from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
 
@@ -230,12 +232,14 @@ def restore_rank_rng(record: Any, device: torch.device, *, reset: bool = False) 
 
 
 def model_record(config: Any) -> dict[str, Any]:
-    """The model config's fields a size preset cannot supply: the pluggable modules that are set, and the numerics
+    """Settings a preset cannot supply include routing geometry, the active pluggable modules and numerical
     switches that are on (``RECORDED_NUMERICS_FIELDS``). Empty for a plain model with default numerics. Loaders
     (``eval.model_loader``, the server) apply it before building the model."""
     if config is None:
         return {}
     out = {f: getattr(config, f) for f in EXTERNAL_MODULE_FIELDS if getattr(config, f, None) is not None}
+    if getattr(config, "attn_res", False):
+        out.update(recorded_routing(vars(config)))
     out.update({f: True for f in RECORDED_NUMERICS_FIELDS if getattr(config, f, False)})
     return out
 
@@ -251,11 +255,22 @@ def _add_model_record(payload: dict[str, Any], raw_model: torch.nn.Module) -> di
     return payload
 
 
-def _check_recorded_numerics(raw_model: torch.nn.Module, saved: dict[str, Any], *, sharded: bool = False) -> None:
+def check_weight_routing(raw_model: torch.nn.Module, state: dict[str, Any]) -> dict[str, Any]:
+    """Weight imports keep the saved routing function even when training uses a fresh optimizer."""
+    record = checked_model_record(state)
+    if recorded_routing(record):
+        config = getattr(raw_model, "config", None)
+        if config is None:
+            raise ValueError("AttnRes model_record requires a model config")
+        match_routing(record, vars(config))
+    return record
+
+
+def _check_resume_record(raw_model: torch.nn.Module, saved: dict[str, Any], *, sharded: bool = False) -> None:
     """Check a full resume before loading any parameters. A module-only record has no numerical information."""
     error = None
     try:
-        rec = checked_model_record(saved)
+        rec = check_weight_routing(raw_model, saved)
         if any(k in rec for k in RECORDED_NUMERICS_FIELDS):
             recorded = recorded_numerics(rec)
             current = recorded_numerics(model_record(getattr(raw_model, "config", None)))
@@ -400,7 +415,7 @@ def _save_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any,
 def _load_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any, state: dict[str, Any]) -> None:
     """Load a checkpoint's model and optimizer states (``_orig_mod.`` key prefixes stripped). A TP model takes its
     own rank's shards of the checkpoint's full tensors (:func:`tp_local_states`)."""
-    _check_recorded_numerics(raw_model, state)
+    _check_resume_record(raw_model, state)
     model_state = state["model"]
     if any(k.startswith("_orig_mod.") for k in model_state):
         model_state = {
@@ -1091,7 +1106,7 @@ class ShardedCheckpointManager(CheckpointManager):
         if len(set(versions)) != 1 or versions[0][0] != expected:
             raise ValueError(f"{latest.name} has inconsistent checkpoint metadata across replicas: {versions}")
         raw = _unwrap(model)
-        _check_recorded_numerics(raw, meta, sharded=True)
+        _check_resume_record(raw, meta, sharded=True)
         optimizers = _stateful(muon_opt, adamw_opt)
         msd, osd = get_state_dict(raw, optimizers)
         # get_state_dict gives a fresh optimizer state for every trainable parameter; a parameter that had no gradient
