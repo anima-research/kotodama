@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -38,6 +39,13 @@ def _write_compressed_ckpt(d: Path) -> torch.nn.Module:
     return m
 
 
+def _free_port() -> int:
+    """A port the OS reports free: parallel test workers each get their own rendezvous port."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str, manager: str) -> None:
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
@@ -65,7 +73,7 @@ def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str, man
 def test_multirank_resume_from_zst(tmp_path, manager):
     ckpt_dir = tmp_path / "ckpt"; ckpt_dir.mkdir()
     ref = _write_compressed_ckpt(ckpt_dir)
-    port = 29500 + (os.getpid() % 1000) + (7 if manager == "sync" else 0)
+    port = _free_port()
     mp.spawn(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), port, str(tmp_path), manager),
              nprocs=WORLD, join=True)
     for r in range(WORLD):
@@ -116,7 +124,7 @@ def test_weights_load_from_zst_waits_for_every_rank_before_removing_the_temp(tmp
     sibling = ckpt_dir / "step_00000599.pt"  # an uncompressed file of the same name is neither overwritten nor removed
     torch.save({"model": {}}, sibling)
     sibling_bytes = sibling.read_bytes()
-    port = 29500 + (os.getpid() % 1000) + 13
+    port = _free_port()
     mp.spawn(_slow_rank_worker, args=(str(ckpt_dir / "step_00000599.pt.zst"), port, str(tmp_path)),
              nprocs=WORLD, join=True)
     for r in range(WORLD):
