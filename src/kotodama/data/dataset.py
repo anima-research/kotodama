@@ -7,7 +7,7 @@ training, each rank gets a non-overlapping partition of the data.
 
 Data format:
     Flat binary file of np.uint16 token IDs (2 bytes per token).
-    EOS token (id=0) separates documents within the stream.
+    The recorded EOS token separates documents. Unlabelled streams default to id 0.
     Built by kotodama.data.curation (tokenize, then assemble);
     kotodama.data.stream inspects, samples and remixes one.
 """
@@ -22,6 +22,8 @@ from typing import Iterator
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset
+
+from kotodama.data.provenance import BYTES_PER_TOKEN, stream_policy
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +166,9 @@ class TokenizedDataset(IterableDataset):
 
     When ``doc_masking=True``, yields :class:`PackedSample` with document
     boundary metadata (cu_seqlens, position_ids) derived from EOS tokens.
-    When ``False``, yields plain tensors for backward compatibility.
+    When ``False``, yields plain tensors for backward compatibility. The
+    default EOS is zero. Pass ``eos_id=None`` to use the stream's recorded
+    boundary id. An explicit id must agree with the recorded one.
 
     Supports checkpointing: call :meth:`state_dict` /
     :meth:`load_state_dict` to save/restore the read position.
@@ -178,7 +182,7 @@ class TokenizedDataset(IterableDataset):
         world_size: int = 1,
         seed: int = 42,
         doc_masking: bool = False,
-        eos_id: int = 0,
+        eos_id: int | None = 0,
     ) -> None:
         super().__init__()
         self.path = Path(path)
@@ -190,7 +194,9 @@ class TokenizedDataset(IterableDataset):
         self.world_size = world_size
         self.seed = seed
         self.doc_masking = doc_masking
-        self.eos_id = eos_id
+        if self.path.stat().st_size % BYTES_PER_TOKEN:
+            raise ValueError(f"Data ends in a partial token: {self.path}")
+        self.eos_id, self.tokenizer_sha256 = stream_policy(self.path, eos_id)
 
         # Memory-map the data (read-only)
         self.data = np.memmap(self.path, dtype=np.uint16, mode="r")
@@ -309,6 +315,14 @@ class MixedTokenDataset(IterableDataset):
             raise ValueError(f"mix window must satisfy 0 <= start < end, got {window}")
         if primary.seq_len != secondary.seq_len:
             raise ValueError("primary and secondary streams must share seq_len")
+        if primary.eos_id != secondary.eos_id:
+            raise ValueError("Primary and secondary streams must share an EOS id")
+        if primary.doc_masking != secondary.doc_masking:
+            raise ValueError("Primary and secondary streams need the same document masking policy")
+        if (primary.tokenizer_sha256 and secondary.tokenizer_sha256
+                and primary.tokenizer_sha256 != secondary.tokenizer_sha256):
+            raise ValueError("Primary and secondary streams have different tokenizer identities")
+        self.eos_id = primary.eos_id
         self.primary, self.secondary, self.fraction = primary, secondary, fraction
         self.window = window
         self.seq_len = primary.seq_len

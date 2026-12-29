@@ -34,6 +34,7 @@ import numpy as np
 from kotodama.data.curation.assemble import (
     Part, build, parse_assignments, print_plan, select_chunks, selections,
 )
+from kotodama.data.curation.manifest import content, require_complete
 from kotodama.data.provenance import BYTES_PER_TOKEN, ProvenanceError, load_labels, provenance_path
 from kotodama.presets import TOKENIZER_NAME
 
@@ -43,6 +44,7 @@ SCAN_BLOCK_TOKENS = 1 << 26
 
 
 def open_stream(path: Path) -> np.memmap:
+    require_complete(path)
     if not path.exists():
         raise FileNotFoundError(f"stream not found: {path}")
     if path.stat().st_size % BYTES_PER_TOKEN:
@@ -57,9 +59,11 @@ def inspect_stream(path: Path, eos_id: int | None = None) -> dict[str, Any]:
     if eos_id is None and labels is not None and labels.provenance is not None:
         eos_id = labels.provenance.eos_id
     n = len(data)
+    checksum = hashlib.sha256()
     lo, hi, n_eos, last_eos, longest = 65535, 0, 0, -1, 0
     for start in range(0, n, SCAN_BLOCK_TOKENS):
         block = np.asarray(data[start:start + SCAN_BLOCK_TOKENS])
+        checksum.update(block)
         lo, hi = min(lo, int(block.min())), max(hi, int(block.max()))
         if eos_id is not None:
             pos = np.flatnonzero(block == eos_id) + start
@@ -68,7 +72,11 @@ def inspect_stream(path: Path, eos_id: int | None = None) -> dict[str, Any]:
                 longest = max(longest, int(gaps.max()) - 1)
                 n_eos += len(pos)
                 last_eos = int(pos[-1])
+    digest = checksum.hexdigest()
+    if labels and labels.provenance:
+        labels.provenance.verify_digest(digest)
     report: dict[str, Any] = {
+        "stream_sha256": digest,
         "path": str(path), "tokens": n, "bytes": n * BYTES_PER_TOKEN,
         "token_id_range": [lo, hi] if n else None,
     }
@@ -154,15 +162,17 @@ def remix(path: Path, out: Path, drop: list[str], weights: dict[str, float], cap
     if dry_run:
         return parts
     prov = labels.provenance
-    parent = {"stream": path.name, "seed": prov.seed if prov else None,
-              "provenance_sha256": _sha256(provenance_path(path)) if prov else None}
+    digest = content(path)
+    if prov:
+        prov.verify_digest(digest)
+        for part in parts:
+            part.stream_sha256 = digest
+            part.tokenizer_sha256 = prov.selection.get(part.name, {}).get("tokenizer_sha256")
+    parent = {"stream": path.name, "seed": prov.seed if prov else None, "stream_sha256": digest,
+              "provenance_sha256": content(provenance_path(path)) if prov else None}
     build([p for p in parts if len(p.chunks)], out, labels.seq_len, seed,
           prov.tokenizer if prov else None, prov.eos_id if prov else None, parent=parent)
     return parts
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -31,6 +31,8 @@ from typing import Any
 
 import numpy as np
 
+from kotodama.data.curation.manifest import require_complete, token_sources
+
 logger = logging.getLogger(__name__)
 
 FORMAT = "kotodama.chunk-shuffle/1"
@@ -44,6 +46,49 @@ class ProvenanceError(ValueError):
 def provenance_path(stream: Path) -> Path:
     """``<dir>/<stem>.provenance.json`` for ``<dir>/<stem>.bin``."""
     return stream.with_suffix(".provenance.json")
+
+
+def stream_policy(stream: Path, requested: int | None = None) -> tuple[int, str | None]:
+    """Read the boundary id and tokenizer identity without materializing per-chunk source labels.
+
+    A stream with no recorded policy uses the explicit id or the default of zero.
+    An explicit id conflicting with a recorded policy is an error.
+    """
+    require_complete(stream)
+    prov = provenance_path(stream)
+    side = stream.with_name(stream.name + ".json")
+    recorded: int | None = None
+    backend: str | None = None
+    if prov.exists():
+        data = json.loads(prov.read_text())
+        recorded = data.get("eos_id")
+        selections = (data.get("selection") or {}).values()
+        ids = {p.get("tokenizer_sha256") for p in selections if isinstance(p, dict) and p.get("tokenizer_sha256")}
+        if len(ids) > 1:
+            raise ProvenanceError(f"{stream} has conflicting tokenizer identities")
+        backend = next(iter(ids), None)
+        if data.get("total_tokens") and data["total_tokens"] * BYTES_PER_TOKEN != stream.stat().st_size:
+            raise ProvenanceError(f"{stream} has a different size from its provenance")
+    else:
+        sources = token_sources(stream.parent)
+        if sources is not None and stream.stem not in sources:
+            raise ProvenanceError(f"{stream} is outside the published token source list")
+        if side.exists():
+            data = json.loads(side.read_text())
+            recorded = data.get("eos_id")
+            if "tokens" in data and data["tokens"] * BYTES_PER_TOKEN != stream.stat().st_size:
+                raise ProvenanceError(f"{stream} has a different size from its tokenization sidecar")
+        if sources is not None:
+            policy = sources[stream.stem]["inputs"]["policy"]
+            backend = policy["backend"]
+            if policy["eos_id"] != recorded:
+                raise ProvenanceError(f"{stream} EOS policy differs from its tokenization manifest")
+    if requested is not None and recorded is not None and requested != recorded:
+        raise ProvenanceError(f"Requested EOS {requested} disagrees with EOS {recorded} for {stream}")
+    eos = requested if requested is not None else recorded if recorded is not None else 0
+    if isinstance(eos, bool) or not isinstance(eos, (int, np.integer)) or not 0 <= eos < 1 << (8 * BYTES_PER_TOKEN):
+        raise ProvenanceError(f"Invalid EOS id {eos!r} for {stream}")
+    return int(eos), backend
 
 
 def source_name(entry: str) -> str:
@@ -66,6 +111,7 @@ class Provenance:
     parent: dict[str, Any] | None = None
     output: str | None = None
     format: str = FORMAT
+    stream_sha256: str | None = None
 
     def __post_init__(self) -> None:
         self.sources = [source_name(s) for s in self.sources]
@@ -75,6 +121,11 @@ class Provenance:
             raise ProvenanceError(f"duplicate source names in provenance: {self.sources}")
         if self.seq_len <= 0 or any(c < 0 for c in self.chunks_per_source):
             raise ProvenanceError("seq_len must be positive and chunk counts non-negative")
+
+    def verify_digest(self, actual: str) -> None:
+        """Reject a changed or substituted stream when a byte digest is available."""
+        if self.stream_sha256 is not None and self.stream_sha256 != actual:
+            raise ProvenanceError("The stream digest differs from its provenance")
 
     @property
     def total_chunks(self) -> int:
@@ -105,6 +156,7 @@ class Provenance:
                 seq_len=int(d["seq_len"]), seed=int(d["seed"]), total_tokens=int(d.get("total_tokens", 0)),
                 tokenizer=d.get("tokenizer"), eos_id=d.get("eos_id"), selection=d.get("selection") or {},
                 parent=d.get("parent"), output=d.get("output"), format=d.get("format", FORMAT),
+                stream_sha256=d.get("stream_sha256"),
             )
         except (KeyError, TypeError, ValueError) as e:
             raise ProvenanceError(f"malformed chunk-shuffle provenance: {e!r}") from e
@@ -149,7 +201,11 @@ def load_labels(stream: Path, seq_len: int | None = None) -> StreamLabels | None
     Checks the labels against the stream's size and raises ProvenanceError when
     they disagree (a provenance file of another stream, or a truncated stream).
     """
-    n_tokens = stream.stat().st_size // BYTES_PER_TOKEN
+    require_complete(stream)
+    size = stream.stat().st_size
+    if size % BYTES_PER_TOKEN:
+        raise ProvenanceError(f"{stream} ends in a partial token")
+    n_tokens = size // BYTES_PER_TOKEN
     p = provenance_path(stream)
     if p.exists():
         d = json.loads(p.read_text())

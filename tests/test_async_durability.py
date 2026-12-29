@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import gc
+import json
 import sys
 import weakref
 from contextlib import nullcontext
@@ -297,6 +298,35 @@ def test_loaded_weights_are_released_before_training(cpu_args, tmp_path, monkeyp
     monkeypatch.setattr(tr.KotodamaModel, "forward", observe)
     tr.train(args)
     assert calls == [True]
+
+
+def test_trainer_uses_recorded_eos_for_both_training_sources_and_eval(cpu_args, tmp_path, monkeypatch):
+    from kotodama.training import train as tr
+
+    for name, first in (("data", 10), ("extra", 20), ("valid", 30)):
+        ids = np.tile(np.array([first, 2, 3, 7, 4, 5, 6, 7], dtype=np.uint16), 128)
+        ids.tofile(tmp_path / f"{name}.bin")
+        (tmp_path / f"{name}.bin.json").write_text(json.dumps({"eos_id": 7, "tokens": len(ids)}))
+    args = cpu_args
+    args.doc_masking = True
+    args.mix_data_path = str(tmp_path / "extra.bin")
+    args.mix_fraction = .25
+    args.eval_data_path = str(tmp_path / "valid.bin")
+    args.eval_every = 2
+    args.eval_batches = 1
+    seen = set()
+    forward = tr.KotodamaModel.forward
+
+    def verify(model, ids, *values, **kw):
+        seen.update(ids[:, 0].tolist())
+        expected = [0, 1, 2, 3] * 2
+        assert kw["position_ids"].tolist() == [expected] * ids.shape[0]
+        assert kw["cu_seqlens"].tolist() == list(range(0, ids.numel() + 1, 4))
+        return forward(model, ids, *values, **kw)
+
+    monkeypatch.setattr(tr.KotodamaModel, "forward", verify)
+    tr.train(args)
+    assert seen == {10, 20, 30}
 
 
 def test_exact_completion_honors_requested_upload_without_rewriting(cpu_args, tmp_path, monkeypatch):

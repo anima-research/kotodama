@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Iterator
 
+from kotodama.data.curation.manifest import DEDUP, content, require_complete
+
 logger = logging.getLogger(__name__)
 
 CHUNK_NAME_RE = re.compile(r"^(?P<source>.+?)\.(?P<chunk>\d{4,})\.jsonl(?P<zst>\.zst)?$")
@@ -153,14 +155,42 @@ class ChunkWriter:
             self.abort()
 
 
-def discover_chunks(directory: Path) -> dict[str, list[Path]]:
+def _ingest_outputs(directory: Path) -> dict[str, str]:
+    return {name: digest for path in directory.glob("*.stats.json")
+            for name, digest in json.loads(path.read_text()).get("outputs", {}).items()}
+
+
+def chunk_digests(by_source: dict[str, list[Path]]) -> dict[str, str]:
+    """Validate published inputs while fingerprinting the stage's active chunks."""
+    chunks = [p for paths in by_source.values() for p in paths]
+    if not chunks:
+        return {}
+    directory = chunks[0].parent
+    report = directory / DEDUP
+    published = json.loads(report.read_text()).get("outputs", {}) if report.exists() else _ingest_outputs(directory)
+    actual = {p.name: content(p) for p in chunks}
+    for name, digest in published.items():
+        if actual.get(name) != digest:
+            raise ChunkError(f"Input {name} differs from the published chunk. Rebuild its source first.")
+    return actual
+
+
+def discover_chunks(directory: Path, *, writing: bool = False) -> dict[str, list[Path]]:
     """Map each source name to its chunk files, in chunk order.
 
     Raises ChunkError when one chunk number appears both compressed and plain,
     which would read the same documents twice.
     """
+    summary = directory / DEDUP
+    require_complete(summary)
+    if not writing and any(directory.glob(".*.stats.json.incomplete")):
+        raise ChunkError(f"Input directory {directory} contains an incomplete ingest")
+    committed = json.loads(summary.read_text()).get("outputs") if summary.exists() else None
+    allowed = set(committed) if committed is not None else None
     by_source: dict[str, dict[int, Path]] = defaultdict(dict)
     for p in sorted(directory.iterdir()):
+        if allowed is not None and p.name not in allowed:
+            continue
         m = CHUNK_NAME_RE.match(p.name)
         if not m or not p.is_file():
             continue
@@ -168,6 +198,11 @@ def discover_chunks(directory: Path) -> dict[str, list[Path]]:
         if idx in by_source[m.group("source")]:
             raise ChunkError(f"chunk {idx} of {m.group('source')} exists twice in {directory}")
         by_source[m.group("source")][idx] = p
+    if not writing:
+        expected = allowed if allowed is not None else set(_ingest_outputs(directory))
+        missing = expected - {p.name for pieces in by_source.values() for p in pieces.values()}
+        if missing:
+            raise ChunkError(f"Missing published chunks in {directory}: {sorted(missing)}")
     return {s: [chunks[i] for i in sorted(chunks)] for s, chunks in sorted(by_source.items())}
 
 

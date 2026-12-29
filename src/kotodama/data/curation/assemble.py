@@ -16,7 +16,8 @@ sequential on large inputs.
 ``<out stem>.provenance.json`` records the source order, each source's chunk
 count, the seed and every source's selection, which is enough to recover the
 source of every output chunk (``kotodama.data.provenance``). The stream is
-written under a temporary name and renamed when complete.
+written under a temporary name and renamed when complete. A sequential read
+records the stream digest for verification by the inspection command.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -34,6 +36,8 @@ from typing import Any
 
 import numpy as np
 
+from kotodama.data.curation.chunks import check_source_name
+from kotodama.data.curation.manifest import content, pending_path, token_sources
 from kotodama.data.provenance import BYTES_PER_TOKEN, Provenance, provenance_path
 
 logger = logging.getLogger(__name__)
@@ -84,9 +88,12 @@ class Part:
     chunks: np.ndarray
     available: int
     selection: Selection = field(default_factory=Selection)
+    stream_sha256: str | None = None
+    tokenizer_sha256: str | None = None
 
     def describe(self, seq_len: int) -> dict[str, Any]:
         return {"path": str(self.path), "available_chunks": self.available, "weight": self.selection.weight,
+                "stream_sha256": self.stream_sha256, "tokenizer_sha256": self.tokenizer_sha256,
                 "cap_tokens": self.selection.cap_tokens, "chunks": int(len(self.chunks)),
                 "tokens": int(len(self.chunks)) * seq_len}
 
@@ -96,6 +103,8 @@ def write_shuffled(parts: list[Part], out: Path, seq_len: int, seed: int) -> int
     total = int(sum(len(p.chunks) for p in parts))
     if total == 0:
         raise ValueError("nothing to write: every source selected zero chunks")
+    if any(p.path.resolve() == out.resolve() for p in parts):
+        raise ValueError("The output cannot replace an input stream")
     chunk_bytes = seq_len * BYTES_PER_TOKEN
     dest = np.random.RandomState(seed).permutation(total).astype(np.int64)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +123,14 @@ def write_shuffled(parts: list[Part], out: Path, seq_len: int, seed: int) -> int
                 idx = part.chunks[b:b + READ_BLOCK_CHUNKS]
                 block = np.ascontiguousarray(src[idx]) if src is not None else None
                 for row in range(len(idx)):
-                    os.pwrite(fd, block[row].tobytes(), int(dest[g]) * chunk_bytes)
+                    data = block[row].tobytes()
+                    offset = int(dest[g]) * chunk_bytes
+                    written = 0
+                    while written < chunk_bytes:
+                        n = os.pwrite(fd, data[written:], offset + written)
+                        if n <= 0:
+                            raise OSError(f"Short write at byte {offset + written} in {out}")
+                        written += n
                     g += 1
             del src
             logger.info("  %-24s %d chunks written (%.0fs)", part.name, len(part.chunks), time.time() - t0)
@@ -131,12 +147,24 @@ def write_shuffled(parts: list[Part], out: Path, seq_len: int, seed: int) -> int
 def build(parts: list[Part], out: Path, seq_len: int, seed: int, tokenizer: str | None, eos_id: int | None,
           parent: dict[str, Any] | None = None) -> Provenance:
     """Write the stream and its provenance; returns the provenance."""
-    total = write_shuffled(parts, out, seq_len, seed)
+    if any(p.path.resolve() == out.resolve() for p in parts) or out.with_name(out.name + ".json").exists():
+        raise ValueError(f"Output {out} collides with an input stream or its tokenization sidecar")
+    total = sum(len(p.chunks) for p in parts)
     prov = Provenance(sources=[p.name for p in parts], chunks_per_source=[int(len(p.chunks)) for p in parts],
                       seq_len=seq_len, seed=seed, total_tokens=total * seq_len, tokenizer=tokenizer,
                       eos_id=eos_id, selection={p.name: p.describe(seq_len) for p in parts}, parent=parent,
                       output=out.name)
-    prov.save(provenance_path(out))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".assemble-") as directory:
+        staged = Path(directory) / out.name
+        write_shuffled(parts, staged, seq_len, seed)
+        prov.stream_sha256 = content(staged)
+        prov.save(provenance_path(staged))
+        # Readers reject this generation if the process exits between the two renames.
+        pending_path(out).touch()
+        staged.replace(out)
+        provenance_path(staged).replace(provenance_path(out))
+        pending_path(out).unlink()
     logger.info("wrote %s: %d chunks, %.2fB tokens; provenance %s", out, total, total * seq_len / 1e9,
                 provenance_path(out))
     return prov
@@ -174,6 +202,13 @@ def _sidecar(bin_path: Path) -> dict[str, Any]:
     return json.loads(side.read_text())
 
 
+def _bins(in_dir: Path, sources: dict[str, dict[str, Any]] | None) -> list[Path]:
+    if sources is not None:
+        return [in_dir / f"{check_source_name(name)}.bin" for name in sorted(sources)]
+    return sorted(p for p in in_dir.glob("*.bin")
+                  if p.is_file() and not provenance_path(p).exists() and not pending_path(p).exists())
+
+
 def plan_from_dir(in_dir: Path, seq_len: int, seed: int, sel: dict[str, Selection] | None = None,
                   ) -> tuple[list[Part], str | None, int | None]:
     """Parts for every ``<source>.bin`` in ``in_dir``, plus the tokenizer and EOS id they share.
@@ -181,7 +216,8 @@ def plan_from_dir(in_dir: Path, seq_len: int, seed: int, sel: dict[str, Selectio
     Raises ValueError when sources disagree on tokenizer or EOS id: their tokens
     would mean different things in one stream.
     """
-    bins = sorted(p for p in in_dir.glob("*.bin") if p.is_file())
+    manifest = token_sources(in_dir)
+    bins = _bins(in_dir, manifest)
     if not bins:
         raise FileNotFoundError(f"no .bin files in {in_dir}")
     names = [p.stem for p in bins]
@@ -189,18 +225,34 @@ def plan_from_dir(in_dir: Path, seq_len: int, seed: int, sel: dict[str, Selectio
     chunk_bytes = seq_len * BYTES_PER_TOKEN
     parts: list[Part] = []
     tokenizers: set[str] = set()
+    backend_ids: set[str | None] = set()
     eos_ids: set[int] = set()
     for path, name in zip(bins, names):
         side = _sidecar(path)
+        size = path.stat().st_size
+        if size % BYTES_PER_TOKEN or ("tokens" in side and int(side["tokens"]) * BYTES_PER_TOKEN != size):
+            raise ValueError(f"Token stream size disagrees with its format or sidecar: {path}")
+        digest = backend = None
+        if manifest is not None:
+            record = manifest[name]
+            digest = content(path)
+            if (record["stream_sha256"] != digest or not side
+                    or record["sidecar_sha256"] != content(path.with_name(path.name + ".json"))):
+                raise ValueError(f"Token stream or sidecar differs from its manifest: {path}")
+            backend = record["inputs"]["policy"]["backend"]
+            backend_ids.add(backend)
         if "tokenizer" in side:
             tokenizers.add(str(side["tokenizer"]))
         if "eos_id" in side:
             eos_ids.add(int(side["eos_id"]))
-        n = path.stat().st_size // chunk_bytes
+        n = size // chunk_bytes
         s = sel.get(name, Selection())
-        parts.append(Part(name, path, select_chunks(np.arange(n, dtype=np.int64), s, seq_len, seed, name), n, s))
+        indices = select_chunks(np.arange(n, dtype=np.int64), s, seq_len, seed, name)
+        parts.append(Part(name, path, indices, n, s, digest, backend))
         if n == 0:
             logger.warning("%s is shorter than one %d-token chunk", name, seq_len)
+    if len(backend_ids) > 1:
+        raise ValueError("The tokenized inputs use different tokenizer backends")
     if len(tokenizers) > 1 or len(eos_ids) > 1:
         raise ValueError(f"sources disagree: tokenizers {sorted(tokenizers)}, EOS ids {sorted(eos_ids)}")
     return parts, next(iter(tokenizers), None), next(iter(eos_ids), None)
@@ -231,7 +283,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.seq_len <= 0:
         ap.error("--seq_len must be positive")
     try:
-        names = sorted(p.stem for p in args.in_dir.glob("*.bin"))
+        paths = _bins(args.in_dir, token_sources(args.in_dir))
+        if any(p.resolve() == args.out.resolve() for p in paths):
+            raise ValueError("The output cannot replace an input stream")
+        names = [p.stem for p in paths]
         sel = selections(names, args.drop, parse_assignments(args.weight, "--weight", float),
                          parse_assignments(args.cap, "--cap", int))
         parts, tokenizer, eos_id = plan_from_dir(args.in_dir, args.seq_len, args.seed, sel)

@@ -1175,6 +1175,7 @@ def train(args: argparse.Namespace) -> None:
             world_size=dp_size,
             seed=data_seed,
             doc_masking=doc_masking,
+            eos_id=None,
         )
         mix_fraction = float(getattr(args, "mix_fraction", 0.0) or 0.0)
         if getattr(args, "mix_data_path", None) and mix_fraction > 0.0:
@@ -1182,7 +1183,7 @@ def train(args: argparse.Namespace) -> None:
             dataset = MixedTokenDataset(
                 dataset,
                 TokenizedDataset(path=args.mix_data_path, seq_len=seq_len, rank=dp_rank,
-                                 world_size=dp_size, seed=data_seed, doc_masking=doc_masking),
+                                 world_size=dp_size, seed=data_seed, doc_masking=doc_masking, eos_id=None),
                 mix_fraction,
                 window=window,
             )
@@ -1220,6 +1221,7 @@ def train(args: argparse.Namespace) -> None:
             world_size=dp_size,
             seed=args.seed + 7919,
             doc_masking=doc_masking,
+            eos_id=None,
         )
         def _make_eval_iter():
             collate_fn = collate_packed if doc_masking else None

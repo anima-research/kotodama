@@ -12,9 +12,10 @@ cleans (``kotodama.data.curation.clean``), filters
 (``kotodama.data.curation.filters``) and writes one chunk. Chunk boundaries
 depend only on the document order and ``--docs_per_chunk``, so a rerun writes
 the same files. ``<source>.stats.json`` records kept / repaired / dropped counts
-with the reason each rule fired, and marks the source as done: a rerun skips a
-source with stats unless ``--force``. A rerun of an unfinished source removes
-its old chunks first.
+with the reason each rule fired. A rerun verifies the recipe and published
+chunks. Local sources also check their file contents. A changed recipe or
+local input needs ``--force``. A rerun of an unfinished source removes its
+old chunks first.
 """
 
 from __future__ import annotations
@@ -35,7 +36,8 @@ from kotodama.data.curation.clean import apply_repairs, clean_document
 from kotodama.data.curation.filters import (
     DEFAULT_THRESHOLDS, Action, FilterThresholds, LangId, SourceClass, apply_filters, fasttext_langid,
 )
-from kotodama.data.curation.sources import PRESETS, RawDoc, SourceError, SourceSpec, iter_docs
+from kotodama.data.curation.manifest import content, fingerprint, pending_path, publish
+from kotodama.data.curation.sources import PRESETS, RawDoc, SourceError, SourceSpec, _local_files, iter_docs
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,8 @@ class IngestStats:
     repair_reasons: dict[str, int] = field(default_factory=dict)
     elapsed_s: float = 0.0
     spec: dict[str, Any] = field(default_factory=dict)
+    inputs: str | None = None
+    outputs: dict[str, str] = field(default_factory=dict)
 
     def merge(self, other: "IngestStats") -> None:
         for k in ("docs_in", "kept", "repaired", "dropped", "chars_in", "chars_out", "chunks"):
@@ -152,14 +156,33 @@ def ingest(spec: SourceSpec, out_dir: Path, workers: int = 8, docs_per_chunk: in
         raise ValueError("docs_per_chunk must be positive")
     out_dir.mkdir(parents=True, exist_ok=True)
     stats_path = out_dir / f"{spec.name}.stats.json"
-    if stats_path.exists() and not force:
-        logger.info("%s: done already (%s); --force redoes it", spec.name, stats_path)
-        return IngestStats.load(stats_path)
-    stats_path.unlink(missing_ok=True)
-    for old in discover_chunks(out_dir).get(spec.name, []):
-        old.unlink()
+    local = {}
+    if spec.adapter == "local":
+        root = Path(spec.dataset or "")
+        if root.is_dir() and out_dir.resolve().is_relative_to(root.resolve()):
+            raise ValueError("Ingest output must be outside the local source directory")
+        local = {str(p): content(p) for p in _local_files(root)}
+    inputs = fingerprint({"spec": spec.to_dict(), "batch": docs_per_chunk, "zstd": zstd,
+                          "thresholds": asdict(thresholds), "local": local,
+                          "langid": content(Path(langid_model)) if langid_model else None,
+                          "rules": [content(Path(__file__).with_name(name))
+                                    for name in ("ingest.py", "sources.py", "clean.py", "filters.py")]})
+    previous = discover_chunks(out_dir, writing=True).get(spec.name, [])
+    if stats_path.exists() and not force and not pending_path(stats_path).exists():
+        stats = IngestStats.load(stats_path)
+        if stats.inputs != inputs or stats.outputs != {p.name: content(p) for p in previous}:
+            raise ValueError(f"{spec.name} inputs or chunks differ from the saved ingest. Use --force to rebuild.")
+        if spec.adapter != "local":
+            logger.warning("%s: cannot verify remote source contents. Use --force to refresh.", spec.name)
+        logger.info("%s: reusing %d verified chunks", spec.name, len(previous))
+        return stats
     if langid_model is not None:
-        _langid(langid_model)   # fail on a missing model or package before reading the source
+        _LANGID_CACHE.pop(langid_model, None)
+        _langid(langid_model)
+    pending_path(stats_path).touch()
+    stats_path.unlink(missing_ok=True)
+    for old in previous:
+        old.unlink()
 
     total = IngestStats(source=spec.name, source_class=spec.source_class.value, spec=spec.to_dict())
     t0 = time.time()
@@ -194,9 +217,10 @@ def ingest(spec: SourceSpec, out_dir: Path, workers: int = 8, docs_per_chunk: in
             raise RuntimeError(f"{spec.name}: {len(errors)} batch(es) failed; first: {errors[0]!r}") from errors[0]
 
     total.elapsed_s = round(time.time() - t0, 1)
-    tmp = stats_path.with_name(stats_path.name + ".tmp")
-    tmp.write_text(json.dumps(asdict(total), indent=1))
-    tmp.replace(stats_path)
+    total.inputs = inputs
+    total.outputs = {out(i).name: content(out(i)) for i in range(total.chunks)}
+    publish(stats_path, asdict(total))
+    pending_path(stats_path).unlink()
     logger.info("%s: in=%d kept=%d repaired=%d dropped=%d, %d chunks, %.1fs", spec.name, total.docs_in,
                 total.kept, total.repaired, total.dropped, total.chunks, total.elapsed_s)
     return total

@@ -9,8 +9,8 @@ Three phases:
    (exact mode) or, in minhash mode, that plus a MinHash signature: word 5-gram
    shingles of the lower-cased text, each hashed with xxh32, minimized under 112
    random affine permutations modulo a prime above 2^32. Signatures go to one
-   shard per chunk in ``--index_dir``; a chunk whose size and mtime match the
-   index manifest is not signed again, so adding a source re-signs only its chunks.
+   shard per chunk in ``--index_dir``. Reuse requires matching parameters and
+   content digests for both the input chunk and its stored signatures.
 2. **Cluster**: documents whose hashes collide are joined (union-find). In
    minhash mode the signature is cut into 14 bands of 8 rows and two documents
    collide when any band matches, which finds pairs above roughly 0.7 Jaccard
@@ -21,7 +21,7 @@ Three phases:
    a template does not pull one into the other's cluster. In each cluster the document of the highest-priority source survives; ties go
    to the earliest document (sources in name order, then chunk, then line).
 3. **Write** each chunk to ``--out_dir`` without its removed lines, in parallel,
-   plus ``dedup.summary.json`` with per-source totals.
+   plus ``dedup.summary.json`` with per-source totals and the active chunk list.
 
 Exact duplicates always collide in minhash mode too, so ``exact`` is the cheaper
 subset, not a different criterion.
@@ -43,7 +43,8 @@ from typing import Any, Literal
 import numpy as np
 import xxhash
 
-from kotodama.data.curation.chunks import ChunkWriter, discover_chunks, iter_lines, iter_records
+from kotodama.data.curation.chunks import ChunkWriter, chunk_digests, discover_chunks, iter_lines, iter_records
+from kotodama.data.curation.manifest import DEDUP, content, pending_path, publish
 
 logger = logging.getLogger(__name__)
 
@@ -149,21 +150,25 @@ def sign_all(by_source: dict[str, list[Path]], index_dir: Path, mode: Mode, work
         except json.JSONDecodeError:
             logger.warning("unreadable %s; re-signing everything", mpath)
     known: dict[str, Any] = manifest["chunks"]
+    inputs = chunk_digests(by_source)
 
     todo: list[tuple[Path, Path]] = []
     for chunks in by_source.values():
         for cp in chunks:
-            st = cp.stat()
             prev = known.get(cp.name)
             shard = index_dir / _shard_name(cp)
-            if prev and prev["size"] == st.st_size and abs(prev["mtime"] - st.st_mtime) < 1 and shard.exists():
+            if (prev and prev.get("input_sha256") == inputs[cp.name] and prev.get("shard") == shard.name
+                    and shard.is_file() and prev.get("shard_sha256") == content(shard)):
                 continue
             todo.append((cp, shard))
     logger.info("sign: %d chunks to sign, %d reused", len(todo), sum(map(len, by_source.values())) - len(todo))
 
     def note(cp: Path, n: int) -> None:
-        st = cp.stat()
-        known[cp.name] = {"shard": _shard_name(cp), "docs": n, "size": st.st_size, "mtime": st.st_mtime}
+        shard = index_dir / _shard_name(cp)
+        if shard.stat().st_size != n * record_dtype(mode).itemsize:
+            raise ValueError(f"Incomplete signature shard for {cp.name}")
+        known[cp.name] = {"shard": shard.name, "docs": n, "input_sha256": inputs[cp.name],
+                          "shard_sha256": content(shard)}
 
     if workers <= 0:
         for cp, shard in todo:
@@ -173,9 +178,8 @@ def sign_all(by_source: dict[str, list[Path]], index_dir: Path, mode: Mode, work
             futures = [(cp, pool.submit(sign_chunk, cp, shard, mode)) for cp, shard in todo]
             for cp, fut in futures:
                 note(cp, fut.result())   # a failed chunk raises here and stops the run
-    tmp = mpath.with_name(mpath.name + ".tmp")
-    tmp.write_text(json.dumps(manifest, indent=1))
-    tmp.replace(mpath)
+    manifest["chunks"] = {name: known[name] for name in inputs}
+    publish(mpath, manifest)
     return manifest
 
 
@@ -269,8 +273,9 @@ def find_duplicates(by_source: dict[str, list[Path]], index_dir: Path, manifest:
             chunk_of.append(np.full(len(arr), len(chunk_of), dtype=np.int32))
     chunk_names = [cp.name for chunks in by_source.values() for cp in chunks]
     chunk_source = np.array([s for s, chunks in by_source.items() for _ in chunks])
-    if not shards:
-        return {}, {"total_docs": 0, "removed": 0, "clusters": 0, "per_source": {}}
+    if not any(map(len, shards)):
+        return {}, {"mode": mode, "total_docs": 0, "removed": 0, "clusters": 0,
+                    "per_source": {s: {"docs": 0, "removed": 0} for s in by_source}}
     recs = np.concatenate(shards)
     doc_chunk = np.concatenate(chunk_of)
     n = len(recs)
@@ -350,6 +355,8 @@ def dedup(in_dir: Path, out_dir: Path | None, index_dir: Path | None = None, mod
         logger.info("  %-24s %d docs, %d removed", s, c["docs"], c["removed"])
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / DEDUP
+        pending_path(target).touch()
         empty = np.empty(0, dtype=np.uint32)
         tasks = [(cp, out_dir / cp.name, removal.get(cp.name, empty)) for chunks in by_source.values()
                  for cp in chunks]
@@ -361,7 +368,10 @@ def dedup(in_dir: Path, out_dir: Path | None, index_dir: Path | None = None, mod
                 for fut in [pool.submit(write_chunk, *t) for t in tasks]:
                     fut.result()
         summary["elapsed_s"] = round(time.time() - t0, 1)
-        (out_dir / "dedup.summary.json").write_text(json.dumps(summary, indent=1))
+        summary["outputs"] = {out.name: content(out) for _, out, _ in tasks}
+        summary["priority"] = priority or {}
+        publish(target, summary)
+        pending_path(target).unlink()
     return summary
 
 
