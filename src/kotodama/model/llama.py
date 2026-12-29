@@ -308,6 +308,11 @@ class KotodamaModelConfig:
         if self.liger_rmsnorm_tuned_scope not in LIGER_RMSNORM_TUNED_SCOPES:
             raise ValueError(f"liger_rmsnorm_tuned_scope={self.liger_rmsnorm_tuned_scope!r}; "
                              f"expected one of {LIGER_RMSNORM_TUNED_SCOPES}")
+        if self.attn_res and self.attn_res_boundaries is not None and \
+                (not self.attn_res_boundaries or min(self.attn_res_boundaries) != 0):
+            raise ValueError(f"attn_res_boundaries={self.attn_res_boundaries} must start at layer 0: the training "
+                             f"forward runs the blocks from the first boundary on, so it would skip the layers before "
+                             f"it while the KV-cached forward runs them")
         if self.attn_res_gain not in ATTN_RES_GAIN_MODES:
             raise ValueError(f"attn_res_gain={self.attn_res_gain!r}; expected one of {ATTN_RES_GAIN_MODES}")
         if self.attn_res_query_norm and self.attn_res_gain == "learned":

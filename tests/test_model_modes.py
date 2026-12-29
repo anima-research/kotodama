@@ -3,7 +3,7 @@
 Gates: a packed batch (cu_seqlens) on the SDPA path keeps every document to itself, whether or not flash-attn is
 importable, while a CUDA layer with a varlen kernel still gets the packed call and no dense mask. The PyTorch loss
 (use_liger=False) takes its z-loss in fp32 over the positions that cross-entropy scores (labels != -100), so an
-ignored position gets no gradient."""
+ignored position gets no gradient. AttnRes boundaries must start at layer 0 (every preset's do)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import kotodama.model.llama as L
+from kotodama import presets
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 
 TINY = dict(hidden_size=64, num_layers=4, num_attention_heads=4, num_kv_heads=2, head_dim=16, intermediate_size=128,
@@ -91,3 +92,18 @@ def test_pytorch_z_loss_skips_ignored_labels_in_fp32(dtype: torch.dtype) -> None
     out["loss"].backward()
     assert torch.count_nonzero(logits.grad[0, :6]) == 0   # ignored positions: no CE and no z-loss gradient
     assert torch.count_nonzero(logits.grad[0, 6:-1]) > 0
+
+
+@pytest.mark.parametrize("bounds", [[2], [1, 3], []])
+def test_boundaries_must_start_at_layer_0(bounds: list[int]) -> None:
+    with pytest.raises(ValueError, match="must start at layer 0"):
+        KotodamaModelConfig(**TINY, attn_res=True, attn_res_boundaries=bounds)
+
+
+def test_valid_boundaries_and_every_preset_construct() -> None:
+    KotodamaModelConfig(**TINY, attn_res=True, attn_res_boundaries=[2, 0])   # unordered, starts at 0
+    KotodamaModelConfig(**TINY, attn_res=False, attn_res_boundaries=[2])     # no AttnRes: the list is unused
+    for name in presets.DEFAULT_BOUNDARIES:
+        KotodamaModelConfig(**presets.model_config(name))
+    for name in presets.BOUNDARIES:
+        assert min(presets.parse_boundaries(name)) == 0
