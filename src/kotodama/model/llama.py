@@ -232,10 +232,12 @@ class KotodamaModelConfig:
     # Which norms get the tuned launch: "all", or "qk" (only the QK-norms, whose dX is bitwise Liger's; only their
     # dW partial-sum grouping differs — the smallest numerics perturbation available, for sensitivity controls).
     liger_rmsnorm_tuned_scope: str = "all"
-    # Keep RoPE cos/sin tables in fp32 through .to(bf16) and rotate in fp32 (one
-    # rounding back to the activation dtype). Off = the bf16 tables every model
-    # through the 3B trained with (23% of cos entries round to exactly 1.0).
+    # Rotate in fp32 with fp32-typed RoPE cos/sin tables (one rounding back to the activation dtype). The tables
+    # hold bf16-rounded values once the model is cast to bf16 (23% of cos entries are exactly 1.0), as every model
+    # trained with this flag saw them; rope_table_exact keeps them exact.
     rope_fp32: bool = False
+    # With rope_fp32: tables computed in fp64, stored in fp32, and kept exact through .to(bf16).
+    rope_table_exact: bool = False
     # Attention implementation: "auto" (FA2 if available, else SDPA), "fa2",
     # "fa4", "flex" (FlexAttention + BlockMask doc masking), "sdpa"
     attn_impl: str = "auto"
@@ -355,6 +357,8 @@ class KotodamaModelConfig:
             raise ValueError(f"attn_res_boundaries={self.attn_res_boundaries} must start at layer 0: the training "
                              f"forward runs the blocks from the first boundary on, so it would skip the layers before "
                              f"it while the KV-cached forward runs them")
+        if self.rope_table_exact and not self.rope_fp32:
+            raise ValueError("rope_table_exact needs rope_fp32: a bf16 rotation would round the exact table anyway")
         if self.attn_res_gain not in ATTN_RES_GAIN_MODES:
             raise ValueError(f"attn_res_gain={self.attn_res_gain!r}; expected one of {ATTN_RES_GAIN_MODES}")
         if self.attn_res_query_norm and self.attn_res_gain == "learned":
@@ -464,13 +468,18 @@ def precompute_rope_frequencies(
     max_seq_len: int,
     theta: float = 500000.0,
     device: Optional[torch.device] = None,
+    exact: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Precompute RoPE sin/cos frequencies (full head_dim, duplicated for rotation pairs)."""
-    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
-    t = torch.arange(max_seq_len, device=device).float()
+    """Precompute RoPE sin/cos frequencies (full head_dim, duplicated for rotation pairs).
+
+    ``exact`` computes the angles and their cos/sin in fp64 and returns them in fp32 (the fp32 computation is off by
+    ~3e-4 at 4K positions and ~2e-3 at 32K)."""
+    dt = torch.float64 if exact else torch.float32
+    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).to(dt) / head_dim))
+    t = torch.arange(max_seq_len, device=device).to(dt)
     freqs = torch.outer(t, freqs)  # (seq_len, head_dim//2)
-    cos = torch.cos(freqs)
-    sin = torch.sin(freqs)
+    cos = torch.cos(freqs).float()
+    sin = torch.sin(freqs).float()
     # Full-dim: duplicate for rotation pairs (required for Liger RoPE)
     return torch.cat([cos, cos], dim=-1), torch.cat([sin, sin], dim=-1)
 
@@ -1400,7 +1409,8 @@ class KotodamaModel(nn.Module):
 
         # Precompute RoPE frequencies
         rope_cos, rope_sin = precompute_rope_frequencies(
-            config.head_dim, config.max_position_embeddings, config.rope_theta
+            config.head_dim, config.max_position_embeddings, config.rope_theta,
+            exact=getattr(config, "rope_table_exact", False),
         )
         self.register_buffer("rope_cos", rope_cos, persistent=False)
         self.register_buffer("rope_sin", rope_sin, persistent=False)
@@ -1475,6 +1485,12 @@ class KotodamaModel(nn.Module):
             nn.init.zeros_(self.feedback_fusion.weight)   # built after the init above: every other weight unchanged
 
     def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
+        if getattr(self.config, "rope_table_exact", False):
+            exact = (self.rope_cos.float().clone(), self.rope_sin.float().clone())  # before fn can round them
+            super()._apply(fn, recurse)
+            self.rope_cos = exact[0].to(self.rope_cos.device)
+            self.rope_sin = exact[1].to(self.rope_sin.device)
+            return self
         super()._apply(fn, recurse)
         if getattr(self.config, "rope_fp32", False) and self.rope_cos.dtype != torch.float32:
             self.rope_cos = self.rope_cos.float()

@@ -644,6 +644,7 @@ def build_model_config(args: argparse.Namespace) -> KotodamaModelConfig:
     model_kwargs["liger_rmsnorm_tuned"] = getattr(args, "liger_rmsnorm_tuned", False)
     model_kwargs["liger_rmsnorm_tuned_scope"] = getattr(args, "liger_rmsnorm_tuned_scope", "all")
     model_kwargs["rope_fp32"] = getattr(args, "rope_fp32", False)
+    model_kwargs["rope_table_exact"] = getattr(args, "rope_table_exact", False)
     model_kwargs["attn_impl"] = getattr(args, "attn_impl", "auto")
     for kind in ("ffn", "attn"):        # pluggable modules (KotodamaModelConfig.ffn_module / attn_module)
         spec = getattr(args, f"{kind}_module", None)
@@ -1683,7 +1684,8 @@ def train(args: argparse.Namespace) -> None:
         step_loss, step_z_loss = step_losses(step_loss_rank0, _z_loss_accum.item() / current_grad_accum, step,
                                              device, args.checkpoint_dir)
 
-        grad_norm = finish_step_grads(model, raw_model, tp_group, args.gradient_clip, use_fsdp2)
+        grad_norm = finish_step_grads(model, raw_model, tp_group, args.gradient_clip, use_fsdp2,
+                                      norm_fp32=getattr(args, "clip_norm_fp32", False))
         if is_dtensor(grad_norm):
             grad_norm = grad_norm.full_tensor()
 
@@ -2219,7 +2221,7 @@ def sharded_checkpoint_manager(args: argparse.Namespace, fsdp_mesh: Any, rank: i
 
 
 def finish_step_grads(model: torch.nn.Module, raw_model: torch.nn.Module, tp_group: Any, gradient_clip: float,
-                      use_fsdp2: bool) -> Any:
+                      use_fsdp2: bool, norm_fp32: bool = False) -> Any:
     """Finish the step's gradients after the last backward and return their total norm (:func:`step_grad_norm`).
 
     Under TP (``tp_group`` set) every TP peer first sums the grads of the replicated params that see sharded heads
@@ -2229,15 +2231,24 @@ def finish_step_grads(model: torch.nn.Module, raw_model: torch.nn.Module, tp_gro
     if tp_group is not None:
         from kotodama.training.tensor_parallel import sync_tp_replicated_grads
         sync_tp_replicated_grads(raw_model, tp_group)
-    return step_grad_norm(model, gradient_clip, tp_group=tp_group, sharded=use_fsdp2)
+    return step_grad_norm(model, gradient_clip, tp_group=tp_group, sharded=use_fsdp2, norm_fp32=norm_fp32)
 
 
 def step_grad_norm(model: torch.nn.Module, gradient_clip: float, tp_group: Any = None,
-                   sharded: bool = False) -> Any:
+                   sharded: bool = False, norm_fp32: bool = False) -> Any:
     """The step's total gradient norm, taken before any clipping. ``gradient_clip > 0`` also clips the gradients to it.
     ``gradient_clip == 0`` measures only and leaves every gradient as it is, a non-finite one included. Under
     ``tp_group`` the norm is always the TP-aware one (without clipping its bound is infinite, which never scales);
-    ``sharded`` (FSDP2) takes the norm over the sharded gradients (a DTensor result)."""
+    ``sharded`` (FSDP2) takes the norm over the sharded gradients (a DTensor result). ``norm_fp32`` (unsharded, no
+    TP) takes each gradient's norm in fp32 instead of the gradients' bf16, then clips with that norm."""
+    if norm_fp32 and tp_group is None and not sharded:
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        if not grads:
+            return torch.tensor(0.0)
+        total = torch.stack(torch._foreach_norm(grads, 2.0, dtype=torch.float32)).square().sum().sqrt()
+        if gradient_clip > 0:
+            torch.nn.utils.clip_grads_with_norm_(model.parameters(), gradient_clip, total)
+        return total
     if tp_group is not None:
         from kotodama.training.tensor_parallel import tp_clip_grad_norm
         return tp_clip_grad_norm(model, gradient_clip if gradient_clip > 0 else math.inf, tp_group)
@@ -2768,7 +2779,17 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--rope_fp32", action="store_true",
-        help="Keep RoPE tables fp32 through the bf16 cast and rotate in fp32.",
+        help="Rotate RoPE in fp32 with fp32-typed tables; their values are bf16-rounded by the bf16 cast unless "
+             "--rope_table_exact.",
+    )
+    p.add_argument(
+        "--clip_norm_fp32", action="store_true",
+        help="Take the gradient norm (logged and used by the clip) in fp32 rather than in the gradients' bf16. "
+             "Unsharded runs without TP.",
+    )
+    p.add_argument(
+        "--rope_table_exact", action="store_true",
+        help="With --rope_fp32: RoPE tables computed in fp64 and kept exact in fp32 through the bf16 cast.",
     )
     p.add_argument(
         "--muon_fp32_master", action="store_true",
