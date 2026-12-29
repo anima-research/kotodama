@@ -9,7 +9,8 @@ Gates:
 - unit-norm routing queries put every layer in one class (dynamo guards the class, so regional compile traces each
   sublayer kind once) with the state_dict keys of torch.nn.utils.parametrize;
 - a KV continuation of several tokens with no mask is causal (offset by the cache), the same as with the mask the
-  in-repo callers pass."""
+  in-repo callers pass;
+- reinit_embeddings with a new vocabulary keeps the model's dtype."""
 
 from __future__ import annotations
 
@@ -177,3 +178,12 @@ def test_kv_continuation_without_a_mask_is_causal(attn_res: bool) -> None:
     torch.testing.assert_close(no_mask, full, rtol=0, atol=1e-5)
     assert torch.equal(no_mask, with_mask)
 
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_reinit_embeddings_keeps_the_model_dtype(tie: bool) -> None:
+    m = _model(tie_word_embeddings=tie).to(torch.bfloat16)
+    m.reinit_embeddings(new_vocab_size=300)
+    assert m.embed_tokens.weight.dtype == torch.bfloat16 and m.embed_tokens.weight.shape == (300, 64)
+    assert m.get_lm_head_weight().dtype == torch.bfloat16 and m.get_lm_head_weight().shape == (300, 64)
+    with torch.no_grad():
+        assert m(torch.randint(0, 300, (1, 8)))["logits"].shape == (1, 8, 300)

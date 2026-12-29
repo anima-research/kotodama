@@ -2492,13 +2492,14 @@ class KotodamaModel(nn.Module):
 
     def reinit_embeddings(self, new_vocab_size: Optional[int] = None) -> None:
         """Reinitialize embedding layer. Used when switching from NCA to language vocab."""
-        device = self.embed_tokens.weight.device
+        device, dtype = self.embed_tokens.weight.device, self.embed_tokens.weight.dtype
         if new_vocab_size is not None and new_vocab_size != self.config.vocab_size:
             self.config.vocab_size = new_vocab_size
-            self.embed_tokens = nn.Embedding(new_vocab_size, self.config.hidden_size, device=device)
+            self.embed_tokens = nn.Embedding(new_vocab_size, self.config.hidden_size, device=device, dtype=dtype)
             if self.lm_head is not None:
                 self.lm_head = nn.Linear(
-                    self.config.hidden_size, new_vocab_size, bias=False, device=device
+                    self.config.hidden_size, new_vocab_size, bias=False, device=device,
+                    dtype=self.lm_head.weight.dtype,
                 )
         nn.init.normal_(self.embed_tokens.weight, mean=0.0, std=0.02)
         if self.lm_head is not None:
