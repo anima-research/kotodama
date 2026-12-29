@@ -933,7 +933,8 @@ class HybridScheduler:
     """
     WSD (Warmup-Stable-Decay) schedule applied to both Muon and AdamW.
 
-    Both optimizers follow the same schedule shape but with different base LRs.
+    Both optimizers follow the same schedule shape but with different base LRs. A group of the first optimizer
+    that carries ``lr_mult`` gets that multiple of its base LR (an optimizer with per-group rates in that slot).
     """
 
     def __init__(
@@ -991,7 +992,7 @@ class HybridScheduler:
         for group in self.muon_opt.param_groups:
             scale = (self.attn_lr_scale if group.get("tag") == "attn" and step < self.attn_lr_scale_steps
                      else 1.0)
-            group["lr"] = self.muon_base_lr * mult * scale
+            group["lr"] = self.muon_base_lr * mult * scale * group.get("lr_mult", 1.0)
         for group in self.adamw_opt.param_groups:
             group["lr"] = self.adamw_base_lr * mult * group.get("lr_scale", 1.0)
 

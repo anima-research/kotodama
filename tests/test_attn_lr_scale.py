@@ -67,3 +67,14 @@ def test_attn_layers_restricts_group() -> None:
     names = {n for n, p in model.named_parameters() if id(p) in attn_ids}
     assert names and all(n.startswith("layers.0.attn.") for n in names)
     assert len(names) == 4
+
+
+def test_scheduler_keeps_a_groups_lr_mult() -> None:
+    """An optimizer in the Muon slot with per-group rates (``lr_mult``) keeps their ratio under the schedule."""
+    model = _tiny()
+    muon, adamw = build_hybrid_optimizer(model, muon_lr=0.04)
+    muon.add_param_group({"params": [torch.nn.Parameter(torch.zeros(3))], "lr": 0.04, "lr_mult": 0.25})
+    sch = HybridScheduler(muon, adamw, warmup_steps=0, total_steps=100, decay_start_pct=0.8)
+    for step in (0, 50, 90):
+        sch.step(step)
+        assert muon.param_groups[-1]["lr"] == pytest.approx(0.25 * muon.param_groups[0]["lr"])
