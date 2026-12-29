@@ -186,6 +186,19 @@ def _row_shard_linear(
 # ── Model-level TP application ─────────────────────────────────────────────
 
 
+def _unique_sublayers(model: torch.nn.Module, attr: str) -> list[torch.nn.Module]:
+    """Each distinct ``layer.<attr>`` module of ``model.layers`` (``"attn"`` or ``"ffn"``), in layer order. A loop
+    repeat's position aliases its core position's modules, so a shared module is listed once."""
+    seen: set[int] = set()
+    out: list[torch.nn.Module] = []
+    for layer in model.layers:
+        module = getattr(layer, attr)
+        if id(module) not in seen:
+            seen.add(id(module))
+            out.append(module)
+    return out
+
+
 def apply_tensor_parallelism(
     model: torch.nn.Module,
     tp_group: dist.ProcessGroup,
@@ -199,6 +212,9 @@ def apply_tensor_parallelism(
     Column-parallel (shard output dim): Q, K, V, gate, up
     Row-parallel (shard input dim): O, down
     Replicated (unchanged): embeddings, LM head, norms, AttnRes queries
+
+    A looped model's repeat positions share their core position's attention
+    and FFN modules; each shared module is sharded once.
     """
     tp_rank = dist.get_rank(tp_group)
     tp_size = dist.get_world_size(tp_group)
@@ -215,20 +231,12 @@ def apply_tensor_parallelism(
             f"must be divisible by tp_size ({tp_size})"
         )
 
-    for layer in model.layers:
-        attn = layer.attn
-        ffn = layer.ffn
-
+    for attn in _unique_sublayers(model, "attn"):
         # Attention: column-shard Q/K/V, row-shard O
         _column_shard_linear(attn, "q_proj", tp_rank, tp_size, tp_group)
         _column_shard_linear(attn, "k_proj", tp_rank, tp_size, tp_group)
         _column_shard_linear(attn, "v_proj", tp_rank, tp_size, tp_group)
         _row_shard_linear(attn, "o_proj", tp_rank, tp_size, tp_group)
-
-        # MLP: column-shard gate/up, row-shard down
-        _column_shard_linear(ffn, "gate_proj", tp_rank, tp_size, tp_group)
-        _column_shard_linear(ffn, "up_proj", tp_rank, tp_size, tp_group)
-        _row_shard_linear(ffn, "down_proj", tp_rank, tp_size, tp_group)
 
         # Adjust local head counts
         attn.num_heads = config.num_attention_heads // tp_size
@@ -237,6 +245,12 @@ def apply_tensor_parallelism(
 
         # Set TP group for communication in forward pass
         attn.tp_group = tp_group
+
+    for ffn in _unique_sublayers(model, "ffn"):
+        # MLP: column-shard gate/up, row-shard down
+        _column_shard_linear(ffn, "gate_proj", tp_rank, tp_size, tp_group)
+        _column_shard_linear(ffn, "up_proj", tp_rank, tp_size, tp_group)
+        _row_shard_linear(ffn, "down_proj", tp_rank, tp_size, tp_group)
         ffn.tp_group = tp_group
 
     if dist.get_rank() == 0:
@@ -283,10 +297,10 @@ def sync_tp_replicated_grads(
 
     QK-norm weights operate per-head AFTER column-sharding, so each rank's
     gradient only reflects its local heads. Must all-reduce (SUM) to get
-    the full gradient before the optimizer step.
+    the full gradient before the optimizer step. A norm shared by loop
+    repeats is reduced once.
     """
-    for layer in model.layers:
-        attn = layer.attn
+    for attn in _unique_sublayers(model, "attn"):
         if not hasattr(attn, "q_norm"):
             continue
         for norm in (attn.q_norm, attn.k_norm):

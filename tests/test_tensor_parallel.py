@@ -3,7 +3,9 @@
 Checked:
 
 - under TP x DP, the step's grads (the replicated QK-norm grads included) equal the unsharded model's grads averaged
-  over the data-parallel batches, and every TP peer measures the same clip norm.
+  over the data-parallel batches, and every TP peer measures the same clip norm;
+- a looped model shards each loop-shared module once: its logits and grads (a shared weight's grad is the sum over
+  its passes, the shared QK norms included) equal the unsharded model's.
 """
 
 from __future__ import annotations
@@ -97,3 +99,41 @@ def _hybrid_grads_worker(rank: int, world: int, init_file: str) -> None:
 
 def test_tp_dp_grads_equal_unsharded_dp_average(tmp_path):
     _spawn(_hybrid_grads_worker, 4, tmp_path)
+
+
+# ── looped layers ───────────────────────────────────────────────────────────
+
+
+def _looped_worker(rank: int, world: int, init_file: str) -> None:
+    from kotodama.training.train import finish_step_grads
+
+    _init(rank, world, init_file)
+    try:
+        tp_group, _ = tpm.create_process_groups(world, world)
+        cfg = _cfg(num_layers=4, loop_start=1, loop_len=1, loop_times=3)
+        ref = _build(cfg)
+        x = _batch(3)
+        ref_out = ref(x, labels=x)
+        ref_out["loss"].backward()
+        ref_params = dict(ref.named_parameters())
+
+        model = _build(cfg)
+        assert model.layers[1].attn is model.layers[2].attn is model.layers[3].attn
+        tpm.apply_tensor_parallelism(model, tp_group)
+        q = model.layers[1].attn.q_proj.weight
+        assert tuple(q.shape) == (cfg.num_attention_heads * cfg.head_dim // world, cfg.hidden_size), q.shape
+        out = model(x, labels=x)
+        assert _rel(out["logits"], ref_out["logits"]) < 1e-5, _rel(out["logits"], ref_out["logits"])
+        out["loss"].backward()
+        finish_step_grads(model, model, tp_group, gradient_clip=0.0, use_fsdp2=False)
+        for name, p in model.named_parameters():
+            want = ref_params[name].grad
+            if hasattr(p, "_tp_shard_dim"):
+                want = _shard_slice(want, p)
+            assert _rel(p.grad, want) < 1e-4, (rank, name, _rel(p.grad, want))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_looped_model_shards_shared_modules_once(tmp_path):
+    _spawn(_looped_worker, 2, tmp_path)
