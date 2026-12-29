@@ -3,6 +3,7 @@ shard's, and the forward gets the FlexAttention block mask the training forward 
 from __future__ import annotations
 
 import os
+import socket
 from pathlib import Path
 
 import torch
@@ -31,6 +32,13 @@ def _batches(rank: int) -> list[torch.Tensor]:
     return [torch.randint(0, hi, (2, 16), generator=g) for _ in range(N_BATCHES)]
 
 
+def _free_port() -> int:
+    """A port the OS reports free: parallel test workers each get their own rendezvous port."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def _worker(rank: int, port: int, out_dir: str) -> None:
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
@@ -42,7 +50,7 @@ def _worker(rank: int, port: int, out_dir: str) -> None:
 
 
 def test_every_rank_reports_the_global_eval_loss(tmp_path):
-    port = 29500 + (os.getpid() % 1000) + 29
+    port = _free_port()
     mp.spawn(_worker, args=(port, str(tmp_path)), nprocs=WORLD, join=True)
     model = _model()
     with torch.no_grad():
