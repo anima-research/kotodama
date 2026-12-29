@@ -130,7 +130,7 @@ def test_sft_lora_trains_and_saves_only_an_adapter(tiny_ckpt, tok, tmp_path) -> 
     rc = sft.main(["--checkpoint", str(tiny_ckpt), "--model_size", "tiny-loop", "--attn_res_boundaries", BOUNDS,
                    "--device", "cpu", "--attn_impl", "sdpa", "--no-rope_fp32", "--out_dir", str(out),
                    "--format", "chatml", "--train_jsonl", str(data), "--eval_jsonl", str(data), "--max_seq_len", "64",
-                   "--micro_batch_size", "2", "--grad_accum", "1", "--max_steps", "12", "--muon_lr", "0.05",
+                   "--micro_batch_size", "2", "--grad_accum", "1", "--max_steps", "12", "--muon_lr", "0.01",
                    "--adamw_lr", "1e-2", "--warmup_ratio", "0", "--save_every", "6",
                    "--lora_rank", "4", "--lora_layers", "core,coda"])
     assert rc == 0
