@@ -88,3 +88,41 @@ def test_flag_parses_and_defaults():
     assert _args().attnres_res_gain == "learned"
     assert _args("--attnres_res_gain", "folded").attnres_res_gain == "folded"
     assert _args("--config", "configs/tsumugi-1b.yaml").attnres_res_gain == "learned"  # trunk lineage
+
+
+def test_frozen_to_folded_full_resume_keeps_the_fold_in_the_masters(tmp_path):
+    """A full resume of a frozen run (gains != 1) into a folded run: after the post-load fold, the fp32 masters hold
+    the folded queries, so a step at lr 0 leaves the queries folded and every forward unchanged."""
+    from kotodama.training.checkpoint import CheckpointManager
+    from kotodama.training.muon import HybridScheduler, build_hybrid_optimizer
+
+    torch.manual_seed(0)
+    ids = torch.randint(0, 97, (2, 32), generator=torch.Generator().manual_seed(1))
+    frozen = KotodamaModel(_cfg("frozen")).to(torch.bfloat16)
+    with torch.no_grad():
+        for _query, norm in frozen._attn_res_query_norm_pairs():
+            norm.weight.fill_(2.0)
+    muon, adamw = build_hybrid_optimizer(frozen, muon_fp32_master=True)
+    for _ in range(2):
+        frozen(ids, labels=ids)["loss"].backward()
+        muon.step(); adamw.step(); muon.zero_grad(); adamw.zero_grad()
+    with torch.no_grad():
+        ref = frozen.eval()(ids)["logits"]
+    sched = HybridScheduler(muon, adamw, warmup_steps=1, total_steps=10)
+    CheckpointManager(tmp_path, keep_last_n=0).save(1, frozen, muon, adamw, sched)
+
+    folded = KotodamaModel(_cfg("folded")).to(torch.bfloat16)
+    muon2, adamw2 = build_hybrid_optimizer(folded, muon_fp32_master=True)
+    assert CheckpointManager(tmp_path, keep_last_n=0).load_latest(folded, muon2, adamw2, torch.device("cpu"))
+    assert train.fold_attn_res_gains_after_load(folded, [muon2, adamw2]) > 0
+    queries = [q.detach().clone() for q, _norm in folded._attn_res_query_norm_pairs()]
+    for opt in (muon2, adamw2):
+        for g in opt.param_groups:
+            g["lr"] = 0.0
+    folded(ids, labels=ids)["loss"].backward()
+    muon2.step(); adamw2.step()
+    for q, (query, norm) in zip(queries, folded._attn_res_query_norm_pairs()):
+        assert torch.equal(query, q)
+        assert bool((norm.weight == 1).all())
+    with torch.no_grad():
+        assert torch.equal(folded.eval()(ids)["logits"], ref)

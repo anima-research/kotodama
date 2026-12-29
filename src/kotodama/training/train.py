@@ -170,6 +170,27 @@ def data_parallel_rank(rank: int, dp_group: Any) -> int:
     return rank
 
 
+@torch.no_grad()
+def fold_attn_res_gains_after_load(model: KotodamaModel, optimizers: list[torch.optim.Optimizer]) -> int:
+    """``model.fold_attn_res_gains()`` on a model whose optimizers already hold fp32 masters (a full resume).
+
+    The fold edits the queries and gains in place. Each optimizer master of a parameter the fold changed is set to
+    the folded value, so the next step continues from the fold instead of writing the unfolded master back. Masters of
+    the other parameters are left as they are. Returns how many sites had a gain != 1."""
+    changed = [t for query, norm in model._attn_res_query_norm_pairs() if not bool((norm.weight == 1).all())
+               for t in (query, norm.weight)]
+    folded = model.fold_attn_res_gains()
+    if changed:
+        ids = {id(t) for t in changed}
+        for opt in optimizers:
+            for group in opt.param_groups:
+                for param in group["params"]:
+                    st = opt.state.get(param)
+                    if id(param) in ids and st and "master" in st:
+                        st["master"].copy_(param.detach())
+    return folded
+
+
 class GcTimer:
     """Counts and times the cyclic garbage collector's passes by generation (a ``gc.callbacks`` hook): a full
     (generation 2) pass rescans every tracked object, so a large long-lived object graph turns into periodic stalls.
@@ -1238,7 +1259,8 @@ def train(args: argparse.Namespace) -> None:
     tokens_consumed = 0
     ckpt_state = ckpt_mgr.load_latest(model, muon_opt, adamw_opt, device)
     if ckpt_state is not None and config.attn_res and config.attn_res_gain == "folded":
-        raw_model.fold_attn_res_gains()  # a folded run's own checkpoint: a no-op (its gains are already 1)
+        # A folded run's own checkpoint: a no-op (its gains are already 1).
+        fold_attn_res_gains_after_load(raw_model, [muon_opt, adamw_opt])
     if ckpt_state is not None:
         start_step = ckpt_state["step"] + 1
         tokens_consumed = ckpt_state.get("tokens_consumed", 0)
