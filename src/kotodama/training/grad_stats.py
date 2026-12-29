@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import statistics
 from collections import deque
 from pathlib import Path
@@ -121,7 +122,9 @@ def summarize(rec: dict[str, Any]) -> dict[str, float]:
 
 class SpikeDetector:
     """``update(gn)`` → True when ``gn > factor × median(previous window)``, once ``min_history`` steps are in, and at
-    most ``max_captures`` times per run. Every value (spike or not) joins the window."""
+    most ``max_captures`` times per run. A non-finite ``gn`` (NaN or inf) is a spike whatever the history, within the
+    same ``max_captures``, and never joins the window, so the median stays finite. Every finite value (spike or not)
+    joins the window."""
 
     def __init__(self, factor: float, window: int = 200, min_history: int = 50, max_captures: int = 5) -> None:
         if factor <= 1.0:
@@ -134,6 +137,10 @@ class SpikeDetector:
         self.last_median = float("nan")
 
     def update(self, gn: float) -> bool:
+        if not math.isfinite(gn):
+            spike = self.captures < self.max_captures
+            self.captures += int(spike)
+            return spike
         spike = False
         if len(self.hist) >= self.min_history and self.captures < self.max_captures:
             self.last_median = statistics.median(self.hist)

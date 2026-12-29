@@ -39,6 +39,21 @@ def test_spike_detector() -> None:
     assert not d.update(50.0)  # max_captures reached
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_spike_detector_flags_non_finite_and_keeps_it_out_of_the_median(bad) -> None:
+    d = SpikeDetector(4.0, window=100, min_history=5, max_captures=3)
+    assert d.update(bad)  # flagged even before the history is long enough to judge
+    for _ in range(60):
+        d.update(1.0)
+    for _ in range(5):
+        d.update(bad)  # past max_captures: not flagged, and still not in the window
+    assert len(d.hist) == 60 and all(v == 1.0 for v in d.hist)
+    d = SpikeDetector(4.0, window=100, min_history=5, max_captures=100)
+    for v in [1.0] * 10 + [bad] * 20 + [1.0] * 10:
+        d.update(v)
+    assert d.update(1000.0) and d.last_median == 1.0
+
+
 def test_single_process_records_accumulated_norms() -> None:
     torch.manual_seed(0)
     lin = torch.nn.Linear(4, 3)
