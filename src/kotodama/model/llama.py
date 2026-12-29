@@ -878,6 +878,11 @@ class GQAttention(nn.Module):
         if past_kv is not None:
             k = torch.cat([past_kv[0], k], dim=2)
             v = torch.cat([past_kv[1], v], dim=2)
+            if mask is None and seq_len > 1:
+                # several new tokens after a cache: causal among themselves, each seeing the whole cache (SDPA's
+                # is_causal aligns the triangle top-left, so it cannot express the offset)
+                total = k.shape[2]
+                mask = torch.ones(seq_len, total, dtype=torch.bool, device=q.device).tril_(diagonal=total - seq_len)
 
         new_kv = (k, v)
 

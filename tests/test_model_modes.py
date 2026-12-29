@@ -1,11 +1,15 @@
 """The model's non-default modes on CPU: SDPA attention, the PyTorch loss, KV continuation, config refusals.
 
-Gates: a packed batch (cu_seqlens) on the SDPA path keeps every document to itself, whether or not flash-attn is
-importable, while a CUDA layer with a varlen kernel still gets the packed call and no dense mask. The PyTorch loss
-(use_liger=False) takes its z-loss in fp32 over the positions that cross-entropy scores (labels != -100), so an
-ignored position gets no gradient. AttnRes boundaries must start at layer 0 (every preset's do). Unit-norm routing queries put every layer in one
-class (dynamo guards the class, so regional compile traces each sublayer kind once) with the state_dict keys of
-torch.nn.utils.parametrize."""
+Gates:
+- a packed batch (cu_seqlens) on the SDPA path keeps every document to itself, whether or not flash-attn is
+  importable, while a CUDA layer with a varlen kernel still gets the packed call and no dense mask;
+- the PyTorch loss (use_liger=False) takes its z-loss in fp32 over the positions that cross-entropy scores
+  (labels != -100), so an ignored position gets no gradient;
+- AttnRes boundaries must start at layer 0 (every preset's do);
+- unit-norm routing queries put every layer in one class (dynamo guards the class, so regional compile traces each
+  sublayer kind once) with the state_dict keys of torch.nn.utils.parametrize;
+- a KV continuation of several tokens with no mask is causal (offset by the cache), the same as with the mask the
+  in-repo callers pass."""
 
 from __future__ import annotations
 
@@ -126,7 +130,7 @@ def test_unit_norm_routing_queries_share_one_layer_class() -> None:
     keys = [k for k in m.state_dict() if "res_query" in k]
     want = [f"layers.{i}.parametrizations.{site}_res_query.{leaf}" for i in range(4) for site in ("attn", "mlp")
             for leaf in ("original", "0.temperature")]
-    assert keys == want + ["parametrizations.final_res_query.original", "parametrizations.final_res_query.0.temperature"]
+    assert keys == want + [f"parametrizations.final_res_query.{leaf}" for leaf in ("original", "0.temperature")]
     with torch.no_grad():
         for i, layer in enumerate(m.layers):
             layer.parametrizations["attn_res_query"][0].temperature.fill_(1.0 + i)
@@ -158,4 +162,18 @@ def test_unit_norm_routing_queries_compile_once_per_sublayer_kind() -> None:
         graphs.append(counters["stats"]["unique_graphs"])
     torch._dynamo.reset()
     assert graphs[1] == graphs[0] == 3
+
+
+@pytest.mark.parametrize("attn_res", [False, True])
+def test_kv_continuation_without_a_mask_is_causal(attn_res: bool) -> None:
+    m = _model(**(ATTN_RES if attn_res else {}))
+    ids, n = _ids(2, 16), 10
+    with torch.no_grad():
+        full = m(ids)["logits"][:, n:]
+        past = m(ids[:, :n], use_cache=True)["past_kv"]
+        no_mask = m(ids[:, n:], use_cache=True, past_kv=past)["logits"]
+        mask = torch.ones(16 - n, 16, dtype=torch.bool).tril_(diagonal=n)   # the callers' causal-offset mask
+        with_mask = m(ids[:, n:], use_cache=True, past_kv=past, mask=mask)["logits"]
+    torch.testing.assert_close(no_mask, full, rtol=0, atol=1e-5)
+    assert torch.equal(no_mask, with_mask)
 
