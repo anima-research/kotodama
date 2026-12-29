@@ -1232,13 +1232,7 @@ def train(args: argparse.Namespace) -> None:
             logger.warning("--async_checkpoint: FSDP2 saves are synchronous sharded (DCP) checkpoints")
         _node_local = getattr(args, "fsdp2_node_local_checkpoints", False)
         _replica0 = getattr(args, "fsdp2_replica0_checkpoints", False) and fsdp_mesh.ndim == 2
-        ckpt_mgr = ShardedCheckpointManager(
-            checkpoint_dir=args.checkpoint_dir,
-            rank=rank,
-            keep_last_n=args.keep_checkpoints,
-            group=fsdp_mesh["shard"].get_group() if (_node_local or _replica0) and fsdp_mesh.ndim == 2 else None,
-            writer=fsdp_mesh["replicate"].get_local_rank() == 0 if _replica0 else True,
-        )
+        ckpt_mgr = sharded_checkpoint_manager(args, fsdp_mesh, rank, args.checkpoint_dir, args.keep_checkpoints)
         if _node_local and is_main:
             logger.info("Sharded checkpoints are node-local: each node saves a complete copy into %s on its own disk",
                         args.checkpoint_dir)
@@ -1291,8 +1285,9 @@ def train(args: argparse.Namespace) -> None:
         anchor_saves = TokenThresholds(
             [parse_token_count(t) for t in args.anchor_tokens.split(",") if t.strip()])
         anchor_saves.skip_through(tokens_consumed)
-        anchor_mgr = (ShardedCheckpointManager if use_fsdp2 else CheckpointManager)(
-            checkpoint_dir=Path(args.checkpoint_dir) / "anchors", rank=rank, keep_last_n=0)
+        anchor_dir = Path(args.checkpoint_dir) / "anchors"
+        anchor_mgr = (sharded_checkpoint_manager(args, fsdp_mesh, rank, anchor_dir, keep_last_n=0) if use_fsdp2
+                      else CheckpointManager(checkpoint_dir=anchor_dir, rank=rank, keep_last_n=0))
 
     # -- SIGTERM handler -------------------------------------------------------
     sigterm = SIGTERMHandler()
@@ -1692,20 +1687,7 @@ def train(args: argparse.Namespace) -> None:
             from kotodama.training.tensor_parallel import sync_tp_replicated_grads
             sync_tp_replicated_grads(raw_model, tp_group)
 
-        # Gradient clipping — TP-aware norm when TP is active
-        if args.gradient_clip > 0:
-            if tp_group is not None:
-                from kotodama.training.tensor_parallel import tp_clip_grad_norm
-                grad_norm = tp_clip_grad_norm(model, args.gradient_clip, tp_group)
-            else:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), args.gradient_clip
-                )
-        elif use_fsdp2:
-            # max_norm=inf: the total norm of the sharded grads, and a x1.0 (exact) scale
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
-        else:
-            grad_norm = _compute_grad_norm(model.parameters())
+        grad_norm = step_grad_norm(model, args.gradient_clip, tp_group=tp_group, sharded=use_fsdp2)
         if is_dtensor(grad_norm):
             grad_norm = grad_norm.full_tensor()
 
@@ -2220,6 +2202,39 @@ class _NoOpOptimizer:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         pass
+
+
+def sharded_checkpoint_manager(args: argparse.Namespace, fsdp_mesh: Any, rank: int, checkpoint_dir: str | Path,
+                               keep_last_n: int) -> ShardedCheckpointManager:
+    """The FSDP2 checkpoint manager for ``checkpoint_dir`` in the run's layout: world-wide by default, over each
+    replica's shard group with ``--fsdp2_node_local_checkpoints``, and over replica 0's shard group with replica 0 the
+    only writer with ``--fsdp2_replica0_checkpoints`` (both layouts need an HSDP, 2-D mesh). The run's checkpoints and
+    its anchors are built here alike."""
+    hsdp = fsdp_mesh is not None and fsdp_mesh.ndim == 2
+    node_local = getattr(args, "fsdp2_node_local_checkpoints", False) and hsdp
+    replica0 = getattr(args, "fsdp2_replica0_checkpoints", False) and hsdp
+    return ShardedCheckpointManager(
+        checkpoint_dir=checkpoint_dir,
+        rank=rank,
+        keep_last_n=keep_last_n,
+        group=fsdp_mesh["shard"].get_group() if node_local or replica0 else None,
+        writer=fsdp_mesh["replicate"].get_local_rank() == 0 if replica0 else True,
+    )
+
+
+def step_grad_norm(model: torch.nn.Module, gradient_clip: float, tp_group: Any = None,
+                   sharded: bool = False) -> Any:
+    """The step's total gradient norm, taken before any clipping. ``gradient_clip > 0`` also clips the gradients to it
+    (the TP-aware norm under ``tp_group``). ``gradient_clip == 0`` measures only and leaves every gradient as it is,
+    a non-finite one included; ``sharded`` (FSDP2) takes the norm over the sharded gradients (a DTensor result)."""
+    if gradient_clip > 0:
+        if tp_group is not None:
+            from kotodama.training.tensor_parallel import tp_clip_grad_norm
+            return tp_clip_grad_norm(model, gradient_clip, tp_group)
+        return torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+    if sharded:
+        return torch.nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None])
+    return _compute_grad_norm(model.parameters())
 
 
 def _compute_grad_norm(params: Any) -> torch.Tensor:

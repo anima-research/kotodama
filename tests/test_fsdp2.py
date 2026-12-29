@@ -615,6 +615,47 @@ def test_hsdp_replicas_stay_identical(tmp_path):
     _spawn(_hsdp_worker, 4, tmp_path)
 
 
+def _grad_norm_worker(rank: int, world: int, init_file: str) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.train import step_grad_norm
+
+    _init(rank, world, init_file)
+    ref = _reference()
+    model = _sharded(ref, init_device_mesh("cpu", (world,)))
+    batch = _batch(0, 0)  # the same batch on every rank: the sharded (rank-mean) gradient equals the plain one
+    ref(batch, labels=batch)["loss"].backward()
+    model(batch, labels=batch)["loss"].backward()
+
+    def local_grads() -> list[torch.Tensor]:
+        return [p.grad.to_local().clone() for p in model.parameters() if p.grad is not None]
+
+    # finite gradients: the norm is the unsharded one, and the gradients are left as they are
+    before = local_grads()
+    norm = _full(step_grad_norm(model, 0.0, sharded=True))
+    want = torch.nn.utils.get_total_norm([p.grad for p in ref.parameters() if p.grad is not None])
+    assert _rel(norm, want) < 1e-6, (norm, want)
+    assert all(torch.equal(a, b) for a, b in zip(before, local_grads()))
+
+    # one inf element on one rank: the norm is inf, and every other gradient keeps its value (none turns NaN)
+    big = max((p for p in model.parameters() if p.grad is not None), key=lambda p: p.grad.to_local().numel())
+    if rank == 0:
+        big.grad.to_local().view(-1)[0] = float("inf")
+    before = local_grads()
+    norm = _full(step_grad_norm(model, 0.0, sharded=True))
+    assert math.isinf(norm.item()), norm
+    after = local_grads()
+    assert all(torch.equal(a, b) for a, b in zip(before, after))
+    assert not any(g.isnan().any() for g in after)
+    dist.destroy_process_group()
+
+
+def test_clip_zero_measures_the_sharded_grad_norm_only(tmp_path):
+    """--gradient_clip 0 under FSDP2: the step's grad norm is measured over the shards and no gradient is rescaled,
+    so one inf gradient element leaves every finite gradient finite."""
+    _spawn(_grad_norm_worker, 2, tmp_path)
+
+
 # ── sharded checkpoints ──────────────────────────────────────────────────────
 
 
@@ -675,6 +716,135 @@ def test_sharded_checkpoint_resumes_bitwise(tmp_path):
     assert not list(ckpt.glob("*.tmp"))
     _spawn(_ckpt_worker, 3, tmp_path / "b", str(ckpt), str(out), "resume-same-world")
     _spawn(_ckpt_worker, 2, tmp_path / "c", str(ckpt), str(out), "resume-other-world")
+
+
+def _resave_worker(rank: int, world: int, init_file: str, ckpt_dir: str) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.checkpoint import ShardedCheckpointManager
+
+    _init(rank, world, init_file)
+    model = _sharded(_reference(), init_device_mesh("cpu", (world,)))
+    muon, adamw = _optimizers(model)
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
+    _train_steps(model, muon, adamw, sched, rank, 0, 3)
+    mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=1)
+    # the same step again with the same state (a final save on a save step) ...
+    mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=1)
+    # ... and with a newer state: the newest save of a step is the one on disk
+    _train_steps(model, muon, adamw, sched, rank, 3, 1)
+    mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=2)
+    newest = full_model_state_dict(model)
+    fresh = _sharded(_reference(), init_device_mesh("cpu", (world,)))
+    fresh_muon, fresh_adamw = _optimizers(fresh)
+    meta = ShardedCheckpointManager(ckpt_dir, rank=rank).load_latest(fresh, fresh_muon, fresh_adamw,
+                                                                     torch.device("cpu"))
+    assert meta["step"] == 2 and meta["tokens_consumed"] == 2
+    loaded = full_model_state_dict(fresh)
+    if rank == 0:
+        for k, v in newest.items():
+            assert torch.equal(loaded[k], v), k
+    dist.destroy_process_group()
+
+
+def test_sharded_checkpoint_saves_a_step_again(tmp_path):
+    """A save of a step already on disk (the final save landing on a save step, a finished run relaunched) replaces
+    it and leaves no temporary directory behind."""
+    ckpt = tmp_path / "ckpt"
+    _spawn(_resave_worker, 2, tmp_path, str(ckpt))
+    assert sorted(d.name for d in ckpt.iterdir()) == ["step_00000002.dcp"]
+
+
+def _adamw_only_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: str, phase: str) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.checkpoint import ShardedCheckpointManager
+    from kotodama.training.muon import MasterAdamW
+    from kotodama.training.train import _NoOpOptimizer
+
+    _init(rank, world, init_file)
+    model = _sharded(_reference(), init_device_mesh("cpu", (world,)))
+    adamw = MasterAdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+    muon = _NoOpOptimizer()  # what --adamw_only passes in Muon's place
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
+    if phase == "save":
+        _train_steps(model, muon, adamw, sched, rank, 0, 3)
+        mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
+        _train_steps(model, muon, adamw, sched, rank, 3, 2)
+        final = full_model_state_dict(model)
+        if rank == 0:
+            torch.save(final, Path(out_dir) / "final.pt")
+    else:
+        assert mgr.load_latest(model, muon, adamw, torch.device("cpu"))["step"] == 2
+        _train_steps(model, muon, adamw, sched, rank, 3, 2)
+        final = full_model_state_dict(model)
+        if rank == 0:
+            for k, v in torch.load(Path(out_dir) / "final.pt").items():
+                assert torch.equal(final[k], v), k
+    dist.destroy_process_group()
+
+
+def test_sharded_checkpoint_adamw_only(tmp_path):
+    """--adamw_only (one MasterAdamW, a stateless stand-in for Muon) saves and resumes bitwise."""
+    ckpt, out = tmp_path / "ckpt", tmp_path / "out"
+    for d in (out, tmp_path / "a", tmp_path / "b"):
+        d.mkdir()
+    _spawn(_adamw_only_worker, 2, tmp_path / "a", str(ckpt), str(out), "save")
+    _spawn(_adamw_only_worker, 2, tmp_path / "b", str(ckpt), str(out), "resume")
+
+
+def _stateless_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: str, phase: str) -> None:
+    import dataclasses
+
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.checkpoint import ShardedCheckpointManager
+
+    _init(rank, world, init_file)
+    torch.manual_seed(0)
+    # the first boundary's pre-attn query stays trainable, and never gets a gradient (so no optimizer state)
+    ref = KotodamaModel(dataclasses.replace(_cfg(), attn_res_freeze_unused=False))
+    model = _sharded(ref, init_device_mesh("cpu", (world,)))
+    muon, adamw = _optimizers(model)
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
+
+    def with_state() -> list[str]:
+        return [n for n, p in model.named_parameters() if p in muon.state or p in adamw.state]
+
+    if phase == "save":
+        _train_steps(model, muon, adamw, sched, rank, 0, 3)
+        stateless = [n for n, p in model.named_parameters() if p.requires_grad and n not in with_state()]
+        assert stateless, "every trainable parameter got optimizer state: the case is not exercised"
+        mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
+        saved = with_state()
+        _train_steps(model, muon, adamw, sched, rank, 3, 3)
+        if rank == 0:
+            torch.save({"with_state": saved, "final": full_model_state_dict(model)}, Path(out_dir) / "run.pt")
+        else:
+            full_model_state_dict(model)
+    else:
+        assert mgr.load_latest(model, muon, adamw, torch.device("cpu"))["step"] == 2
+        want = torch.load(Path(out_dir) / "run.pt")
+        assert with_state() == want["with_state"]
+        _train_steps(model, muon, adamw, sched, rank, 3, 3)
+        final = full_model_state_dict(model)
+        if rank == 0:
+            for k, v in want["final"].items():
+                assert torch.equal(final[k], v), k
+    dist.destroy_process_group()
+
+
+def test_sharded_checkpoint_resumes_parameters_without_optimizer_state(tmp_path):
+    """A trainable parameter that never had a gradient has no optimizer state in the checkpoint; resume leaves it
+    without state too and reproduces the uninterrupted run bitwise."""
+    ckpt, out = tmp_path / "ckpt", tmp_path / "out"
+    for d in (out, tmp_path / "a", tmp_path / "b"):
+        d.mkdir()
+    _spawn(_stateless_worker, 2, tmp_path / "a", str(ckpt), str(out), "save")
+    _spawn(_stateless_worker, 2, tmp_path / "b", str(ckpt), str(out), "resume")
 
 
 def _node_local_worker(rank: int, world: int, init_file: str, base: str, out_dir: str, phase: str) -> None:
@@ -801,6 +971,47 @@ def test_replica0_checkpoints(tmp_path):
     _spawn(_replica0_worker, 4, tmp_path / "b", str(base), str(out), "resume")
 
 
+def _anchor_layout_worker(rank: int, world: int, init_file: str, base: str, layout: str) -> None:
+    import argparse
+    import shutil
+
+    import torch.distributed.checkpoint as dcp
+
+    from kotodama.training.fsdp import build_mesh
+    from kotodama.training.train import sharded_checkpoint_manager
+
+    _init(rank, world, init_file)
+    mesh = build_mesh(world, 2, device_type="cpu")
+    node = mesh["replicate"].get_local_rank()
+    args = argparse.Namespace(fsdp2_node_local_checkpoints=layout == "node-local",
+                              fsdp2_replica0_checkpoints=layout == "replica0")
+    if layout == "replica0" and node != 0:  # replica 1 sees the directory read-only
+        def _refuse(*a, **k):
+            raise AssertionError(f"rank {rank} (replica 1) wrote an anchor")
+        dcp.save, torch.save, shutil.rmtree, Path.rename, Path.mkdir = _refuse, _refuse, _refuse, _refuse, _refuse
+    model = _sharded(_reference(), mesh)
+    muon, adamw = _optimizers(model)
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    _train_steps(model, muon, adamw, sched, rank, 0, 1)
+    run_dir = Path(base) / (f"node{node}" if layout == "node-local" else "shared")
+    anchors = sharded_checkpoint_manager(args, mesh, rank, run_dir / "anchors", keep_last_n=0)
+    anchors.save(step=0, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("layout", ["node-local", "replica0"])
+def test_anchors_follow_the_checkpoint_layout(layout, tmp_path):
+    """HSDP, 2 replicas x 2 ranks: the anchor manager saves in the run's checkpoint layout. Node-local: each node's
+    anchors directory holds a complete checkpoint. Replica 0: only replica 0 writes, and the anchor is complete."""
+    base = tmp_path / "ckpt"
+    _spawn(_anchor_layout_worker, 4, tmp_path, str(base), layout)
+    for run_dir in ([base / "node0", base / "node1"] if layout == "node-local" else [base / "shared"]):
+        found = sorted(d.name for d in (run_dir / "anchors").iterdir())
+        assert found == ["step_00000000.dcp"], (run_dir, found)
+        assert (run_dir / "anchors" / "step_00000000.dcp" / "meta.pt").is_file(), run_dir
+        assert (run_dir / "anchors" / "step_00000000.dcp" / ".metadata").is_file(), run_dir
+
+
 def _monitor_replica_worker(rank: int, world: int, init_file: str) -> None:
     from torch.distributed.device_mesh import init_device_mesh
 
@@ -843,6 +1054,36 @@ def _monitor_replica_worker(rank: int, world: int, init_file: str) -> None:
 
 def test_monitor_replica_matches_the_unsharded_model(tmp_path):
     _spawn(_monitor_replica_worker, 2, tmp_path)
+
+
+def test_monitor_replica_builds_off_the_target_device(monkeypatch):
+    """The replica's init draws from CPU generators (energy routing's U, unit-norm routing queries), which CUDA refuses
+    on a CUDA device. On CPU, torch.randn is made to refuse a generator on another device than the default one, as
+    CUDA does, and the replica is built for 'meta': it must build off that device and then move there."""
+    import dataclasses
+
+    from kotodama.training.fsdp import MonitorReplica
+
+    torch.manual_seed(0)
+    source = KotodamaModel(dataclasses.replace(_cfg(query_norm=True), attn_res_energy_steps=2))
+    randn = torch.randn
+
+    def strict_randn(*args, generator=None, **kwargs):
+        default = torch.get_default_device()
+        if generator is not None and "device" not in kwargs and generator.device.type != default.type:
+            raise RuntimeError(f"Expected a '{default.type}' device type for generator but found "
+                               f"'{generator.device.type}'")
+        return randn(*args, generator=generator, **kwargs)
+
+    monkeypatch.setattr(torch, "randn", strict_randn)
+    on_meta = MonitorReplica(source, torch.device("meta"), dtype=torch.float32)
+    assert all(p.device.type == "meta" for p in on_meta.model.parameters())
+    on_cpu = MonitorReplica(source, torch.device("cpu"), dtype=torch.float32)
+    on_cpu.refresh()
+    for (name, p), q in zip(source.named_parameters(), on_cpu.model.parameters()):
+        assert torch.equal(p.detach(), q.detach()), name
+    for (name, b), (_, c) in zip(source.named_buffers(), on_cpu.model.named_buffers()):
+        assert torch.equal(b, c), name
 
 
 def test_sharded_manager_refuses_unsharded_checkpoints(tmp_path):
