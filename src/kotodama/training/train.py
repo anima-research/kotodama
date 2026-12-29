@@ -1682,12 +1682,7 @@ def train(args: argparse.Namespace) -> None:
         step_loss, step_z_loss = step_losses(step_loss_rank0, _z_loss_accum.item() / current_grad_accum, step,
                                              device, args.checkpoint_dir)
 
-        # TP: sync QK-norm gradients (they see sharded heads, need SUM)
-        if tp_group is not None and dp_size == 1:
-            from kotodama.training.tensor_parallel import sync_tp_replicated_grads
-            sync_tp_replicated_grads(raw_model, tp_group)
-
-        grad_norm = step_grad_norm(model, args.gradient_clip, tp_group=tp_group, sharded=use_fsdp2)
+        grad_norm = finish_step_grads(model, raw_model, tp_group, args.gradient_clip, use_fsdp2)
         if is_dtensor(grad_norm):
             grad_norm = grad_norm.full_tensor()
 
@@ -2220,6 +2215,20 @@ def sharded_checkpoint_manager(args: argparse.Namespace, fsdp_mesh: Any, rank: i
         group=fsdp_mesh["shard"].get_group() if node_local or replica0 else None,
         writer=fsdp_mesh["replicate"].get_local_rank() == 0 if replica0 else True,
     )
+
+
+def finish_step_grads(model: torch.nn.Module, raw_model: torch.nn.Module, tp_group: Any, gradient_clip: float,
+                      use_fsdp2: bool) -> Any:
+    """Finish the step's gradients after the last backward and return their total norm (:func:`step_grad_norm`).
+
+    Under TP (``tp_group`` set) every TP peer first sums the grads of the replicated params that see sharded heads
+    (the QK norms: each peer's grad holds only its local heads' share). The sum runs with or without data
+    parallelism: DDP averages over the data-parallel group only, never over the TP group. Collective under TP and
+    FSDP2."""
+    if tp_group is not None:
+        from kotodama.training.tensor_parallel import sync_tp_replicated_grads
+        sync_tp_replicated_grads(raw_model, tp_group)
+    return step_grad_norm(model, gradient_clip, tp_group=tp_group, sharded=use_fsdp2)
 
 
 def step_grad_norm(model: torch.nn.Module, gradient_clip: float, tp_group: Any = None,

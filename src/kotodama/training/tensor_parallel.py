@@ -304,10 +304,11 @@ def tp_clip_grad_norm(
 
     Sharded params have partial gradient norms on each rank. All-reduce
     the squared norms across the TP group before computing the global
-    norm and clipping.
+    norm and clipping. The norm lives on the grads' device.
     """
-    sharded_sq = torch.tensor(0.0, device="cuda")
-    replicated_sq = torch.tensor(0.0, device="cuda")
+    device = next((p.grad.device for p in model.parameters() if p.grad is not None), torch.device("cpu"))
+    sharded_sq = torch.tensor(0.0, device=device)
+    replicated_sq = torch.tensor(0.0, device=device)
 
     for p in model.parameters():
         if p.grad is None:
