@@ -546,7 +546,8 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # The compiled decode graphs depend on the model code, the runtime and these flags, not on the weights:
         # a stored blob for the same key turns the compiles below into cache hits.
         store_fields = compile_cache.key_fields({
-            "model_size": model_size, "rope_fp32": _rope_fp32_override, "attn_res": _attn_res_override,
+            "model_size": model_size, "rope_fp32": config.rope_fp32, "rope_table_exact": config.rope_table_exact,
+            "attn_res": _attn_res_override,
             "attn_res_boundaries": _attn_res_boundaries_override, "max_seq_len": _max_seq_len, "engine": engine,
             "mode": mode, "prefix_cache": prefix_cache, "multi_rows": list(multi_rows),
             "xbatch_rows": list(xbatch_rows), "xbatch_refill": xbatch_refill,
@@ -555,9 +556,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
             "levers": levers, "seeded_rows": seeded_rows, "steer_npz": steer_npz is not None,
             "compile_mode": compile_mode, "warm_truncated": bool(warm_truncated), "regional": bool(regional),
             "autotune_min_rows": int(autotune_min_rows),
-            # present only when on, so the stores of servers without it keep their keys
-            **({"emulate_casts": True} if emulate_casts else {}),
-            **({"prefill_buckets": sorted(prefill_buckets, reverse=True)} if prefill_buckets else {}),
+            "emulate_casts": emulate_casts, "prefill_buckets": sorted(prefill_buckets, reverse=True),
         })
         store_key = compile_cache.cache_key(store_fields)
         store_hit, store_claim = compile_cache.acquire(compile_store, store_key)

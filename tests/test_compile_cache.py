@@ -34,6 +34,17 @@ def test_the_key_moves_with_the_code_and_the_engine_flags(monkeypatch, tmp_path:
     assert compile_cache.cache_key(_fields(monkeypatch, src)) != with_env
 
 
+def test_cache_distinguishes_the_enabled_rotary_and_decoder_options(monkeypatch, tmp_path: Path):
+    base = compile_cache.cache_key(_fields(monkeypatch, tmp_path, rope_fp32=True))
+
+    def key(**options):
+        return compile_cache.cache_key(_fields(monkeypatch, tmp_path, rope_fp32=True, **options))
+
+    assert key(rope_table_exact=False, emulate_casts=False, prefill_buckets=[]) == base
+    assert len({base, key(rope_table_exact=True), key(emulate_casts=True), key(prefill_buckets=[256, 128]),
+                key(prefill_buckets=[256, 64])}) == 5
+
+
 def test_artifacts_round_trip_and_bad_blobs_compile_cold(monkeypatch, tmp_path: Path) -> None:
     import torch
 

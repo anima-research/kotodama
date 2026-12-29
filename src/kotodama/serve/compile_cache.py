@@ -41,6 +41,8 @@ ENGINE_FLAGS: tuple[str, ...] = (
     "cascade_groups", "cascade_tail_tokens", "levers", "seeded_rows", "steer_npz", "compile_mode", "warm_truncated",
     "regional", "autotune_min_rows",
 )
+# Optional settings are present only when enabled, so defaults preserve the existing keys.
+ENGINE_OPTIONS: tuple[str, ...] = ("rope_table_exact", "emulate_casts", "prefill_buckets")
 # Environment variables that change the kernels a compile emits.
 ENGINE_ENV: tuple[str, ...] = ("KOTODAMA_ATTNRES_EPS_FP64_COMPAT",)
 SOURCE_PACKAGE = Path(__file__).resolve().parents[1] / "model"
@@ -69,7 +71,7 @@ def key_fields(flags: dict[str, Any]) -> dict[str, Any]:
         "triton": triton_version,
         "cuda": torch.version.cuda,
         "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
-        "flags": {k: flags.get(k) for k in ENGINE_FLAGS},
+        "flags": {k: flags.get(k) for k in ENGINE_FLAGS} | {k: flags[k] for k in ENGINE_OPTIONS if flags.get(k)},
         "env": {k: os.environ.get(k) for k in ENGINE_ENV},
     }
 
