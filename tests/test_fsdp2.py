@@ -971,6 +971,47 @@ def test_replica0_checkpoints(tmp_path):
     _spawn(_replica0_worker, 4, tmp_path / "b", str(base), str(out), "resume")
 
 
+def _anchor_layout_worker(rank: int, world: int, init_file: str, base: str, layout: str) -> None:
+    import argparse
+    import shutil
+
+    import torch.distributed.checkpoint as dcp
+
+    from kotodama.training.fsdp import build_mesh
+    from kotodama.training.train import sharded_checkpoint_manager
+
+    _init(rank, world, init_file)
+    mesh = build_mesh(world, 2, device_type="cpu")
+    node = mesh["replicate"].get_local_rank()
+    args = argparse.Namespace(fsdp2_node_local_checkpoints=layout == "node-local",
+                              fsdp2_replica0_checkpoints=layout == "replica0")
+    if layout == "replica0" and node != 0:  # replica 1 sees the directory read-only
+        def _refuse(*a, **k):
+            raise AssertionError(f"rank {rank} (replica 1) wrote an anchor")
+        dcp.save, torch.save, shutil.rmtree, Path.rename, Path.mkdir = _refuse, _refuse, _refuse, _refuse, _refuse
+    model = _sharded(_reference(), mesh)
+    muon, adamw = _optimizers(model)
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    _train_steps(model, muon, adamw, sched, rank, 0, 1)
+    run_dir = Path(base) / (f"node{node}" if layout == "node-local" else "shared")
+    anchors = sharded_checkpoint_manager(args, mesh, rank, run_dir / "anchors", keep_last_n=0)
+    anchors.save(step=0, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("layout", ["node-local", "replica0"])
+def test_anchors_follow_the_checkpoint_layout(layout, tmp_path):
+    """HSDP, 2 replicas x 2 ranks: the anchor manager saves in the run's checkpoint layout. Node-local: each node's
+    anchors directory holds a complete checkpoint. Replica 0: only replica 0 writes, and the anchor is complete."""
+    base = tmp_path / "ckpt"
+    _spawn(_anchor_layout_worker, 4, tmp_path, str(base), layout)
+    for run_dir in ([base / "node0", base / "node1"] if layout == "node-local" else [base / "shared"]):
+        found = sorted(d.name for d in (run_dir / "anchors").iterdir())
+        assert found == ["step_00000000.dcp"], (run_dir, found)
+        assert (run_dir / "anchors" / "step_00000000.dcp" / "meta.pt").is_file(), run_dir
+        assert (run_dir / "anchors" / "step_00000000.dcp" / ".metadata").is_file(), run_dir
+
+
 def _monitor_replica_worker(rank: int, world: int, init_file: str) -> None:
     from torch.distributed.device_mesh import init_device_mesh
 

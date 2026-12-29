@@ -1205,13 +1205,7 @@ def train(args: argparse.Namespace) -> None:
             logger.warning("--async_checkpoint: FSDP2 saves are synchronous sharded (DCP) checkpoints")
         _node_local = getattr(args, "fsdp2_node_local_checkpoints", False)
         _replica0 = getattr(args, "fsdp2_replica0_checkpoints", False) and fsdp_mesh.ndim == 2
-        ckpt_mgr = ShardedCheckpointManager(
-            checkpoint_dir=args.checkpoint_dir,
-            rank=rank,
-            keep_last_n=args.keep_checkpoints,
-            group=fsdp_mesh["shard"].get_group() if (_node_local or _replica0) and fsdp_mesh.ndim == 2 else None,
-            writer=fsdp_mesh["replicate"].get_local_rank() == 0 if _replica0 else True,
-        )
+        ckpt_mgr = sharded_checkpoint_manager(args, fsdp_mesh, rank, args.checkpoint_dir, args.keep_checkpoints)
         if _node_local and is_main:
             logger.info("Sharded checkpoints are node-local: each node saves a complete copy into %s on its own disk",
                         args.checkpoint_dir)
@@ -1263,8 +1257,9 @@ def train(args: argparse.Namespace) -> None:
         anchor_saves = TokenThresholds(
             [parse_token_count(t) for t in args.anchor_tokens.split(",") if t.strip()])
         anchor_saves.skip_through(tokens_consumed)
-        anchor_mgr = (ShardedCheckpointManager if use_fsdp2 else CheckpointManager)(
-            checkpoint_dir=Path(args.checkpoint_dir) / "anchors", rank=rank, keep_last_n=0)
+        anchor_dir = Path(args.checkpoint_dir) / "anchors"
+        anchor_mgr = (sharded_checkpoint_manager(args, fsdp_mesh, rank, anchor_dir, keep_last_n=0) if use_fsdp2
+                      else CheckpointManager(checkpoint_dir=anchor_dir, rank=rank, keep_last_n=0))
 
     # -- SIGTERM handler -------------------------------------------------------
     sigterm = SIGTERMHandler()
@@ -2203,6 +2198,24 @@ class _NoOpOptimizer:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         pass
+
+
+def sharded_checkpoint_manager(args: argparse.Namespace, fsdp_mesh: Any, rank: int, checkpoint_dir: str | Path,
+                               keep_last_n: int) -> ShardedCheckpointManager:
+    """The FSDP2 checkpoint manager for ``checkpoint_dir`` in the run's layout: world-wide by default, over each
+    replica's shard group with ``--fsdp2_node_local_checkpoints``, and over replica 0's shard group with replica 0 the
+    only writer with ``--fsdp2_replica0_checkpoints`` (both layouts need an HSDP, 2-D mesh). The run's checkpoints and
+    its anchors are built here alike."""
+    hsdp = fsdp_mesh is not None and fsdp_mesh.ndim == 2
+    node_local = getattr(args, "fsdp2_node_local_checkpoints", False) and hsdp
+    replica0 = getattr(args, "fsdp2_replica0_checkpoints", False) and hsdp
+    return ShardedCheckpointManager(
+        checkpoint_dir=checkpoint_dir,
+        rank=rank,
+        keep_last_n=keep_last_n,
+        group=fsdp_mesh["shard"].get_group() if node_local or replica0 else None,
+        writer=fsdp_mesh["replicate"].get_local_rank() == 0 if replica0 else True,
+    )
 
 
 def step_grad_norm(model: torch.nn.Module, gradient_clip: float, tp_group: Any = None,
