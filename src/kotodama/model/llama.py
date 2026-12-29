@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils import parametrize
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,47 @@ class UnitRoutingQuery(nn.Module):
     def forward(self, q: torch.Tensor) -> torch.Tensor:
         norm = q.float().norm().clamp_min(1e-12)
         return (self.gain * self.temperature.float() * q.float() / norm).to(q.dtype)
+
+
+_SHARED_PARAMETRIZED_CLASSES: dict[tuple[type, tuple[str, ...]], type] = {}
+
+
+def _parametrized_property(name: str) -> property:
+    """torch.nn.utils.parametrize's property for ``name``, read from ``self`` rather than from one module, so any
+    instance of a shared class can carry it (parametrize.cached() keys on the instance, as torch's own does)."""
+
+    def get(self: nn.Module) -> torch.Tensor:
+        plist = self.parametrizations[name]
+        if parametrize._cache_enabled:
+            key = (id(self), name)
+            tensor = parametrize._cache.get(key)
+            if tensor is None:
+                tensor = parametrize._cache[key] = plist()
+            return tensor
+        return plist()
+
+    def set_original(self: nn.Module, value: torch.Tensor) -> None:
+        self.parametrizations[name].right_inverse(value)
+
+    return property(get, set_original)
+
+
+def _shared_parametrized_class(module: nn.Module) -> type:
+    """One parametrized class per (original class, parametrized names), in place of the class per module that
+    torch.nn.utils.parametrize.register_parametrization builds. Dynamo guards a module's class, so a class per layer
+    makes regional compile trace every layer separately (and stop at its recompile limit). The state_dict, the
+    ``parametrizations`` modules and type_before_parametrizations are unchanged. remove_parametrizations on one
+    module would delete the shared property from every module of its class; the model never removes one."""
+    own = type(module)
+    base = parametrize.type_before_parametrizations(module)
+    names = tuple(module.parametrizations.keys())
+    key = (base, names)
+    if key not in _SHARED_PARAMETRIZED_CLASSES:
+        # torch's __getstate__ (refuses pickling) and __deepcopy__ read nothing module-specific: reuse them
+        dct: dict[str, Any] = {k: v for k, v in vars(own).items() if k in ("__getstate__", "__deepcopy__")}
+        dct.update({n: _parametrized_property(n) for n in names})
+        _SHARED_PARAMETRIZED_CLASSES[key] = type(own.__name__, (base,), dct)
+    return _SHARED_PARAMETRIZED_CLASSES[key]
 LIGER_RMSNORM_TUNED_SCOPES = ("all", "qk")
 
 
@@ -308,6 +350,11 @@ class KotodamaModelConfig:
         if self.liger_rmsnorm_tuned_scope not in LIGER_RMSNORM_TUNED_SCOPES:
             raise ValueError(f"liger_rmsnorm_tuned_scope={self.liger_rmsnorm_tuned_scope!r}; "
                              f"expected one of {LIGER_RMSNORM_TUNED_SCOPES}")
+        if self.attn_res and self.attn_res_boundaries is not None and \
+                (not self.attn_res_boundaries or min(self.attn_res_boundaries) != 0):
+            raise ValueError(f"attn_res_boundaries={self.attn_res_boundaries} must start at layer 0: the training "
+                             f"forward runs the blocks from the first boundary on, so it would skip the layers before "
+                             f"it while the KV-cached forward runs them")
         if self.attn_res_gain not in ATTN_RES_GAIN_MODES:
             raise ValueError(f"attn_res_gain={self.attn_res_gain!r}; expected one of {ATTN_RES_GAIN_MODES}")
         if self.attn_res_query_norm and self.attn_res_gain == "learned":
@@ -679,6 +726,17 @@ class GQAttention(nn.Module):
             self.q_norm = NormClass(self.head_dim, eps=config.norm_eps)
             self.k_norm = NormClass(self.head_dim, eps=config.norm_eps)
 
+    def varlen_kernel(self, is_cuda: bool) -> Optional[str]:
+        """The kernel that runs a packed (cu_seqlens) call with no KV cache and no flex BlockMask: "fa4", "fa2", or
+        None, in which case the call runs SDPA under the block-causal mask that KotodamaModel.forward builds."""
+        if not is_cuda:
+            return None
+        if self._attn_impl == "fa4" and _fa4_varlen_op is not None:
+            return "fa4"
+        if _FA2_VARLEN_AVAILABLE and self._attn_impl in ("fa2", "auto", "flex"):
+            return "fa2"
+        return None
+
     def _forward_fa2(
         self,
         x: torch.Tensor,
@@ -820,6 +878,11 @@ class GQAttention(nn.Module):
         if past_kv is not None:
             k = torch.cat([past_kv[0], k], dim=2)
             v = torch.cat([past_kv[1], v], dim=2)
+            if mask is None and seq_len > 1:
+                # several new tokens after a cache: causal among themselves, each seeing the whole cache (SDPA's
+                # is_causal aligns the triangle top-left, so it cannot express the offset)
+                total = k.shape[2]
+                mask = torch.ones(seq_len, total, dtype=torch.bool, device=q.device).tril_(diagonal=total - seq_len)
 
         new_kv = (k, v)
 
@@ -982,16 +1045,17 @@ class GQAttention(nn.Module):
 
         # Priority: KV cache > flex (BlockMask doc masking) > varlen (doc
         # masking) > FA4/FA2 full-causal > SDPA
+        varlen = self.varlen_kernel(x.is_cuda) if cu_seqlens is not None else None
         if past_kv is not None or use_cache:
             out, new_kv = self._forward_sdpa(x, rope_cos, rope_sin, mask, past_kv, position_ids)
         elif block_mask is not None and self._attn_impl == "flex" and x.is_cuda:
             out = self._forward_flex(x, rope_cos, rope_sin, block_mask, position_ids)
-        elif cu_seqlens is not None and self._attn_impl == "fa4" and _fa4_varlen_op is not None and x.is_cuda:
+        elif varlen == "fa4":
             out = self._forward_fa4_varlen(x, rope_cos, rope_sin, cu_seqlens, max_seqlen, position_ids)
-        elif cu_seqlens is not None and _FA2_VARLEN_AVAILABLE and self._attn_impl in ("fa2", "auto", "flex") and x.is_cuda:
+        elif varlen == "fa2":
             out = self._forward_fa2_varlen(x, rope_cos, rope_sin, cu_seqlens, max_seqlen, position_ids)
         elif cu_seqlens is not None:
-            # SDPA fallback with block-causal mask built from cu_seqlens
+            # SDPA under the block-causal mask that KotodamaModel.forward builds from cu_seqlens
             out = self._forward_sdpa(x, rope_cos, rope_sin, mask, position_ids=position_ids)
             out = out[0]
         elif self._attn_impl == "fa4" and mask is None and position_ids is None:
@@ -2177,14 +2241,16 @@ class KotodamaModel(nn.Module):
             lin.strand_active = strand is not None and not self.strand_delta_off
         new_kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
 
-        # SDPA fallback: build block-causal mask when cu_seqlens is provided but
-        # FA2 varlen is not available (e.g. CPU testing, SDPA-only builds)
-        if cu_seqlens is not None and not _FA2_VARLEN_AVAILABLE:
+        # Packed documents on SDPA: a layer with no varlen kernel (attn_impl "sdpa", any layer on CPU, or no FA2
+        # importable) keeps each document to itself through a block-causal mask built from cu_seqlens. Without FA2
+        # every layer reads the mask; otherwise the varlen layers keep cu_seqlens and ignore the mask.
+        if cu_seqlens is not None and (not _FA2_VARLEN_AVAILABLE or self._sdpa_reads_packed(input_ids.is_cuda)):
             from kotodama.data.dataset import build_block_causal_mask
             bsz, seq_len = input_ids.shape
             mask = build_block_causal_mask(cu_seqlens, bsz, seq_len, input_ids.device)
-            cu_seqlens = None  # layers will use the mask instead
-            max_seqlen = None
+            if not _FA2_VARLEN_AVAILABLE:
+                cu_seqlens = None  # layers will use the mask instead
+                max_seqlen = None
 
         if self.block_hooks and (use_cache or not self.config.attn_res):
             raise NotImplementedError("block_hooks run on the uncached AttnRes forward only")
@@ -2297,8 +2363,11 @@ class KotodamaModel(nn.Module):
                     )
 
                     if self.config.z_loss_weight > 0:
-                        log_z = torch.logsumexp(shift_logits, dim=-1)
-                        z_loss = self.config.z_loss_weight * (log_z ** 2).mean()
+                        # fp32, over the positions cross_entropy scores (label != -100), as Liger's CE takes it
+                        log_z = torch.logsumexp(shift_logits.float(), dim=-1)
+                        scored = shift_labels != -100
+                        z_sq = torch.where(scored, log_z, 0.0).square().sum()
+                        z_loss = self.config.z_loss_weight * z_sq / scored.sum().clamp_min(1)
                         loss = loss + z_loss
                         output["z_loss"] = z_loss
 
@@ -2309,6 +2378,12 @@ class KotodamaModel(nn.Module):
             output["logits"] = logits
 
         return output
+
+    def _sdpa_reads_packed(self, is_cuda: bool) -> bool:
+        """Whether some standard attention runs a packed (cu_seqlens) batch on SDPA, which needs the block-causal
+        mask, rather than on a varlen kernel. External attention modules handle cu_seqlens themselves."""
+        return any(isinstance(layer.attn, GQAttention) and layer.attn.varlen_kernel(is_cuda) is None
+                   for layer in self.layers)
 
     def _attn_res_query_norm_pairs(self) -> list[tuple[nn.Parameter, nn.Module]]:
         """Every AttnRes routing site's (query, res_norm): two per layer plus the final aggregation."""
@@ -2332,9 +2407,8 @@ class KotodamaModel(nn.Module):
     def _parametrize_routing_queries(self) -> None:
         """Register UnitRoutingQuery on every routing query. Directions are drawn from a generator seeded off
         torch.initial_seed(), so the global RNG (and with it every other weight's init) is the same as without the
-        option. A frozen query (the first boundary's pre-attn site) keeps its temperature frozen too."""
-        from torch.nn.utils import parametrize
-
+        option. A frozen query (the first boundary's pre-attn site) keeps its temperature frozen too. Every layer
+        then shares one parametrized class (_shared_parametrized_class)."""
         gen = torch.Generator().manual_seed(torch.initial_seed() + 0x5EED)
         for module, attr in self._routing_sites():
             q = getattr(module, attr)
@@ -2345,6 +2419,8 @@ class KotodamaModel(nn.Module):
             parametrize.register_parametrization(module, attr, UnitRoutingQuery(self.config.attn_res_query_temp_gain))
             if frozen:
                 module.parametrizations[attr][0].temperature.requires_grad_(False)
+        for module in {id(m): m for m, _ in self._routing_sites()}.values():
+            module.__class__ = _shared_parametrized_class(module)
 
     def routing_temperatures(self) -> list[nn.Parameter]:
         """The UnitRoutingQuery temperatures (empty unless attn_res_query_norm)."""
@@ -2416,13 +2492,14 @@ class KotodamaModel(nn.Module):
 
     def reinit_embeddings(self, new_vocab_size: Optional[int] = None) -> None:
         """Reinitialize embedding layer. Used when switching from NCA to language vocab."""
-        device = self.embed_tokens.weight.device
+        device, dtype = self.embed_tokens.weight.device, self.embed_tokens.weight.dtype
         if new_vocab_size is not None and new_vocab_size != self.config.vocab_size:
             self.config.vocab_size = new_vocab_size
-            self.embed_tokens = nn.Embedding(new_vocab_size, self.config.hidden_size, device=device)
+            self.embed_tokens = nn.Embedding(new_vocab_size, self.config.hidden_size, device=device, dtype=dtype)
             if self.lm_head is not None:
                 self.lm_head = nn.Linear(
-                    self.config.hidden_size, new_vocab_size, bias=False, device=device
+                    self.config.hidden_size, new_vocab_size, bias=False, device=device,
+                    dtype=self.lm_head.weight.dtype,
                 )
         nn.init.normal_(self.embed_tokens.weight, mean=0.0, std=0.02)
         if self.lm_head is not None:
