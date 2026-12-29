@@ -22,7 +22,7 @@ import torch
 import yaml
 
 from kotodama import ckpt, presets
-from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+from kotodama.model.llama import KotodamaModel, KotodamaModelConfig, use_reference_sdp_backends
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +172,8 @@ def load_model(
     import dataclasses
     valid_fields = {f.name for f in dataclasses.fields(KotodamaModelConfig)}
     cfg = {k: v for k, v in cfg.items() if k in valid_fields}
+    if str(device).startswith("cuda"):
+        use_reference_sdp_backends()  # the server's SDPA backends, so eval tools and the server score alike
     model = KotodamaModel(KotodamaModelConfig(**cfg), init_weights=False)  # the checkpoint supplies the weights
     missing, unexpected = model.load_state_dict(cleaned, strict=False)
 

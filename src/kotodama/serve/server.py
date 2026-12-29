@@ -77,7 +77,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from transformers import AutoTokenizer
 
 from kotodama import ckpt, presets
-from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+from kotodama.model.llama import KotodamaModel, KotodamaModelConfig, use_reference_sdp_backends
 
 # Fast decode engine (static cache + compiled/CUDA-graphed step). Optional.
 try:
@@ -532,7 +532,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
 
     if _device.type == "cuda" and not use_engine:
         # Reference path only: the engine's masked SDPA relies on cuDNN flash.
-        torch.backends.cuda.enable_cudnn_sdp(False)
+        use_reference_sdp_backends()
         logger.info("cuDNN SDP disabled (using flash/math backend)")
 
     _levers = int(levers) if use_engine else 0
@@ -693,7 +693,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # decode graph keeps its baked cuDNN flash kernels, while the eager
         # FALLBACK path (non-engine requests) avoids cuDNN's ~300ms per-shape
         # plan-selection stalls by dispatching to pytorch flash instead.
-        torch.backends.cuda.enable_cudnn_sdp(False)
+        use_reference_sdp_backends()
         _prefix_cache = prefix_cache or prefix_pool_tokens > 0  # the pool extends through prefill_cached
         if _prefix_cache:
             logger.info("Prefix caching ENABLED (engine extend-from-pos prefill)")

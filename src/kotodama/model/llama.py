@@ -463,6 +463,14 @@ class RMSNorm(nn.Module):
         return x * norm * self.weight
 
 
+def use_reference_sdp_backends() -> None:
+    """The SDPA backends every inference path of this repo runs with: cuDNN's off (the server's choice: its per-shape
+    plan selection stalls the eager path), so PyTorch dispatches to its flash / memory-efficient / math kernels. One
+    process-wide setting, called by the server and by ``eval.model_loader`` so the two score identically (with cuDNN
+    on, about 1% of multiple-choice picks flip)."""
+    torch.backends.cuda.enable_cudnn_sdp(False)
+
+
 def precompute_rope_frequencies(
     head_dim: int,
     max_seq_len: int,
