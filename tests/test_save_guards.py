@@ -13,6 +13,7 @@ import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import CheckpointManager, require_finite_params, save_weights_only
 from kotodama.training.muon import HybridScheduler, build_hybrid_optimizer
+from rank_spawn import spawn_ranks  # noqa: E402
 
 
 def _model() -> torch.nn.Module:
@@ -58,7 +59,7 @@ def _loss_worker(rank: int, world: int, init_file: str) -> None:
 
 
 def test_non_finite_loss_on_one_rank_stops_every_rank(tmp_path):
-    mp.spawn(_loss_worker, args=(3, str(tmp_path / "pg-init")), nprocs=3, join=True)
+    spawn_ranks(_loss_worker, args=(3, str(tmp_path / "pg-init")), nprocs=3)
 
 
 def _stop_worker(rank: int, world: int, init_file: str) -> None:
@@ -76,7 +77,7 @@ def test_stop_request_on_one_rank_stops_every_rank(tmp_path):
 
     assert any_rank_stopping(True, torch.device("cpu")) is True  # single process: its own flag
     assert any_rank_stopping(False, torch.device("cpu")) is False
-    mp.spawn(_stop_worker, args=(3, str(tmp_path / "pg-init")), nprocs=3, join=True)
+    spawn_ranks(_stop_worker, args=(3, str(tmp_path / "pg-init")), nprocs=3)
 
 
 def test_requested_stop_writes_its_marker_after_the_save(tmp_path):
@@ -105,4 +106,4 @@ def test_step_loss_is_the_mean_over_every_rank(tmp_path):
     from kotodama.training.train import step_losses
 
     assert step_losses(2.5, 0.1, step=1, device=torch.device("cpu"), checkpoint_dir="c") == (2.5, 0.1)
-    mp.spawn(_mean_worker, args=(3, str(tmp_path / "pg-init")), nprocs=3, join=True)
+    spawn_ranks(_mean_worker, args=(3, str(tmp_path / "pg-init")), nprocs=3)

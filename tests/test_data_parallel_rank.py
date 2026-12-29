@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 
 from kotodama.data.dataset import MixedTokenDataset, TokenizedDataset
 from kotodama.training.train import check_rank_batches_distinct, data_parallel_rank
+from rank_spawn import spawn_ranks  # noqa: E402
 
 
 def test_without_tp_each_rank_is_its_own_partition():
@@ -83,4 +84,4 @@ def _continue(rank: int, directory: Path, init_method: str) -> None:
 def test_two_ranks_share_a_mixed_cursor_but_never_a_partition(tmp_path, gloo_init_method):
     np.arange(16 * 8, dtype=np.uint16).tofile(tmp_path / "primary.bin")
     np.arange(1000, 1000 + 8 * 8, dtype=np.uint16).tofile(tmp_path / "secondary.bin")
-    mp.spawn(_continue, args=(tmp_path, gloo_init_method), nprocs=2, join=True)
+    spawn_ranks(_continue, args=(tmp_path, gloo_init_method), nprocs=2)

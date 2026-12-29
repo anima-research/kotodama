@@ -29,6 +29,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.training import tensor_parallel as tpm
+from rank_spawn import spawn_ranks  # noqa: E402
 
 VOCAB, SEQ, BATCH = 256, 32, 2
 
@@ -61,7 +62,7 @@ def _init(rank: int, world: int, init_file: str) -> None:
 
 
 def _spawn(fn, world: int, tmp_path: Path, *args) -> None:
-    mp.spawn(fn, args=(world, str(tmp_path / "pg-init"), *args), nprocs=world, join=True)
+    spawn_ranks(fn, args=(world, str(tmp_path / "pg-init"), *args), nprocs=world)
 
 
 def _shard_slice(full: torch.Tensor, p: torch.nn.Parameter) -> torch.Tensor:

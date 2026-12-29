@@ -14,6 +14,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import AsyncCheckpointManager, CheckpointManager
+from rank_spawn import spawn_ranks  # noqa: E402
 
 WORLD = 2
 
@@ -63,8 +64,8 @@ def _worker(rank: int, ckpt_dir: str, shm_dir: str, gloo_init_method: str, out_d
 def test_multirank_resume_from_zst(tmp_path, manager, gloo_init_method):
     ckpt_dir = tmp_path / "ckpt"; ckpt_dir.mkdir()
     ref = _write_compressed_ckpt(ckpt_dir)
-    mp.spawn(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), gloo_init_method, str(tmp_path), manager),
-             nprocs=WORLD, join=True)
+    spawn_ranks(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), gloo_init_method, str(tmp_path), manager),
+             nprocs=WORLD)
     for r in range(WORLD):
         got = torch.load(tmp_path / f"rank{r}.pt")
         assert all(torch.equal(got[k], ref.state_dict()[k]) for k in got)
@@ -112,8 +113,8 @@ def test_weights_load_from_zst_waits_for_every_rank_before_removing_the_temp(tmp
     sibling = ckpt_dir / "step_00000599.pt"  # an uncompressed file of the same name is neither overwritten nor removed
     torch.save({"model": {}}, sibling)
     sibling_bytes = sibling.read_bytes()
-    mp.spawn(_slow_rank_worker, args=(str(ckpt_dir / "step_00000599.pt.zst"), gloo_init_method, str(tmp_path)),
-             nprocs=WORLD, join=True)
+    spawn_ranks(_slow_rank_worker, args=(str(ckpt_dir / "step_00000599.pt.zst"), gloo_init_method, str(tmp_path)),
+             nprocs=WORLD)
     for r in range(WORLD):
         got = torch.load(tmp_path / f"slow{r}.pt")
         assert all(torch.equal(got[k], ref.state_dict()[k]) for k in ref.state_dict())

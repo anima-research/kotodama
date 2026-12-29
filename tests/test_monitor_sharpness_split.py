@@ -13,6 +13,7 @@ from torch import nn
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.monitoring.geometric import GeometricMonitor, MonitorConfig
 from kotodama.training import train
+from rank_spawn import spawn_ranks  # noqa: E402
 
 
 class _Quadratic(nn.Module):
@@ -157,4 +158,4 @@ def _sharded_worker(rank, store):
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
 def test_sharded_split_includes_ranks_without_rows(tmp_path):
-    mp.spawn(_sharded_worker, args=((tmp_path / "store").as_uri(),), nprocs=2)
+    spawn_ranks(_sharded_worker, args=((tmp_path / "store").as_uri(),), nprocs=2)

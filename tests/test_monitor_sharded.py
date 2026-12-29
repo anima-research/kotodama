@@ -19,6 +19,7 @@ import torch.multiprocessing as mp
 
 from kotodama.monitoring import geometric
 from kotodama.monitoring.geometric import GeometricMonitor, MonitorConfig
+from rank_spawn import spawn_ranks  # noqa: E402
 
 WORLD = 2
 
@@ -127,7 +128,7 @@ def test_sharded_probe_reductions_match_unsharded():
         init_file = os.path.join(tmp, "init")
         manager = mp.Manager()
         out = manager.dict()
-        mp.spawn(_worker, args=(init_file, out), nprocs=WORLD, join=True)
+        spawn_ranks(_worker, args=(init_file, out), nprocs=WORLD)
         assert dict(out) == {0: "ok", 1: "ok"}
 
 

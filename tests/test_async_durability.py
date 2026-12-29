@@ -19,6 +19,7 @@ import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import AsyncCheckpointManager, CheckpointManager
 from kotodama.training.muon import HybridScheduler
+from rank_spawn import spawn_ranks  # noqa: E402
 
 
 def _manager(root: Path, keep: int = 1, rank: int = 0) -> AsyncCheckpointManager:
@@ -178,7 +179,7 @@ def _disk_failure_worker(rank: int, root: Path) -> None:
 
 
 def test_both_ranks_learn_of_background_failure(tmp_path):
-    mp.spawn(_disk_failure_worker, args=(tmp_path,), nprocs=2, join=True)
+    spawn_ranks(_disk_failure_worker, args=(tmp_path,), nprocs=2)
 
 
 @pytest.fixture()

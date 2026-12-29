@@ -10,6 +10,7 @@ import torch.multiprocessing as mp
 
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.training import train
+from rank_spawn import spawn_ranks  # noqa: E402
 
 WORLD = 2
 N_BATCHES = 3
@@ -40,7 +41,7 @@ def _worker(rank: int, gloo_init_method: str, out_dir: str) -> None:
 
 
 def test_every_rank_reports_the_global_eval_loss(tmp_path, gloo_init_method):
-    mp.spawn(_worker, args=(gloo_init_method, str(tmp_path)), nprocs=WORLD, join=True)
+    spawn_ranks(_worker, args=(gloo_init_method, str(tmp_path)), nprocs=WORLD)
     model = _model()
     with torch.no_grad():
         per_rank = [[float(model(b, labels=b)["loss"]) for b in _batches(r)] for r in range(WORLD)]

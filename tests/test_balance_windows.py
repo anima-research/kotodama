@@ -13,6 +13,7 @@ import torch.multiprocessing as mp
 from kotodama.data.dataset import PackedSample, collate_packed, compute_doc_boundaries
 from kotodama.training.balance import (assign_equal_count_lpt, plan_step, rebalance_step, step_wait_ratio,
                                         window_attention_cost)
+from rank_spawn import spawn_ranks  # noqa: E402
 
 SEQ = 32
 
@@ -108,7 +109,7 @@ def _rebalance_worker(rank: int, world: int, init_file: str, out_dir: str) -> No
 
 def test_rebalanced_step_holds_exactly_the_pooled_windows(tmp_path):
     world = 3
-    mp.spawn(_rebalance_worker, args=(world, str(tmp_path / "pg"), str(tmp_path)), nprocs=world, join=True)
+    spawn_ranks(_rebalance_worker, args=(world, str(tmp_path / "pg"), str(tmp_path)), nprocs=world)
     got = sorted(tuple(r.tolist()) for k in range(world) for r in torch.load(tmp_path / f"rank{k}.pt"))
     pooled = sorted(tuple(w.tolist()) for k in range(world) for w in _windows(k, N_MICRO * PER))
     assert got == pooled

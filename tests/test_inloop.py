@@ -19,6 +19,7 @@ from kotodama.serve.logprobs import (LogprobLimitError, plan_batches, score_logp
 from kotodama.training.inloop import (InloopConfig, InloopEvaluator, inloop_schedule,
                                       merge_shards, parse_schedule, parse_suites, shard)
 from kotodama.training.muon import decay_start_step
+from rank_spawn import spawn_ranks  # noqa: E402
 
 try:   # the riders suite comes from the binding benchmark (the bench extra)
     from binding_bench.riders import items as ri
@@ -483,7 +484,7 @@ def test_two_process_gloo_matches_single(tok, tmp_path, gloo_init_method):
                              vocab_size=VOCAB, tokenizer=tok).run(0, _tiny())
     assert single is not None
     out = tmp_path / "ddp"
-    mp.spawn(_worker, args=(2, gloo_init_method, str(out)), nprocs=2, join=True)
+    spawn_ranks(_worker, args=(2, gloo_init_method, str(out)), nprocs=2)
     got = json.loads((out / "metrics.json").read_text())
     assert got["skipped"] is True
     a, b = _comparable(single), _comparable(got["m"])

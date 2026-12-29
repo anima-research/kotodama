@@ -16,6 +16,7 @@ import torch.multiprocessing as mp
 from kotodama.serve.logprobs import score_logprob_items
 from kotodama.training.inloop import (SETBIND_CONDITION, InloopConfig, InloopEvaluator, parse_suites,
                                       setbind_summary)
+from rank_spawn import spawn_ranks  # noqa: E402
 
 try:   # the setbind suite comes from the binding benchmark (the bench extra)
     from binding_bench.binding import batteries as bt
@@ -254,7 +255,7 @@ def test_setbind_two_process_gloo_matches_single(tok, tmp_path, items_file, gloo
     single = _ev(tmp_path / "single", tok, items_file).run(0, _tiny(5))
     assert single is not None
     out = tmp_path / "ddp"
-    mp.spawn(_worker, args=(2, gloo_init_method, str(out), str(items_file)), nprocs=2, join=True)
+    spawn_ranks(_worker, args=(2, gloo_init_method, str(out), str(items_file)), nprocs=2)
     got = json.loads((out / "metrics.json").read_text())
     for k, v in single.items():
         if k.endswith("time_s"):

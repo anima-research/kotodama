@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 from kotodama.training.checkpoint import ShardedCheckpointManager, capture_rank_rng, restore_rank_rng
 from kotodama.training.muon import HybridScheduler, MasterAdamW
 from kotodama.training.train import _NoOpOptimizer
+from rank_spawn import spawn_ranks  # noqa: E402
 
 CPU = torch.device("cpu")
 
@@ -99,7 +100,7 @@ def _replicas(rank: int, root: Path, init_method: str) -> None:
 
 
 def test_sharded_checkpoint_includes_nonwriting_replica(tmp_path, gloo_init_method):
-    mp.spawn(_replicas, args=(tmp_path, gloo_init_method), nprocs=2, join=True)
+    spawn_ranks(_replicas, args=(tmp_path, gloo_init_method), nprocs=2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an active CUDA generator")

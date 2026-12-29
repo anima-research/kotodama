@@ -35,6 +35,7 @@ from kotodama.training.muon import (
     build_hybrid_optimizer,
     orthogonalize_sharded,
 )
+from rank_spawn import spawn_ranks  # noqa: E402
 
 LR = dict(muon_lr=0.02, adamw_lr=1e-3, muon_fp32_master=True, adamw_no_decay_norms=True,
           muon_ns_coefficients="gram_ns")
@@ -98,7 +99,7 @@ def _init(rank: int, world: int, init_file: str) -> None:
 
 
 def _spawn(fn, world: int, tmp_path: Path, *args) -> None:
-    mp.spawn(fn, args=(world, str(tmp_path / "pg-init"), *args), nprocs=world, join=True)
+    spawn_ranks(fn, args=(world, str(tmp_path / "pg-init"), *args), nprocs=world)
 
 
 # ── pure ─────────────────────────────────────────────────────────────────────

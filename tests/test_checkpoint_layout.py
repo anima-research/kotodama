@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 from kotodama.training.checkpoint import CheckpointManager, ShardedCheckpointManager
 from kotodama.training.muon import HybridScheduler, MasterAdamW
 from kotodama.training.train import _NoOpOptimizer
+from rank_spawn import spawn_ranks  # noqa: E402
 
 
 def _generation_worker(rank: int, root: Path) -> None:
@@ -75,7 +76,7 @@ def _generation_worker(rank: int, root: Path) -> None:
 
 
 def test_disjoint_local_checkpoints_refuse_a_fresh_start(tmp_path):
-    mp.spawn(_generation_worker, args=(tmp_path,), nprocs=2, join=True)
+    spawn_ranks(_generation_worker, args=(tmp_path,), nprocs=2)
 
 
 def test_incomplete_published_directory_is_not_a_fresh_run(tmp_path):
@@ -181,7 +182,7 @@ def _shared_worker(rank: int, root: Path) -> None:
 
 
 def test_shared_checkpoint_publication(tmp_path):
-    mp.spawn(_shared_worker, args=(tmp_path,), nprocs=2, join=True)
+    spawn_ranks(_shared_worker, args=(tmp_path,), nprocs=2)
 
 
 def test_sharded_checkpoint_cannot_hide_newer_plain_step(tmp_path):

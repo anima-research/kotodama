@@ -13,12 +13,13 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from kotodama.training.train import check_rank_batches_distinct, unwrap_ddp
+from rank_spawn import spawn_ranks  # noqa: E402
 
 
 def test_unwrap_ddp_returns_the_inner_module_and_leaves_a_plain_model(tmp_path):
     plain = torch.nn.Linear(4, 4)
     assert unwrap_ddp(plain) is plain
-    mp.spawn(_single_worker, args=(str(tmp_path / "pg-single"),), nprocs=1, join=True)
+    spawn_ranks(_single_worker, args=(str(tmp_path / "pg-single"),), nprocs=1)
 
 
 def _exit_passing_rank() -> None:
@@ -60,4 +61,4 @@ def _probe_then_guard_worker(rank: int, world: int, init_file: str) -> None:
 
 
 def test_a_rank0_probe_through_unwrap_ddp_lets_the_next_collective_complete(tmp_path: Path):
-    mp.spawn(_probe_then_guard_worker, args=(2, str(tmp_path / "pg-probe")), nprocs=2, join=True)
+    spawn_ranks(_probe_then_guard_worker, args=(2, str(tmp_path / "pg-probe")), nprocs=2)
