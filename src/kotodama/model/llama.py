@@ -679,6 +679,17 @@ class GQAttention(nn.Module):
             self.q_norm = NormClass(self.head_dim, eps=config.norm_eps)
             self.k_norm = NormClass(self.head_dim, eps=config.norm_eps)
 
+    def varlen_kernel(self, is_cuda: bool) -> Optional[str]:
+        """The kernel that runs a packed (cu_seqlens) call with no KV cache and no flex BlockMask: "fa4", "fa2", or
+        None, in which case the call runs SDPA under the block-causal mask that KotodamaModel.forward builds."""
+        if not is_cuda:
+            return None
+        if self._attn_impl == "fa4" and _fa4_varlen_op is not None:
+            return "fa4"
+        if _FA2_VARLEN_AVAILABLE and self._attn_impl in ("fa2", "auto", "flex"):
+            return "fa2"
+        return None
+
     def _forward_fa2(
         self,
         x: torch.Tensor,
@@ -982,16 +993,17 @@ class GQAttention(nn.Module):
 
         # Priority: KV cache > flex (BlockMask doc masking) > varlen (doc
         # masking) > FA4/FA2 full-causal > SDPA
+        varlen = self.varlen_kernel(x.is_cuda) if cu_seqlens is not None else None
         if past_kv is not None or use_cache:
             out, new_kv = self._forward_sdpa(x, rope_cos, rope_sin, mask, past_kv, position_ids)
         elif block_mask is not None and self._attn_impl == "flex" and x.is_cuda:
             out = self._forward_flex(x, rope_cos, rope_sin, block_mask, position_ids)
-        elif cu_seqlens is not None and self._attn_impl == "fa4" and _fa4_varlen_op is not None and x.is_cuda:
+        elif varlen == "fa4":
             out = self._forward_fa4_varlen(x, rope_cos, rope_sin, cu_seqlens, max_seqlen, position_ids)
-        elif cu_seqlens is not None and _FA2_VARLEN_AVAILABLE and self._attn_impl in ("fa2", "auto", "flex") and x.is_cuda:
+        elif varlen == "fa2":
             out = self._forward_fa2_varlen(x, rope_cos, rope_sin, cu_seqlens, max_seqlen, position_ids)
         elif cu_seqlens is not None:
-            # SDPA fallback with block-causal mask built from cu_seqlens
+            # SDPA under the block-causal mask that KotodamaModel.forward builds from cu_seqlens
             out = self._forward_sdpa(x, rope_cos, rope_sin, mask, position_ids=position_ids)
             out = out[0]
         elif self._attn_impl == "fa4" and mask is None and position_ids is None:
@@ -2177,14 +2189,16 @@ class KotodamaModel(nn.Module):
             lin.strand_active = strand is not None and not self.strand_delta_off
         new_kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
 
-        # SDPA fallback: build block-causal mask when cu_seqlens is provided but
-        # FA2 varlen is not available (e.g. CPU testing, SDPA-only builds)
-        if cu_seqlens is not None and not _FA2_VARLEN_AVAILABLE:
+        # Packed documents on SDPA: a layer with no varlen kernel (attn_impl "sdpa", any layer on CPU, or no FA2
+        # importable) keeps each document to itself through a block-causal mask built from cu_seqlens. Without FA2
+        # every layer reads the mask; otherwise the varlen layers keep cu_seqlens and ignore the mask.
+        if cu_seqlens is not None and (not _FA2_VARLEN_AVAILABLE or self._sdpa_reads_packed(input_ids.is_cuda)):
             from kotodama.data.dataset import build_block_causal_mask
             bsz, seq_len = input_ids.shape
             mask = build_block_causal_mask(cu_seqlens, bsz, seq_len, input_ids.device)
-            cu_seqlens = None  # layers will use the mask instead
-            max_seqlen = None
+            if not _FA2_VARLEN_AVAILABLE:
+                cu_seqlens = None  # layers will use the mask instead
+                max_seqlen = None
 
         if self.block_hooks and (use_cache or not self.config.attn_res):
             raise NotImplementedError("block_hooks run on the uncached AttnRes forward only")
@@ -2309,6 +2323,12 @@ class KotodamaModel(nn.Module):
             output["logits"] = logits
 
         return output
+
+    def _sdpa_reads_packed(self, is_cuda: bool) -> bool:
+        """Whether some standard attention runs a packed (cu_seqlens) batch on SDPA, which needs the block-causal
+        mask, rather than on a varlen kernel. External attention modules handle cu_seqlens themselves."""
+        return any(isinstance(layer.attn, GQAttention) and layer.attn.varlen_kernel(is_cuda) is None
+                   for layer in self.layers)
 
     def _attn_res_query_norm_pairs(self) -> list[tuple[nn.Parameter, nn.Module]]:
         """Every AttnRes routing site's (query, res_norm): two per layer plus the final aggregation."""
