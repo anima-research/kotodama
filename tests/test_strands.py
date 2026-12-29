@@ -381,6 +381,35 @@ def test_strand_delta_muon_step_moves_master_and_param() -> None:
     assert opt.state[p]["master"].dtype == torch.float32
 
 
+def test_strand_delta_muon_resume_keeps_fp32_state_and_matches_the_uninterrupted_run() -> None:
+    import copy
+
+    from kotodama.training.muon import StrandDeltaMuon
+    torch.manual_seed(0)
+    grads = [torch.randn(K, 4, 32) for _ in range(6)]
+
+    def run(opt, p, gs):
+        for g in gs:
+            p.grad = g.to(p.dtype)
+            opt.step()
+
+    p_ref = torch.nn.Parameter(torch.zeros(K, 4, 32, dtype=torch.bfloat16))
+    ref = StrandDeltaMuon([p_ref], lr=0.01, weight_decay=0.01, joint=True)
+    run(ref, p_ref, grads)
+    p = torch.nn.Parameter(torch.zeros(K, 4, 32, dtype=torch.bfloat16))
+    first = StrandDeltaMuon([p], lr=0.01, weight_decay=0.01, joint=True)
+    run(first, p, grads[:3])
+    saved = copy.deepcopy(first.state_dict())
+    resumed = StrandDeltaMuon([p], lr=0.01, weight_decay=0.01, joint=True)
+    resumed.load_state_dict(saved)
+    st = resumed.state[p]
+    assert st["master"].dtype == torch.float32 and st["momentum_buffer"].dtype == torch.float32
+    assert torch.equal(st["master"], first.state[p]["master"])
+    run(resumed, p, grads[3:])
+    assert torch.equal(resumed.state[p]["master"], ref.state[p_ref]["master"])
+    assert torch.equal(p, p_ref)
+
+
 def test_diff_link_writes_zero_for_identical_strands_and_reads_differences() -> None:
     torch.manual_seed(0)
     m = KotodamaModel(KotodamaModelConfig(**TINY, strand_k=K, strand_link_layers=[1, 3, 5],

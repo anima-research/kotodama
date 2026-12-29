@@ -1037,7 +1037,7 @@ class StrandDeltaMuon(Optimizer):
     raises them to full size within each strand's step.
 
     The scale is Muon's max(1, √(rows / cols)) of one strand's matrix in both modes. Parameters keep an fp32 master and
-    fp32 momentum.
+    fp32 momentum, and ``load_state_dict`` keeps both fp32 (torch's default load casts them to the parameter dtype).
     """
 
     def __init__(self, params: Any, lr: float = 0.02, momentum: float = 0.95, nesterov: bool = True,
@@ -1084,6 +1084,30 @@ class StrandDeltaMuon(Optimizer):
         r = min(u.shape[1], u.shape[2])
         norms = o.flatten(1).norm(dim=1)[:, None, None]
         return torch.where(norms > 1e-12, o * (r ** 0.5 / norms.clamp_min(1e-12)), torch.zeros_like(o))
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Dtype-preserving load: masters and momentum stay fp32, and each parameter is set from its master. A state
+        without a master takes the current parameter, upcast."""
+        groups, saved_groups = self.param_groups, state_dict["param_groups"]
+        if len(groups) != len(saved_groups) or any(
+            len(g["params"]) != len(sg["params"]) for g, sg in zip(groups, saved_groups)
+        ):
+            raise ValueError("loaded StrandDeltaMuon state dict has a different parameter layout")
+        saved_state = state_dict["state"]
+        for group, saved_group in zip(groups, saved_groups):
+            for k, v in saved_group.items():
+                if k != "params":
+                    group[k] = v
+            for p, idx in zip(group["params"], saved_group["params"]):
+                s = saved_state.get(idx, saved_state.get(str(idx)))
+                if not s:
+                    continue
+                master = (s["master"].detach().to(device=p.device, dtype=torch.float32) if "master" in s
+                          else p.detach().clone().float())
+                buf = s["momentum_buffer"].detach().to(device=p.device, dtype=torch.float32)
+                self.state[p] = {"momentum_buffer": buf, "master": master}
+                p.copy_(master.to(p.dtype))
 
     @torch.no_grad()
     def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:
