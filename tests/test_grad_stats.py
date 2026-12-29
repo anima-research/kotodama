@@ -25,6 +25,19 @@ def test_jumps_and_sq_norm() -> None:
     assert float(grad_sq_norm(lin.parameters())) == pytest.approx(ref, rel=1e-6)
 
 
+def test_sq_norm_of_bf16_grads_is_fp32_accurate() -> None:
+    torch.manual_seed(0)
+    params = [torch.nn.Parameter(torch.zeros(512, 512, dtype=torch.bfloat16)) for _ in range(3)]
+    for p in params:
+        p.grad = (torch.randn(512, 512) * 10).bfloat16()
+    exact = sum(float(p.grad.double().pow(2).sum()) for p in params)
+    fp32 = sum(float(torch.linalg.vector_norm(p.grad.float())) ** 2 for p in params)
+    got = grad_sq_norm(params)
+    assert got.dtype == torch.float32
+    assert float(got) == pytest.approx(fp32, rel=1e-6)  # bf16-rounded norms are off by ~4e-4 here
+    assert float(got) == pytest.approx(exact, rel=1e-4)
+
+
 def test_spike_detector() -> None:
     with pytest.raises(ValueError):
         SpikeDetector(1.0)

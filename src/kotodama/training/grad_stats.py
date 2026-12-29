@@ -30,12 +30,13 @@ logger = logging.getLogger(__name__)
 
 
 def grad_sq_norm(params: Iterable[torch.nn.Parameter]) -> torch.Tensor:
-    """Sum of squared gradient entries over ``params`` (fp32, on device, no host sync)."""
+    """Sum of squared gradient entries over ``params`` (fp32, on device, no host sync). Each tensor's norm is
+    accumulated and returned in fp32 whatever the gradient dtype, so bf16 gradients lose no precision to the norm."""
     grads = [p.grad for p in params if p.grad is not None]
     if not grads:
         return torch.zeros(())
-    norms = torch._foreach_norm(grads, 2)
-    return torch.stack([n.float() for n in norms]).square().sum()
+    norms = torch._foreach_norm(grads, 2, dtype=torch.float32)
+    return torch.stack(norms).square().sum()
 
 
 def jumps(sq: list[float]) -> list[float]:
