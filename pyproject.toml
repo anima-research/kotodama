@@ -53,12 +53,14 @@ nca = [
 # Curation: compressed (.jsonl.zst) chunks in kotodama.data.curation; plain .jsonl needs nothing extra
 curation = [
     "zstandard",
+    "xxhash>=3",
 ]
 
 # Tests: the CPU suite runs across all cores (pytest-xdist; `-n 0` runs it serially)
 dev = [
     "pytest",
     "pytest-xdist>=3.5",
+    "triton; sys_platform == 'linux'",  # the training path imports the AttnRes kernels, also on CPU
 ]
 
 # Everything

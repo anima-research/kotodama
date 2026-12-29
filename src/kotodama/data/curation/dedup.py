@@ -93,7 +93,7 @@ def minhash_signature(text: str, n_grams: int = N_GRAMS) -> np.ndarray | None:
     else:
         shingles = [" ".join(words[i:i + n_grams]) for i in range(len(words) - n_grams + 1)]
     h32 = xxhash.xxh32_intdigest
-    h = np.fromiter((h32(s, SEED) for s in shingles), dtype=np.uint64, count=len(shingles))
+    h = np.fromiter((h32(s.encode(), SEED) for s in shingles), dtype=np.uint64, count=len(shingles))
     sig = np.full(NUM_HASHES, MAX_HASH, dtype=np.uint32)
     for start in range(0, len(h), SIG_BLOCK):
         block = h[start:start + SIG_BLOCK, None]
