@@ -8,7 +8,7 @@ import pytest
 # core and the workers fight over them. One thread per worker lets the workers be the parallelism.
 _XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
 if _XDIST_WORKER:
-    for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "LUXIA_SERVE_THREADS"):
         os.environ[_var] = "1"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))

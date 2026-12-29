@@ -17,6 +17,13 @@ from kotodama.serve import profiles  # noqa: E402
 from kotodama.serve.server import build_arg_parser  # noqa: E402
 from kotodama.yaml_config import ConfigError  # noqa: E402
 
+
+@pytest.mark.skipif("PYTEST_XDIST_WORKER" not in os.environ, reason="The one-thread budget applies to xdist workers")
+def test_server_import_respects_the_worker_thread_budget():
+    import torch
+
+    assert torch.get_num_threads() == 1
+
 PROFILES = sorted(profiles.PROFILE_DIR.glob("*.yaml"))
 
 
