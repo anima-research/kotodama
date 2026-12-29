@@ -1,6 +1,6 @@
-"""Multi-rank resume from a compressed (.pt.zst) checkpoint: every rank loads the same
-state, and the decompressed temp file is gone afterwards. (Every rank decompressing
-with zstd -f into one shared path and unlinking it kills rank 1 with FileNotFoundError.)"""
+"""Multi-rank resume from a compressed (.pt.zst) checkpoint, under the async and the sync checkpoint manager: every
+rank loads the same state, and the decompressed temp file is gone afterwards. (Every rank decompressing with zstd -f
+into one shared path and unlinking it kills rank 1 with FileNotFoundError.)"""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from kotodama.training.checkpoint import AsyncCheckpointManager
+from kotodama.training.checkpoint import AsyncCheckpointManager, CheckpointManager
 
 WORLD = 2
 
@@ -38,7 +38,7 @@ def _write_compressed_ckpt(d: Path) -> torch.nn.Module:
     return m
 
 
-def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str) -> None:
+def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str, manager: str) -> None:
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
     try:
@@ -48,7 +48,8 @@ def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str) -> 
         m = _model()
         muon = torch.optim.SGD(m.parameters(), lr=0.1)
         adamw = torch.optim.AdamW(m.parameters(), lr=0.1)
-        mgr = AsyncCheckpointManager(ckpt_dir, rank=rank, keep_last_n=1, shm_dir=shm_dir)
+        mgr = (AsyncCheckpointManager(ckpt_dir, rank=rank, keep_last_n=1, shm_dir=shm_dir) if manager == "async"
+               else CheckpointManager(ckpt_dir, rank=rank, keep_last_n=1))
         state = mgr.load_latest(m, muon, adamw, torch.device("cpu"))
         assert state is not None and state["step"] == 599
         torch.save(m.state_dict(), Path(out_dir) / f"rank{rank}.pt")
@@ -60,11 +61,12 @@ def _worker(rank: int, ckpt_dir: str, shm_dir: str, port: int, out_dir: str) -> 
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")
-def test_multirank_resume_from_zst(tmp_path):
+@pytest.mark.parametrize("manager", ["async", "sync"])
+def test_multirank_resume_from_zst(tmp_path, manager):
     ckpt_dir = tmp_path / "ckpt"; ckpt_dir.mkdir()
     ref = _write_compressed_ckpt(ckpt_dir)
-    port = 29500 + (os.getpid() % 1000)
-    mp.spawn(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), port, str(tmp_path)),
+    port = 29500 + (os.getpid() % 1000) + (7 if manager == "sync" else 0)
+    mp.spawn(_worker, args=(str(ckpt_dir), str(tmp_path / "shm"), port, str(tmp_path), manager),
              nprocs=WORLD, join=True)
     for r in range(WORLD):
         got = torch.load(tmp_path / f"rank{r}.pt")
@@ -72,3 +74,19 @@ def test_multirank_resume_from_zst(tmp_path):
     # only rank 0 decompresses (concurrent zstd -f into one path = torn file / unlink race)
     assert [(tmp_path / f"zstd_calls{r}").read_text() for r in range(WORLD)] == ["1", "0"]
     assert sorted(p.name for p in ckpt_dir.iterdir()) == ["step_00000599.pt.zst"]  # no temp left
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")
+def test_sync_manager_takes_the_newest_step_across_pt_and_zst(tmp_path):
+    ref = _write_compressed_ckpt(tmp_path)  # step 599, compressed
+    m = _model()
+    torch.save({"model": m.state_dict(), "muon_optimizer": torch.optim.SGD(m.parameters(), lr=0.1).state_dict(),
+                "adamw_optimizer": torch.optim.AdamW(m.parameters(), lr=0.1).state_dict(), "step": 500},
+               tmp_path / "step_00000500.pt")
+    got = _model()
+    state = CheckpointManager(tmp_path, keep_last_n=0).load_latest(
+        got, torch.optim.SGD(got.parameters(), lr=0.1), torch.optim.AdamW(got.parameters(), lr=0.1),
+        torch.device("cpu"))
+    assert state is not None and state["step"] == 599
+    assert all(torch.equal(got.state_dict()[k], v) for k, v in ref.state_dict().items())
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["step_00000500.pt", "step_00000599.pt.zst"]
