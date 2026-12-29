@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
+import threading
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":16:8")
 
@@ -216,14 +217,22 @@ def test_the_server_serves_session_turns_and_ops(monkeypatch, model: KotodamaMod
 
     eng = _engine(model)
     runner = _runner(eng)
+    # Compiled decoding belongs to the generation thread. TestClient can retire its event-loop thread
+    # after each request, leaving the first later autograd backward with invalid runtime state.
+    worker = server._generate_executor.submit(threading.current_thread).result()
+    batches: list[threading.Thread] = []
+    run_batch = runner.run_batch
 
-    async def run_inline(fn, *args, **kwargs):
-        return fn(*args, **kwargs)
+    def observe_batch() -> int:
+        batches.append(threading.current_thread())
+        return run_batch()
 
-    sched = XBatchScheduler(runner, asyncio.Lock(), run_inline)
+    monkeypatch.setattr(runner, "run_batch", observe_batch)
+
+    sched = XBatchScheduler(runner, asyncio.Lock(), server._run_generation)
     for k, v in {"_model": model, "_tokenizer": _CharTok(), "_engine": eng, "_multi": {}, "_xbatch": sched,
                  "_device": torch.device("cpu"), "_max_seq_len": MAX_SEQ, "_prefix_cache": False,
-                 "_stop_token_ids": STOPS, "_run_generation": run_inline, "_sign_spool": None,
+                 "_stop_token_ids": STOPS, "_sign_spool": None,
                  "_sign_default_arg": False, "_kv_sessions": kv_sessions.SessionStore(2)}.items():
         monkeypatch.setattr(server, k, v)
     client = TestClient(server.app)
@@ -251,6 +260,7 @@ def test_the_server_serves_session_turns_and_ops(monkeypatch, model: KotodamaMod
     assert client.post("/kv_session/open", json={}).status_code == 409
     assert client.post("/kv_session/close", json={"session": "two"}).status_code == 200
     assert server._kv_sessions.info()["open"] == 1
+    assert batches and all(thread is worker for thread in batches)
 
 
 def test_session_rows_reduce_under_the_session_lane_and_are_never_drained(monkeypatch) -> None:
