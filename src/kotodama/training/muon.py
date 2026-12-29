@@ -374,15 +374,22 @@ class Muon(Optimizer):
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict()
         state["ns_coefficients"] = self._ns_coefficients
+        state["fp32_master"] = self._fp32_master
         return state
 
     @torch.no_grad()
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Load a Muon state dict. The legacy (bf16) path drops any saved ``master``: it never updates one, so a
+        master it carried forward would go stale. The fp32-master path trusts a saved master only when it is fp32 and
+        the state does not come from a legacy run; otherwise it rebuilds the master from the current parameters."""
         state_dict = dict(state_dict)
         ns_coeff = state_dict.pop("ns_coefficients", None)
+        saved_fp32_master = state_dict.pop("fp32_master", None)
         if self._fp32_master:
-            self._load_fp32_state(state_dict)
+            self._load_fp32_state(state_dict, trust_master=saved_fp32_master is not False)
         else:
+            state_dict["state"] = {idx: {k: v for k, v in s.items() if k != "master"}
+                                   for idx, s in state_dict["state"].items()}
             super().load_state_dict(state_dict)
         if ns_coeff is not None:
             if self._ns_coefficients is not None and self._ns_coefficients != ns_coeff:
@@ -393,9 +400,12 @@ class Muon(Optimizer):
                 )
             self._ns_coefficients = ns_coeff
 
-    def _load_fp32_state(self, state_dict: dict[str, Any]) -> None:
+    def _load_fp32_state(self, state_dict: dict[str, Any], trust_master: bool = True) -> None:
         """Dtype-preserving load: torch's default casts float state to the param
-        dtype (bf16), which would silently re-break the master path on resume."""
+        dtype (bf16), which would silently re-break the master path on resume.
+
+        A saved master is used only when ``trust_master`` holds and it is fp32. Any other master (one a legacy run
+        carried forward, so it lags the weights) is replaced by the current parameters, upcast."""
         groups, saved_groups = self.param_groups, state_dict["param_groups"]
         if len(groups) != len(saved_groups) or any(
             len(g["params"]) != len(sg["params"]) for g, sg in zip(groups, saved_groups)
@@ -411,13 +421,16 @@ class Muon(Optimizer):
                 s = saved_state.get(idx, saved_state.get(str(idx)))
                 if not s:
                     continue
+                saved_master = s.get("master")
+                if saved_master is not None and not (trust_master and saved_master.dtype == torch.float32):
+                    saved_master = None
                 if is_dtensor(p):  # sharded fp32 params are their own masters
-                    if "master" in s:
-                        p.copy_(s["master"])
+                    if saved_master is not None:
+                        p.copy_(saved_master)
                     self.state[p] = {"momentum_buffer": s["momentum_buffer"].detach().to(dtype=torch.float32)}
                     continue
-                if "master" in s:
-                    master = s["master"].detach().to(device=p.device, dtype=torch.float32)
+                if saved_master is not None:
+                    master = saved_master.detach().to(device=p.device, dtype=torch.float32)
                 else:
                     legacy = True
                     master = p.detach().clone().to(torch.float32)
@@ -426,7 +439,7 @@ class Muon(Optimizer):
                 p.copy_(master.to(p.dtype))
         if legacy:
             logger.warning(
-                "Muon fp32_master: checkpoint had no fp32 masters (legacy bf16 state) — "
+                "Muon fp32_master: checkpoint had no usable fp32 masters (legacy bf16 state) — "
                 "masters initialized from the current params, momentum upcast."
             )
 
