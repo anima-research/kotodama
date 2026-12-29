@@ -2311,8 +2311,11 @@ class KotodamaModel(nn.Module):
                     )
 
                     if self.config.z_loss_weight > 0:
-                        log_z = torch.logsumexp(shift_logits, dim=-1)
-                        z_loss = self.config.z_loss_weight * (log_z ** 2).mean()
+                        # fp32, over the positions cross_entropy scores (label != -100), as Liger's CE takes it
+                        log_z = torch.logsumexp(shift_logits.float(), dim=-1)
+                        scored = shift_labels != -100
+                        z_sq = torch.where(scored, log_z, 0.0).square().sum()
+                        z_loss = self.config.z_loss_weight * z_sq / scored.sum().clamp_min(1)
                         loss = loss + z_loss
                         output["z_loss"] = z_loss
 

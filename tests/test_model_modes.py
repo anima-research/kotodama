@@ -1,7 +1,9 @@
 """The model's non-default modes on CPU: SDPA attention, the PyTorch loss, KV continuation, config refusals.
 
 Gates: a packed batch (cu_seqlens) on the SDPA path keeps every document to itself, whether or not flash-attn is
-importable, while a CUDA layer with a varlen kernel still gets the packed call and no dense mask."""
+importable, while a CUDA layer with a varlen kernel still gets the packed call and no dense mask. The PyTorch loss
+(use_liger=False) takes its z-loss in fp32 over the positions that cross-entropy scores (labels != -100), so an
+ignored position gets no gradient."""
 
 from __future__ import annotations
 
@@ -70,3 +72,22 @@ def test_varlen_kernel_choice_and_packed_mask(monkeypatch) -> None:
     m.layers[1].attn._attn_impl = "sdpa"   # one SDPA layer is enough for the model to build the mask
     monkeypatch.setattr(L, "_fa4_varlen_op", object())
     assert m._sdpa_reads_packed(is_cuda=True) is True
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_pytorch_z_loss_skips_ignored_labels_in_fp32(dtype: torch.dtype) -> None:
+    m = _model(z_loss_weight=1e-2).to(dtype).train()
+    ids = _ids(2, 12)
+    labels = ids.clone()
+    labels[0, :7] = -100   # e.g. a prompt: positions 0..5 of row 0 predict ignored labels
+    out = m(ids, labels=labels)
+    logits = out["logits"]
+    logits.retain_grad()
+    shift = logits[:, :-1].float()
+    valid = labels[:, 1:] != -100
+    want = 1e-2 * torch.logsumexp(shift, dim=-1)[valid].square().mean()
+    assert out["z_loss"].dtype == torch.float32
+    torch.testing.assert_close(out["z_loss"], want, rtol=1e-6, atol=0)
+    out["loss"].backward()
+    assert torch.count_nonzero(logits.grad[0, :6]) == 0   # ignored positions: no CE and no z-loss gradient
+    assert torch.count_nonzero(logits.grad[0, 6:-1]) > 0
