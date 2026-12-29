@@ -8,11 +8,16 @@ Checked:
   its passes, the shared QK norms included) equal the unsharded model's;
 - TP peers read the same data partition (pure TP and TP x DP), DP replicas read distinct ones, and the rank-data
   guard runs over the DP replicas only: it passes on TP peers' identical batches and raises when two replicas share
-  one.
+  one;
+- a TP checkpoint (sync and async managers, the async one compressed, and the weights-only save) holds the unsharded model and optimizer state:
+  each rank resumes its own shards and optimizer state bitwise, the file loads into the unsharded model with the same
+  logits, and a file that holds one rank's local shards is refused.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 from pathlib import Path
 
 import numpy as np
@@ -179,3 +184,101 @@ def test_tp_peers_share_data_and_the_guard_spans_dp_only(tmp_path, world, tp_siz
     path = tmp_path / "toy.bin"
     np.arange(64 * 16, dtype=np.uint16).tofile(path)
     _spawn(_data_worker, world, tmp_path, tp_size, str(path))
+
+
+# ── checkpoints ─────────────────────────────────────────────────────────────
+
+
+def _tp_trained(cfg: KotodamaModelConfig, tp_group, steps: int):
+    """A TP model and its Muon/AdamW pair after ``steps`` optimizer steps (so the optimizer state is populated)."""
+    from kotodama.training.muon import build_hybrid_optimizer
+    from kotodama.training.train import finish_step_grads
+
+    model = _build(cfg)
+    tpm.apply_tensor_parallelism(model, tp_group)
+    with contextlib.redirect_stdout(io.StringIO()):
+        muon, adamw = build_hybrid_optimizer(model, muon_lr=0.02, adamw_lr=1e-3, muon_fp32_master=True)
+    for step in range(steps):
+        x = _batch(50 + step)
+        model(x, labels=x)["loss"].backward()
+        finish_step_grads(model, model, tp_group, gradient_clip=1.0, use_fsdp2=False)
+        muon.step()
+        adamw.step()
+        muon.zero_grad(set_to_none=True)
+        adamw.zero_grad(set_to_none=True)
+    return model, muon, adamw
+
+
+def _opt_tensors(opt) -> list[torch.Tensor]:
+    return [v for st in opt.state.values() for v in st.values() if torch.is_tensor(v)]
+
+
+def _ckpt_worker(rank: int, world: int, init_file: str, out_dir: str, manager: str) -> None:
+    import types
+
+    from kotodama.training.checkpoint import (
+        AsyncCheckpointManager,
+        CheckpointManager,
+        checkpoint_files,
+        load_checkpoint_file,
+        save_weights_only,
+    )
+
+    _init(rank, world, init_file)
+    try:
+        tp_group, _ = tpm.create_process_groups(world, world)
+        cfg = _cfg(num_layers=3, loop_start=1, loop_len=1, loop_times=2)
+        model, muon, adamw = _tp_trained(cfg, tp_group, steps=2)
+        x = _batch(9)
+        with torch.no_grad():
+            logits = model(x)["logits"]
+        saved = {k: v.clone() for k, v in model.state_dict().items()}
+        saved_opt = [t.clone() for t in _opt_tensors(muon) + _opt_tensors(adamw)]
+
+        d = Path(out_dir) / manager
+        if manager == "async":
+            # compressed: the resume reads the .pt.zst through load_checkpoint_file
+            mgr = AsyncCheckpointManager(d, rank=rank, shm_dir=str(Path(out_dir) / "shm"), compress=True)
+        else:
+            mgr = CheckpointManager(d, rank=rank)
+        sched = types.SimpleNamespace(muon_base_lr=0.02, adamw_base_lr=1e-3, warmup_steps=0, total_steps=2,
+                                      decay_start_step=0, decay_type="linear")
+        mgr.save(1, model, muon, adamw, sched, tokens_consumed=7)
+        save_weights_only(d / "weights", 1, model, tokens_consumed=7, rank=rank)
+        if hasattr(mgr, "shutdown"):
+            mgr.shutdown()
+        dist.barrier()
+
+        fresh, fmuon, fadamw = _tp_trained(cfg, tp_group, steps=0)
+        state = mgr.load_latest(fresh, fmuon, fadamw, torch.device("cpu"))
+        assert state is not None and state["step"] == 1
+        for k, v in fresh.state_dict().items():
+            assert torch.equal(v, saved[k]), (rank, k)
+        got = _opt_tensors(fmuon) + _opt_tensors(fadamw)
+        assert len(got) == len(saved_opt) and all(torch.equal(a, b) for a, b in zip(got, saved_opt)), rank
+        with torch.no_grad():
+            assert torch.equal(fresh(x)["logits"], logits), rank
+
+        (_, ckpt_path), = checkpoint_files(d)
+        assert ckpt_path.name == ("step_00000001.pt.zst" if manager == "async" else "step_00000001.pt"), ckpt_path
+        ckpt = load_checkpoint_file(ckpt_path, "cpu", rank)  # collective for a .pt.zst
+        if rank == 0:
+            full = _build(cfg, seed=1)  # a different init: every weight must come from the file
+            full.load_state_dict(ckpt["model"])
+            weights = torch.load(d / "weights" / "step_00000001.pt", map_location="cpu", weights_only=False)
+            assert all(torch.equal(weights["model"][k], v) for k, v in ckpt["model"].items())
+            with torch.no_grad():
+                assert _rel(full(x)["logits"], logits) < 1e-5, _rel(full(x)["logits"], logits)
+
+            # A file holding one rank's local shards is refused, not loaded into every rank.
+            torch.save({**ckpt, "step": 2, "model": saved}, d / "step_00000002.pt")
+        dist.barrier()
+        with pytest.raises(ValueError, match="one TP rank's shards"):
+            mgr.load_latest(fresh, fmuon, fadamw, torch.device("cpu"))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("manager", ["sync", "async"])
+def test_tp_checkpoint_resumes_each_ranks_shards(tmp_path, manager):
+    _spawn(_ckpt_worker, 2, tmp_path, str(tmp_path), manager)

@@ -13,7 +13,7 @@ Communication ops live in parent module forwards (GQAttention, SwiGLUFFN).
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -290,6 +290,125 @@ def all_gather_along_dim(
     gathered = [torch.empty_like(tensor) for _ in range(world_size)]
     dist.all_gather(gathered, tensor.contiguous(), group=group)
     return torch.cat(gathered, dim=dim)
+
+
+# ── Checkpoint state: full tensors on disk, local shards in memory ─────────
+#
+# A TP checkpoint holds the unsharded model and optimizer state, the same file a run without TP writes: rank 0's TP
+# group gathers every sharded tensor before the save, and on load each rank slices its own shard back out. The file
+# therefore resumes at any TP size (1 included), and eval loaders read it as any other checkpoint.
+
+
+def has_tp_shards(model: torch.nn.Module) -> bool:
+    """True when ``model`` carries TP-sharded parameters (:func:`apply_tensor_parallelism` ran on it)."""
+    return any(hasattr(p, "_tp_shard_dim") for p in model.parameters())
+
+
+def _sharded_entries(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
+    """State-dict key -> TP-sharded parameter. Loop-aliased modules appear under every position's key."""
+    return {k: v for k, v in model.state_dict(keep_vars=True).items() if hasattr(v, "_tp_shard_dim")}
+
+
+def _full_shape(p: torch.nn.Parameter) -> torch.Size:
+    shape = list(p.shape)
+    shape[p._tp_shard_dim] *= p._tp_size
+    return torch.Size(shape)
+
+
+def _optimizer_params(opt: Any, sd: dict[str, Any]) -> list[tuple[torch.nn.Parameter, Any]]:
+    """(param, state index) pairs of an optimizer and its state dict, in group order."""
+    if "param_groups" not in sd or "state" not in sd:
+        return []
+    return [(p, idx) for group, saved in zip(opt.param_groups, sd["param_groups"])
+            for p, idx in zip(group["params"], saved["params"])]
+
+
+def tp_full_states(
+    model: torch.nn.Module,
+    optimizers: list[Any],
+    keep: bool,
+) -> Optional[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """The unsharded model state dict and optimizer state dicts of a TP model.
+
+    Every sharded parameter, and every optimizer state tensor shaped like one (momentum, moments, fp32 masters), is
+    all-gathered along its shard dim and moved to the CPU; replicated entries are returned as they are. Collective over the TP group that holds global rank 0; every rank calls it,
+    and ranks outside that group return at once (DP replicas hold the same shards). Returns the states on the rank
+    with ``keep`` set, None elsewhere. The live optimizer state is not modified."""
+    ranks = [dist.get_process_group_ranks(p._tp_group) for p in model.parameters() if hasattr(p, "_tp_shard_dim")]
+    if not ranks:
+        raise ValueError("tp_full_states: the model has no TP-sharded parameters")
+    if 0 not in ranks[0]:
+        return None
+    gathered: dict[int, torch.Tensor] = {}  # id(param) -> full tensor (one gather per loop-shared param)
+
+    def full(t: torch.Tensor, p: torch.nn.Parameter) -> torch.Tensor:
+        out = all_gather_along_dim(t.detach(), p._tp_shard_dim, p._tp_group)
+        return out.cpu() if keep else out.new_empty(0)
+
+    model_sd: dict[str, Any] = {}
+    sharded = _sharded_entries(model)
+    for k, v in model.state_dict().items():
+        p = sharded.get(k)
+        if p is None:
+            model_sd[k] = v
+            continue
+        if id(p) not in gathered:
+            gathered[id(p)] = full(v, p)
+        model_sd[k] = gathered[id(p)]
+
+    opt_sds: list[dict[str, Any]] = []
+    for opt in optimizers:
+        sd = opt.state_dict()
+        state = dict(sd.get("state", {}))
+        for p, idx in _optimizer_params(opt, sd):
+            if not hasattr(p, "_tp_shard_dim") or not state.get(idx):
+                continue
+            state[idx] = {k: full(v, p) if torch.is_tensor(v) and v.shape == p.shape else v
+                          for k, v in state[idx].items()}
+        if "state" in sd:
+            sd = {**sd, "state": state}
+        opt_sds.append(sd)
+    return (model_sd, opt_sds) if keep else None
+
+
+def _local_shard(full: torch.Tensor, p: torch.nn.Parameter, what: str) -> torch.Tensor:
+    if full.shape == p.shape and p._tp_size > 1:
+        raise ValueError(
+            f"{what} has the TP-local shard shape {tuple(p.shape)}, not the full shape {tuple(_full_shape(p))}: the "
+            "checkpoint holds one TP rank's shards only, so the other ranks' shards are not in it")
+    if full.shape != _full_shape(p):
+        raise ValueError(f"{what} has shape {tuple(full.shape)}; this TP model expects {tuple(_full_shape(p))}")
+    n = p.shape[p._tp_shard_dim]
+    return full.narrow(p._tp_shard_dim, p._tp_rank * n, n).contiguous()
+
+
+def tp_local_states(
+    model: torch.nn.Module,
+    model_sd: dict[str, Any],
+    optimizers: list[Any],
+    opt_sds: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """This rank's shards of an unsharded model state dict and optimizer state dicts (the inverse of
+    :func:`tp_full_states`), ready for ``load_state_dict``. Raises on a sharded parameter's tensor that does not
+    have the full shape, which includes a checkpoint holding one TP rank's local shards. Local; no collective."""
+    out_model = dict(model_sd)
+    for k, p in _sharded_entries(model).items():
+        if k in out_model:
+            out_model[k] = _local_shard(out_model[k], p, f"checkpoint tensor {k}")
+    out_opts: list[dict[str, Any]] = []
+    for opt, sd in zip(optimizers, opt_sds):
+        state = dict(sd.get("state", {}))
+        for p, idx in _optimizer_params(opt, sd):
+            if not hasattr(p, "_tp_shard_dim"):
+                continue
+            key = idx if idx in state else str(idx)
+            if not state.get(key):
+                continue
+            state[key] = {k: _local_shard(v, p, f"optimizer state {k!r} of parameter {idx}")
+                          if torch.is_tensor(v) and v.shape in (p.shape, _full_shape(p)) else v
+                          for k, v in state[key].items()}
+        out_opts.append({**sd, "state": state} if "state" in sd else sd)
+    return out_model, out_opts
 
 
 # ── Post-backward gradient fixes for TP ────────────────────────────────────
