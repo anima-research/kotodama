@@ -391,6 +391,7 @@ class AsyncCheckpointManager(CheckpointManager):
         self._queue: Queue[Any] = Queue(maxsize=5)
         self._worker: Optional[threading.Thread] = None
         self._saved_checkpoints: list[tuple[int, Path]] = []  # (step, path) for rotation
+        self._on_disk: set[int] = set()  # steps whose checkpoint reached checkpoint_dir (async manager)
         self._has_zstd: Optional[bool] = None
 
         if rank == 0:
@@ -604,8 +605,8 @@ class AsyncCheckpointManager(CheckpointManager):
 
             self._process_item(item)
 
-    def _persist_to_disk(self, src: Path, step: int) -> None:
-        """Atomically copy a checkpoint from SHM to checkpoint_dir for durability.
+    def _persist_to_disk(self, src: Path, step: int) -> bool:
+        """Atomically copy a checkpoint from SHM to checkpoint_dir for durability; True if it reached disk.
 
         Writes to a .tmp file first, then renames. If the process dies during
         the copy, the partial .tmp file won't be picked up by load_latest().
@@ -615,11 +616,13 @@ class AsyncCheckpointManager(CheckpointManager):
         try:
             shutil.copy2(str(src), str(tmp))
             tmp.rename(dest)
+            self._on_disk.add(step)
             logger.info("Checkpoint step %d: persisted to %s", step, dest)
+            return True
         except OSError as e:
-            logger.warning(
-                "Failed to persist step %d to disk: %s. "
-                "Checkpoint remains in SHM only.", step, e,
+            logger.error(
+                "Failed to persist step %d to disk: %s. It stays in SHM only; the older checkpoints on disk "
+                "are kept until newer ones reach disk.", step, e,
             )
             # Clean up partial temp file
             try:
@@ -627,6 +630,7 @@ class AsyncCheckpointManager(CheckpointManager):
                     tmp.unlink()
             except OSError:
                 pass
+            return False
 
     def _process_item(self, item: tuple[int, dict[str, Any]]) -> None:
         """Write checkpoint to SHM, optionally compress, then persist to disk."""
@@ -697,28 +701,42 @@ class AsyncCheckpointManager(CheckpointManager):
         self._rotate_old()
 
     def _rotate_old(self) -> None:
-        """Delete oldest checkpoints beyond keep_last_n (both SHM and disk)."""
+        """Keep the newest ``keep_last_n`` checkpoints in SHM, and the newest ``keep_last_n`` that reached disk on disk.
+
+        Disk copies are rotated only by newer checkpoints that themselves reached disk, so a persist that fails (a full
+        disk) never pushes a durable checkpoint out of checkpoint_dir, where load_latest looks.
+        """
         if self.keep_last_n <= 0:
             return
-        self._saved_checkpoints.sort(key=lambda x: x[0])
-        while len(self._saved_checkpoints) > self.keep_last_n:
-            old_step, old_path = self._saved_checkpoints.pop(0)
-            # Remove from SHM
-            try:
-                if old_path.is_file():
-                    old_path.unlink()
-                elif old_path.is_dir():
-                    shutil.rmtree(old_path)
-            except OSError as e:
-                logger.warning("Failed to delete SHM checkpoint step %d: %s", old_step, e)
-            # Remove corresponding disk copy
-            disk_path = self.checkpoint_dir / old_path.name
+        entries = sorted(self._saved_checkpoints, key=lambda x: x[0])
+        newest = {step for step, _ in entries[-self.keep_last_n:]}
+        durable = [step for step, _ in entries if step in self._on_disk]
+        keep_disk = set(durable[-self.keep_last_n:])
+        kept: list[tuple[int, Path]] = []
+        for step, path in entries:
+            if step in newest:
+                kept.append((step, path))
+                continue
+            if path.parent == self.shm_dir:
+                try:
+                    if path.is_file():
+                        path.unlink()
+                    elif path.is_dir():
+                        shutil.rmtree(path)
+                except OSError as e:
+                    logger.warning("Failed to delete SHM checkpoint step %d: %s", step, e)
+            disk_path = self.checkpoint_dir / path.name
+            if step in keep_disk and disk_path.exists():
+                kept.append((step, disk_path))  # still one of the newest checkpoints on disk
+                continue
             try:
                 if disk_path.exists():
                     disk_path.unlink()
             except OSError as e:
-                logger.warning("Failed to delete disk checkpoint step %d: %s", old_step, e)
-            logger.info("Rotated out checkpoint step %d", old_step)
+                logger.warning("Failed to delete disk checkpoint step %d: %s", step, e)
+            self._on_disk.discard(step)
+            logger.info("Rotated out checkpoint step %d", step)
+        self._saved_checkpoints = kept
 
     def _scan_existing(self) -> None:
         """Scan SHM and checkpoint_dir for existing checkpoints.
@@ -742,6 +760,9 @@ class AsyncCheckpointManager(CheckpointManager):
                         self._saved_checkpoints.append((step, ckpt))
                         seen_steps.add(step)
         self._saved_checkpoints.sort(key=lambda x: x[0])
+        for step, ckpt in self._saved_checkpoints:
+            if (self.checkpoint_dir / ckpt.name).exists():
+                self._on_disk.add(step)
         if self._saved_checkpoints:
             logger.info(
                 "Found %d existing checkpoints (SHM + disk)",
