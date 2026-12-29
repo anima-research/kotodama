@@ -2234,13 +2234,14 @@ def finish_step_grads(model: torch.nn.Module, raw_model: torch.nn.Module, tp_gro
 
 def step_grad_norm(model: torch.nn.Module, gradient_clip: float, tp_group: Any = None,
                    sharded: bool = False) -> Any:
-    """The step's total gradient norm, taken before any clipping. ``gradient_clip > 0`` also clips the gradients to it
-    (the TP-aware norm under ``tp_group``). ``gradient_clip == 0`` measures only and leaves every gradient as it is,
-    a non-finite one included; ``sharded`` (FSDP2) takes the norm over the sharded gradients (a DTensor result)."""
+    """The step's total gradient norm, taken before any clipping. ``gradient_clip > 0`` also clips the gradients to it.
+    ``gradient_clip == 0`` measures only and leaves every gradient as it is, a non-finite one included. Under
+    ``tp_group`` the norm is always the TP-aware one (without clipping its bound is infinite, which never scales);
+    ``sharded`` (FSDP2) takes the norm over the sharded gradients (a DTensor result)."""
+    if tp_group is not None:
+        from kotodama.training.tensor_parallel import tp_clip_grad_norm
+        return tp_clip_grad_norm(model, gradient_clip if gradient_clip > 0 else math.inf, tp_group)
     if gradient_clip > 0:
-        if tp_group is not None:
-            from kotodama.training.tensor_parallel import tp_clip_grad_norm
-            return tp_clip_grad_norm(model, gradient_clip, tp_group)
         return torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
     if sharded:
         return torch.nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None])

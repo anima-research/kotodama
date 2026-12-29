@@ -5,7 +5,7 @@ Checked:
 - under TP x DP, the step's grads (the replicated QK-norm grads included) equal the unsharded model's grads averaged
   over the data-parallel batches, and every TP peer measures the same clip norm;
 - a looped model shards each loop-shared module once: its logits and grads (a shared weight's grad is the sum over
-  its passes, the shared QK norms included) equal the unsharded model's;
+  its passes, the shared QK norms included) equal the unsharded model's, and so does the unclipped grad norm;
 - TP peers read the same data partition (pure TP and TP x DP), DP replicas read distinct ones, and the rank-data
   guard runs over the DP replicas only: it passes on TP peers' identical batches and raises when two replicas share
   one;
@@ -135,12 +135,14 @@ def _looped_worker(rank: int, world: int, init_file: str) -> None:
         out = model(x, labels=x)
         assert _rel(out["logits"], ref_out["logits"]) < 1e-5, _rel(out["logits"], ref_out["logits"])
         out["loss"].backward()
-        finish_step_grads(model, model, tp_group, gradient_clip=0.0, use_fsdp2=False)
+        norm = finish_step_grads(model, model, tp_group, gradient_clip=0.0, use_fsdp2=False)
         for name, p in model.named_parameters():
             want = ref_params[name].grad
             if hasattr(p, "_tp_shard_dim"):
                 want = _shard_slice(want, p)
             assert _rel(p.grad, want) < 1e-4, (rank, name, _rel(p.grad, want))
+        ref_norm = torch.sqrt(sum(p.grad.float().norm() ** 2 for p in ref.parameters()))
+        assert abs(float(norm) - float(ref_norm)) / float(ref_norm) < 1e-5, (rank, float(norm), float(ref_norm))
     finally:
         dist.destroy_process_group()
 
