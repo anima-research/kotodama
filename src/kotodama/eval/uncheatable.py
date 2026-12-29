@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None) -> None:
         attn_res=bool(model.config.attn_res),
         attn_res_boundaries=(list(model.config.attn_res_boundaries)
                              if model.config.attn_res and model.config.attn_res_boundaries else None),
-        rope_fp32=bool(args.rope_fp32), tokenizer=TOKENIZER_NAME,
+        rope_fp32=model.config.rope_fp32, tokenizer=TOKENIZER_NAME,
         bos_mode="add_default_bos", bos_id=int(tok.bos_token_id),
         chunk_size=args.chunk_size, loss_precision=args.loss_precision,
         max_docs_per_domain=args.max_docs_per_domain,
@@ -465,6 +465,7 @@ def main(argv: list[str] | None = None) -> None:
         static_shapes=args.static_shapes,
         data_source=str(args.data_dir), device=device,
         extra={"attn_impl": model.config.attn_impl,
+               "rope_table_exact": model.config.rope_table_exact,
                "dtype": str(next(model.parameters()).dtype),
                "n_params": sum(p.numel() for p in model.parameters())},
     )

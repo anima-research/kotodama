@@ -689,6 +689,14 @@ def _ckpt_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: 
         if rank == 0:
             torch.save({"saved": saved, "final": final}, Path(out_dir) / "uninterrupted.pt")
     else:
+        # Even a mismatch on just one rank must stop every peer before a collective load.
+        flag = model.config.rope_fp32
+        model.config.rope_fp32 = not flag if rank == 0 else flag
+        try:
+            with pytest.raises(ValueError, match="rope_fp32"):
+                mgr.load_latest(model, muon, adamw, torch.device("cpu"))
+        finally:
+            model.config.rope_fp32 = flag
         meta = mgr.load_latest(model, muon, adamw, torch.device("cpu"))
         assert meta["step"] == 2 and meta["tokens_consumed"] == 123 and meta["data"] == {"pos": 7}
         assert torch.equal(meta["probe_batch"], torch.arange(4))

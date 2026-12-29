@@ -159,6 +159,9 @@ def load_model(
     rec = state.get("model_record") if isinstance(state, dict) else None
     if rec:
         cfg.update(rec)
+        # Callers can pass explicit rotation settings alongside the boundary spec.
+        if attn_res_config:
+            cfg.update({key: attn_res_config[key] for key in ckpt.RECORDED_NUMERICS_FIELDS if key in attn_res_config})
         logger.info("Checkpoint record: %s", rec)
 
     if overrides:

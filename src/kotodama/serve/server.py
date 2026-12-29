@@ -429,8 +429,6 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
                 model_cfg["attn_res"] = False
             else:
                 model_cfg["attn_res_boundaries"] = b
-        if _rope_fp32_override:
-            model_cfg["rope_fp32"] = True
         # a checkpoint records what a preset cannot supply (training.checkpoint.model_record: pluggable modules,
         # numerics switches such as rope_fp32); they are applied before the model is built, and the weight load
         # below reuses this read
@@ -441,6 +439,8 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
             if rec:
                 model_cfg.update(rec)
                 logger.info("Checkpoint record: %s", rec)
+        if _rope_fp32_override:
+            model_cfg["rope_fp32"] = True
     if _attn_impl_override:
         # a checkpoint trained with an attention backend this GPU lacks (fa4 is Blackwell-only) serves on another
         model_cfg = {**model_cfg, "attn_impl": _attn_impl_override}

@@ -119,6 +119,19 @@ def resolve(name_or_path: str | Path) -> Path:
 
 HF_PREFIX = "hf:"
 HF_FILES = ("model.safetensors", "aliases.json", "config.json")
+RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact")
+
+
+def recorded_numerics(values: dict[str, Any]) -> dict[str, bool]:
+    """Read the enabled numerical switches shared by published configs and checkpoint model records."""
+    result: dict[str, bool] = {}
+    for key in RECORDED_NUMERICS_FIELDS:
+        if key in values:
+            if not isinstance(values[key], bool):
+                raise ValueError(f"{key} must be a boolean")
+            if values[key]:
+                result[key] = True
+    return result
 
 
 def is_hf_ref(path: str | Path) -> bool:
@@ -161,7 +174,12 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
         sd[alias] = sd[src]
     cfg_path = p / "config.json"
     cfg: dict[str, Any] = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-    return {"model": sd, "step": cfg.get("step"), "tokens_consumed": cfg.get("tokens_consumed"), "config": cfg}
+    result = {"model": sd, "step": cfg.get("step"), "tokens_consumed": cfg.get("tokens_consumed"), "config": cfg}
+    # Only these numerical settings cross from a published config to the model record.
+    rec = recorded_numerics(cfg)
+    if rec:
+        result["model_record"] = rec
+    return result
 
 
 def load(path: str | Path) -> dict[str, Any]:
@@ -264,6 +282,8 @@ def strip(src: str | Path, dst: str | Path, *, bf16: bool = False) -> Path:
         state = {k: v.to(torch.bfloat16) if isinstance(v, torch.Tensor) and v.is_floating_point() else v
                  for k, v in state.items()}
     out = {"model": state, "step": ckpt.get("step"), "tokens_consumed": ckpt.get("tokens_consumed")}
+    if "model_record" in ckpt:
+        out["model_record"] = ckpt["model_record"]
     compress = dst.suffix == ".zst"
     pt_path = dst.with_suffix("") if compress else dst
     tmp = pt_path.with_name(pt_path.name + ".tmp")
@@ -364,6 +384,7 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
         size = preset
     else:
         raise ValueError("the checkpoint carries no config: pass --model_size <preset>")
+    model_cfg.update(recorded_numerics(ckpt.get("model_record", {})))
     if rope_fp32:
         model_cfg["rope_fp32"] = True
     out: dict[str, Any] = asdict(KotodamaModelConfig(**model_cfg))

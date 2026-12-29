@@ -31,6 +31,7 @@ from typing import Any, Optional
 import torch
 import torch.distributed as dist
 
+from kotodama.ckpt import RECORDED_NUMERICS_FIELDS, recorded_numerics
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
 from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
 
@@ -129,8 +130,6 @@ def require_finite_params(model: torch.nn.Module, what: str) -> None:
 
 EXTERNAL_MODULE_FIELDS = ("ffn_module", "ffn_module_layers", "ffn_module_options", "attn_module",
                           "attn_module_layers", "attn_module_options", "embed_module", "embed_module_options")
-# Numerics a run chose on its command line that a loader would otherwise have to be told again; recorded when on.
-RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact")
 
 
 def model_record(config: Any) -> dict[str, Any]:
@@ -145,10 +144,39 @@ def model_record(config: Any) -> dict[str, Any]:
 
 
 def _add_model_record(payload: dict[str, Any], raw_model: torch.nn.Module) -> dict[str, Any]:
-    rec = model_record(getattr(raw_model, "config", None))
+    config = getattr(raw_model, "config", None)
+    rec = model_record(config)
+    # Full saves distinguish a known default policy from files without numerical settings.
+    if "scheduler" in payload:
+        rec.update({k: bool(getattr(config, k)) for k in RECORDED_NUMERICS_FIELDS if hasattr(config, k)})
     if rec:
         payload["model_record"] = rec
     return payload
+
+
+def _check_recorded_numerics(raw_model: torch.nn.Module, saved: dict[str, Any], *, sharded: bool = False) -> None:
+    """Check a full resume before loading any parameters. A module-only record has no numerical information."""
+    rec = saved.get("model_record", {})
+    error = None
+    if not isinstance(rec, dict):
+        error = "A checkpoint's model_record must be a dictionary"
+    elif any(k in rec for k in RECORDED_NUMERICS_FIELDS):
+        try:
+            recorded = recorded_numerics(rec)
+            current = recorded_numerics(model_record(getattr(raw_model, "config", None)))
+            mismatch = [k for k in RECORDED_NUMERICS_FIELDS if current.get(k, False) != recorded.get(k, False)]
+            if mismatch:
+                error = (f"Full resume needs matching numerical settings for {', '.join(mismatch)}. "
+                         f"Checkpoint {recorded}, model {current}")
+        except ValueError as exc:
+            error = str(exc)
+    # A sharded load is collective. One mismatch must stop every rank before any enters the load.
+    if sharded and dist.is_initialized() and dist.get_world_size() > 1:
+        messages: list[Any] = [None] * dist.get_world_size()
+        dist.all_gather_object(messages, error)
+        error = next((message for message in messages if message is not None), None)
+    if error:
+        raise ValueError(error)
 
 
 def save_weights_only(
@@ -278,6 +306,7 @@ def _save_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any,
 def _load_states(raw_model: torch.nn.Module, muon_opt: Any, adamw_opt: Any, state: dict[str, Any]) -> None:
     """Load a checkpoint's model and optimizer states (``_orig_mod.`` key prefixes stripped). A TP model takes its
     own rank's shards of the checkpoint's full tensors (:func:`tp_local_states`)."""
+    _check_recorded_numerics(raw_model, state)
     model_state = state["model"]
     if any(k.startswith("_orig_mod.") for k in model_state):
         model_state = {
@@ -887,6 +916,7 @@ class ShardedCheckpointManager(CheckpointManager):
                 meta["data"] = data_state
             if extra is not None:
                 meta.update(extra)
+            _add_model_record(meta, _unwrap(model))
             torch.save(meta, tmp / self.META)
         _barrier()
         if self.leader:
@@ -943,6 +973,8 @@ class ShardedCheckpointManager(CheckpointManager):
             return None
         logger.info("Loading sharded checkpoint: %s", latest)
         raw = _unwrap(model)
+        meta = torch.load(latest / self.META, map_location="cpu", weights_only=False)
+        _check_recorded_numerics(raw, meta, sharded=True)
         optimizers = _stateful(muon_opt, adamw_opt)
         msd, osd = get_state_dict(raw, optimizers)
         # get_state_dict gives a fresh optimizer state for every trainable parameter; a parameter that had no gradient
@@ -959,7 +991,6 @@ class ShardedCheckpointManager(CheckpointManager):
                 for opt in optimizers if param is not None else ():
                     opt.state.pop(param, None)
             logger.info("%d parameters had no optimizer state at the save and resume without it", len(unsaved))
-        meta = torch.load(latest / self.META, map_location="cpu", weights_only=False)
         ns = meta.get("ns_coefficients")
         if ns is not None and getattr(muon_opt, "_ns_coefficients", ns) != ns:
             logger.warning("Muon ns_coefficients mismatch: checkpoint has %r, CLI has %r. Using the checkpoint's.",
