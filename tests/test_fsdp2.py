@@ -754,6 +754,58 @@ def test_sharded_checkpoint_adamw_only(tmp_path):
     _spawn(_adamw_only_worker, 2, tmp_path / "b", str(ckpt), str(out), "resume")
 
 
+def _stateless_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: str, phase: str) -> None:
+    import dataclasses
+
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.checkpoint import ShardedCheckpointManager
+
+    _init(rank, world, init_file)
+    torch.manual_seed(0)
+    # the first boundary's pre-attn query stays trainable, and never gets a gradient (so no optimizer state)
+    ref = KotodamaModel(dataclasses.replace(_cfg(), attn_res_freeze_unused=False))
+    model = _sharded(ref, init_device_mesh("cpu", (world,)))
+    muon, adamw = _optimizers(model)
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
+
+    def with_state() -> list[str]:
+        return [n for n, p in model.named_parameters() if p in muon.state or p in adamw.state]
+
+    if phase == "save":
+        _train_steps(model, muon, adamw, sched, rank, 0, 3)
+        stateless = [n for n, p in model.named_parameters() if p.requires_grad and n not in with_state()]
+        assert stateless, "every trainable parameter got optimizer state: the case is not exercised"
+        mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
+        saved = with_state()
+        _train_steps(model, muon, adamw, sched, rank, 3, 3)
+        if rank == 0:
+            torch.save({"with_state": saved, "final": full_model_state_dict(model)}, Path(out_dir) / "run.pt")
+        else:
+            full_model_state_dict(model)
+    else:
+        assert mgr.load_latest(model, muon, adamw, torch.device("cpu"))["step"] == 2
+        want = torch.load(Path(out_dir) / "run.pt")
+        assert with_state() == want["with_state"]
+        _train_steps(model, muon, adamw, sched, rank, 3, 3)
+        final = full_model_state_dict(model)
+        if rank == 0:
+            for k, v in want["final"].items():
+                assert torch.equal(final[k], v), k
+    dist.destroy_process_group()
+
+
+def test_sharded_checkpoint_resumes_parameters_without_optimizer_state(tmp_path):
+    """A trainable parameter that never had a gradient has no optimizer state in the checkpoint; resume leaves it
+    without state too and reproduces the uninterrupted run bitwise."""
+    ckpt, out = tmp_path / "ckpt", tmp_path / "out"
+    for d in (out, tmp_path / "a", tmp_path / "b"):
+        d.mkdir()
+    _spawn(_stateless_worker, 2, tmp_path / "a", str(ckpt), str(out), "save")
+    _spawn(_stateless_worker, 2, tmp_path / "b", str(ckpt), str(out), "resume")
+
+
 def _node_local_worker(rank: int, world: int, init_file: str, base: str, out_dir: str, phase: str) -> None:
     from kotodama.training.checkpoint import ShardedCheckpointManager
     from kotodama.training.fsdp import build_mesh

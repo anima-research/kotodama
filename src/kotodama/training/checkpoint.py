@@ -881,7 +881,7 @@ class ShardedCheckpointManager(CheckpointManager):
         device: torch.device,
     ) -> Optional[dict[str, Any]]:
         import torch.distributed.checkpoint as dcp
-        from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict, set_state_dict
 
         latest = self.latest()
         if latest is None:
@@ -895,9 +895,20 @@ class ShardedCheckpointManager(CheckpointManager):
         raw = _unwrap(model)
         optimizers = _stateful(muon_opt, adamw_opt)
         msd, osd = get_state_dict(raw, optimizers)
+        # get_state_dict gives a fresh optimizer state for every trainable parameter; a parameter that had no gradient
+        # before the save had none, and is loaded without it.
+        unsaved = _drop_unsaved_optim_state(osd, latest)
         state = {"model": msd, "optim": osd}
         dcp.load(state, checkpoint_id=str(latest), process_group=self.group)
-        set_state_dict(raw, optimizers, model_state_dict=state["model"], optim_state_dict=state["optim"])
+        set_state_dict(raw, optimizers, model_state_dict=state["model"], optim_state_dict=state["optim"],
+                       options=StateDictOptions(strict=not unsaved))
+        if unsaved:
+            params = dict(raw.named_parameters(remove_duplicate=False))
+            for fqn in unsaved:
+                param = params.get(fqn)
+                for opt in optimizers if param is not None else ():
+                    opt.state.pop(param, None)
+            logger.info("%d parameters had no optimizer state at the save and resume without it", len(unsaved))
         meta = torch.load(latest / self.META, map_location="cpu", weights_only=False)
         ns = meta.get("ns_coefficients")
         if ns is not None and getattr(muon_opt, "_ns_coefficients", ns) != ns:
@@ -928,6 +939,20 @@ def _stateful(*optimizers: Any) -> list[torch.optim.Optimizer]:
     """The optimizers a sharded checkpoint holds: the ``torch.optim.Optimizer`` ones. The ``--adamw_only`` Muon
     stand-in is not one and has no state, so it is left out."""
     return [o for o in optimizers if isinstance(o, torch.optim.Optimizer)]
+
+
+def _drop_unsaved_optim_state(osd: dict[str, Any], checkpoint: Path) -> set[str]:
+    """Remove from ``osd`` (a ``get_state_dict`` optimizer state dict, keyed by parameter name) the parameters whose
+    state the DCP checkpoint does not hold, and return their names."""
+    from torch.distributed.checkpoint import FileSystemReader
+
+    saved = FileSystemReader(str(checkpoint)).read_metadata().state_dict_metadata
+    state = osd.get("state", {})
+    unsaved = {fqn for fqn, entries in state.items()
+               if isinstance(fqn, str) and not any(f"optim.state.{fqn}.{k}" in saved for k in entries)}
+    for fqn in unsaved:
+        del state[fqn]
+    return unsaved
 
 
 def _unwrap(model: torch.nn.Module) -> torch.nn.Module:
