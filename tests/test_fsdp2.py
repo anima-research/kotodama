@@ -677,6 +677,44 @@ def test_sharded_checkpoint_resumes_bitwise(tmp_path):
     _spawn(_ckpt_worker, 2, tmp_path / "c", str(ckpt), str(out), "resume-other-world")
 
 
+def _resave_worker(rank: int, world: int, init_file: str, ckpt_dir: str) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from kotodama.training.checkpoint import ShardedCheckpointManager
+
+    _init(rank, world, init_file)
+    model = _sharded(_reference(), init_device_mesh("cpu", (world,)))
+    muon, adamw = _optimizers(model)
+    sched = HybridScheduler(muon, adamw, warmup_steps=2, total_steps=20, decay_start_pct=0.5)
+    mgr = ShardedCheckpointManager(ckpt_dir, rank=rank, keep_last_n=2)
+    _train_steps(model, muon, adamw, sched, rank, 0, 3)
+    mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=1)
+    # the same step again with the same state (a final save on a save step) ...
+    mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=1)
+    # ... and with a newer state: the newest save of a step is the one on disk
+    _train_steps(model, muon, adamw, sched, rank, 3, 1)
+    mgr.save(step=2, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched, tokens_consumed=2)
+    newest = full_model_state_dict(model)
+    fresh = _sharded(_reference(), init_device_mesh("cpu", (world,)))
+    fresh_muon, fresh_adamw = _optimizers(fresh)
+    meta = ShardedCheckpointManager(ckpt_dir, rank=rank).load_latest(fresh, fresh_muon, fresh_adamw,
+                                                                     torch.device("cpu"))
+    assert meta["step"] == 2 and meta["tokens_consumed"] == 2
+    loaded = full_model_state_dict(fresh)
+    if rank == 0:
+        for k, v in newest.items():
+            assert torch.equal(loaded[k], v), k
+    dist.destroy_process_group()
+
+
+def test_sharded_checkpoint_saves_a_step_again(tmp_path):
+    """A save of a step already on disk (the final save landing on a save step, a finished run relaunched) replaces
+    it and leaves no temporary directory behind."""
+    ckpt = tmp_path / "ckpt"
+    _spawn(_resave_worker, 2, tmp_path, str(ckpt))
+    assert sorted(d.name for d in ckpt.iterdir()) == ["step_00000002.dcp"]
+
+
 def _node_local_worker(rank: int, world: int, init_file: str, base: str, out_dir: str, phase: str) -> None:
     from kotodama.training.checkpoint import ShardedCheckpointManager
     from kotodama.training.fsdp import build_mesh
