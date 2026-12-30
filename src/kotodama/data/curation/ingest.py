@@ -28,9 +28,11 @@ import time
 from collections import Counter, deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterator
 
+from kotodama.data.curation import stackexchange
 from kotodama.data.curation.chunks import ChunkWriter, chunk_name, discover_chunks
 from kotodama.data.curation.clean import apply_repairs, clean_document
 from kotodama.data.curation.filters import (
@@ -136,10 +138,7 @@ def _batches(docs: Iterator[RawDoc], size: int) -> Iterator[list[RawDoc]]:
 
 def _take(docs: Iterator[RawDoc], limit: int | None) -> Iterator[RawDoc]:
     """Stop after ``limit`` raw documents (a cap on input; kept counts come out at most this)."""
-    for i, doc in enumerate(docs):
-        if limit is not None and i >= limit:
-            return
-        yield doc
+    yield from islice(docs, limit)
 
 
 def ingest(spec: SourceSpec, out_dir: Path, workers: int = 8, docs_per_chunk: int = 50_000,
@@ -157,7 +156,13 @@ def ingest(spec: SourceSpec, out_dir: Path, workers: int = 8, docs_per_chunk: in
     out_dir.mkdir(parents=True, exist_ok=True)
     stats_path = out_dir / f"{spec.name}.stats.json"
     local = {}
-    if spec.adapter == "local":
+    snapshot = None
+    rules = ["ingest.py", "sources.py", "clean.py", "filters.py"]
+    if spec.adapter == stackexchange.ADAPTER:
+        snapshot = stackexchange.snapshot_inputs(spec, out_dir)
+        local = snapshot.digests
+        rules.append("stackexchange.py")
+    elif spec.adapter == "local":
         root = Path(spec.dataset or "")
         if root.is_dir() and out_dir.resolve().is_relative_to(root.resolve()):
             raise ValueError("Ingest output must be outside the local source directory")
@@ -165,14 +170,15 @@ def ingest(spec: SourceSpec, out_dir: Path, workers: int = 8, docs_per_chunk: in
     inputs = fingerprint({"spec": spec.to_dict(), "batch": docs_per_chunk, "zstd": zstd,
                           "thresholds": asdict(thresholds), "local": local,
                           "langid": content(Path(langid_model)) if langid_model else None,
-                          "rules": [content(Path(__file__).with_name(name))
-                                    for name in ("ingest.py", "sources.py", "clean.py", "filters.py")]})
+                          "rules": [content(Path(__file__).with_name(name)) for name in rules]})
     previous = discover_chunks(out_dir, writing=True).get(spec.name, [])
     if stats_path.exists() and not force and not pending_path(stats_path).exists():
         stats = IngestStats.load(stats_path)
         if stats.inputs != inputs or stats.outputs != {p.name: content(p) for p in previous}:
             raise ValueError(f"{spec.name} inputs or chunks differ from the saved ingest. Use --force to rebuild.")
-        if spec.adapter != "local":
+        if snapshot is not None:
+            snapshot.verify()
+        if not local:
             logger.warning("%s: cannot verify remote source contents. Use --force to refresh.", spec.name)
         logger.info("%s: reusing %d verified chunks", spec.name, len(previous))
         return stats
@@ -219,6 +225,8 @@ def ingest(spec: SourceSpec, out_dir: Path, workers: int = 8, docs_per_chunk: in
     total.elapsed_s = round(time.time() - t0, 1)
     total.inputs = inputs
     total.outputs = {out(i).name: content(out(i)) for i in range(total.chunks)}
+    if snapshot is not None:
+        snapshot.verify()
     publish(stats_path, asdict(total))
     pending_path(stats_path).unlink()
     logger.info("%s: in=%d kept=%d repaired=%d dropped=%d, %d chunks, %.1fs", spec.name, total.docs_in,
@@ -238,6 +246,12 @@ def build_spec(args: argparse.Namespace) -> SourceSpec:
         "configs": tuple(args.config) if args.config else None,
         "scrub_pii": True if args.scrub else None,
     }
+    snapshot = getattr(args, "snapshot_manifest", None)
+    if snapshot is not None:
+        if args.preset != "stackexchange":
+            raise SourceError("--snapshot_manifest requires --preset stackexchange")
+        return stackexchange.snapshot_spec(Path(snapshot), sites=overrides["configs"]).with_overrides(
+            name=args.name, **overrides)
     if args.preset:
         if args.preset not in PRESETS:
             raise SourceError(f"unknown preset {args.preset!r}; --list_presets shows them")
@@ -270,7 +284,9 @@ def main(argv: list[str] | None = None) -> int:
     ov = ap.add_argument_group("spec overrides")
     ov.add_argument("--name", help="source name (file stem and manifest key)")
     ov.add_argument("--class", dest="source_class", choices=[c.value for c in SourceClass])
-    ov.add_argument("--config", action="append", help="HF config name (repeatable)")
+    ov.add_argument("--config", action="append", help="HF config name or snapshot site (repeatable)")
+    ov.add_argument("--snapshot_manifest", type=Path, help="Use the local extracted XML manifest with "
+                    "--preset stackexchange. Read verified files in preset or selected site order.")
     ov.add_argument("--split")
     ov.add_argument("--text_field")
     ov.add_argument("--format")

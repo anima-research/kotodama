@@ -36,6 +36,48 @@ its sources, their chunk counts and the shuffle seed. That record is enough to
 label every chunk of the stream with its source (`kotodama.data.provenance`).
 `.jsonl.zst` chunks need the `curation` extra.
 
+#### Stack Exchange snapshots
+
+The `stackexchange` preset can read a local XML dump. Without
+`--snapshot_manifest` the preset uses the hosted Markdown dataset.
+
+```bash
+python -m kotodama.data.curation.ingest --preset stackexchange \
+  --snapshot_manifest snapshot/manifest.json --config stackoverflow.com \
+  --docs_per_chunk 1000 --out_dir cleaned
+```
+
+The JSON manifest records the UTC capture day, a public archive URL and
+the SHA-256 of each extracted XML file. Paths are relative to the manifest.
+This example shows where the capture details and digests go.
+
+```json
+{
+  "date": "YYYY-MM-DD",
+  "url": "https://example.org/archive",
+  "comments": true,
+  "files": {
+    "stackoverflow.com/Posts.xml": "<64 lowercase hex digits>",
+    "stackoverflow.com/Comments.xml": "<64 lowercase hex digits>"
+  }
+}
+```
+
+Each `--config` selects one site. Without that flag the reader expects every
+site in the preset. For a posts-only dump, `comments` is `false` and the
+manifest needs only `Posts.xml` for each site. A site uses one temporary
+SQLite index. A disk-backed `TMPDIR` needs room for the largest site’s index.
+Even a capped read indexes the entire site before assembling its threads.
+
+The reader keeps questions with a score of at least one. It renders each
+thread as Markdown with the accepted answer first. Other answers follow in
+descending score order. The preset filters out threads shorter than 300
+characters. The text uses a fresh set of author labels per thread. The
+cleaned records hold the archive identity, source links, licenses and author
+fields for attribution. Tokenization reads only the text. The shared cleaner
+preserves leading code indentation, trims trailing spaces and limits runs
+of blank lines to one.
+
 ### Train
 
 | task | command |
