@@ -182,14 +182,24 @@ def chunk_nll(logits: torch.Tensor, ids: torch.Tensor,
     per-token losses and their sum stay bf16. ``fp32`` computes in fp32 and
     sums in fp64.
     """
-    if loss_precision == "bf16":
-        loss = F.cross_entropy(logits[:-1].to(torch.bfloat16), ids[1:],
-                               reduction="none")
-        return loss.sum().item()
-    if loss_precision == "fp32":
-        loss = F.cross_entropy(logits[:-1].float(), ids[1:], reduction="none")
-        return loss.double().sum().item()
-    raise ValueError(f"loss_precision must be one of {LOSS_PRECISIONS}")
+    loss = token_losses(logits, ids, loss_precision)
+    return (loss.double() if loss_precision == "fp32" else loss).sum().item()
+
+
+def token_losses(logits: torch.Tensor, ids: torch.Tensor, loss_precision: str) -> torch.Tensor:
+    """A loss for each real target after the first input position."""
+    if loss_precision not in LOSS_PRECISIONS:
+        raise ValueError(f"loss_precision must be one of {LOSS_PRECISIONS}")
+    dt = torch.bfloat16 if loss_precision == "bf16" else torch.float32
+    return F.cross_entropy(logits[:-1].to(dt), ids[1:], reduction="none")
+
+
+def forward_chunk(logits_fn: LogitsFn, ids: torch.Tensor, pad_id: int, pad_to: int | None) -> torch.Tensor:
+    """Return logits for real positions using the selected right-padding policy."""
+    if pad_to is None or pad_to <= ids.numel():
+        return logits_fn(ids.unsqueeze(0))
+    padded = torch.cat([ids, ids.new_full((pad_to - ids.numel(),), pad_id)])
+    return logits_fn(padded.unsqueeze(0))[:ids.numel()]
 
 
 def doc_nll(logits_fn: LogitsFn, ids: Sequence[int], bos_id: int,
@@ -212,11 +222,7 @@ def doc_nll(logits_fn: LogitsFn, ids: Sequence[int], bos_id: int,
     for begin in range(0, len(ids), chunk_size):
         chunk = torch.tensor([bos_id, *ids[begin:begin + chunk_size]],
                              dtype=torch.long, device=device)
-        if pad_to is not None and pad_to > chunk.numel():
-            padded = torch.cat([chunk, chunk.new_full((pad_to - chunk.numel(),), bos_id)])
-            logits = logits_fn(padded.unsqueeze(0))[:chunk.numel()]
-        else:
-            logits = logits_fn(chunk.unsqueeze(0))
+        logits = forward_chunk(logits_fn, chunk, bos_id, pad_to)
         total += chunk_nll(logits, chunk, loss_precision)
     return total
 
@@ -265,6 +271,11 @@ def eval_domain(logits_fn: LogitsFn, encode: EncodeFn, texts: Sequence[str],
     return domain_summary(texts, token_ids, nlls, t0, documents)
 
 
+def token_digest(ids: Sequence[int]) -> str:
+    """Identify the full document encoding before splitting it into independent chunks."""
+    return hashlib.sha256(json.dumps(list(ids)).encode()).hexdigest()
+
+
 def domain_summary(texts: Sequence[str], token_ids: Sequence[Sequence[int]], nlls: Sequence[float],
                    t0: float, documents: list[dict] | None = None) -> DomainResult:
     """Reduce the scored prefix once for all backends and optionally retain per-document evidence."""
@@ -280,7 +291,7 @@ def domain_summary(texts: Sequence[str], token_ids: Sequence[Sequence[int]], nll
                 raise ValueError(f"Invalid document size or loss at index {i}")
             documents.append({
                 "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                "tokens_sha256": hashlib.sha256(json.dumps(list(token_ids[i])).encode()).hexdigest(),
+                "tokens_sha256": token_digest(token_ids[i]),
                 "bytes": n_bytes[i], "tokens": len(token_ids[i]), "nll": float(nlls[i]),
             })
     mean_nll = sum(nlls) / n
@@ -417,7 +428,10 @@ def _step_from_name(path: str) -> int | None:
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     ap = argparse.ArgumentParser(description="Uncheatable Eval BPB per domain")
+    from kotodama.eval.document_start import add_body, add_body_flag
+
     add_document_flag(ap)
+    add_body_flag(ap)
     ap.add_argument("--checkpoint", required=True,
                     help="path or kotodama.ckpt registry name")
     ap.add_argument("--config-section", default=None,
@@ -522,7 +536,9 @@ def main(argv: list[str] | None = None) -> None:
         progress = None
 
     result = evaluate(logits_fn, encode, domains, settings, step=step,
-                      tokens=tokens, progress=progress, document_scores=args.document_scores)
+                      tokens=tokens, progress=progress, document_scores=args.document_scores or bool(args.body_reference))
+    if args.body_reference:
+        add_body(result, logits_fn, tok, domains, settings, args.body_reference)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=1))

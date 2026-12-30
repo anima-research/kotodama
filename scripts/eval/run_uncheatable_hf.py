@@ -32,6 +32,7 @@ from typing import Any
 
 import torch
 
+from kotodama.eval.document_start import add_body, add_body_flag
 from kotodama.eval.uncheatable import (
     CHUNK_SIZE,
     DATA_ENV,
@@ -66,6 +67,7 @@ def chunk_size_for(context: int, requested: int = CHUNK_SIZE) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     add_document_flag(p)
+    add_body_flag(p)
     p.add_argument("--model", required=True, help="HF repo id, or a local model directory")
     p.add_argument("--revision", default="main")
     p.add_argument("--out", required=True, help="result JSON path")
@@ -136,7 +138,10 @@ def main(argv: list[str] | None = None) -> None:
     except ImportError:
         progress = None
 
-    result = evaluate(logits_fn, encode, domains, settings, progress=progress, document_scores=args.document_scores)
+    result = evaluate(logits_fn, encode, domains, settings, progress=progress,
+                      document_scores=args.document_scores or bool(args.body_reference))
+    if args.body_reference:
+        add_body(result, logits_fn, tok, domains, settings, args.body_reference)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=1))

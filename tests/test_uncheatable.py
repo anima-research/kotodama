@@ -310,6 +310,17 @@ def test_cli_scores_with_the_checkpoints_recorded_tokenizer(tmp_path, monkeypatc
     measured = json.loads(evidence.read_text())
     assert measured["mean_bpb"] == json.loads(out.read_text())["mean_bpb"]
     assert len(measured["document_scores"]["domains"]["alpha"]) == len(DOCS["alpha"])
+    assert "body_scores" not in measured
+    U.main(["--checkpoint", str(ck), "--config-section", "smoke", "--attn-res-boundaries", "0,2", "--rope-fp32",
+            "--data-dir", str(data), "--domains", "alpha", "--chunk-size", "8", "--loss-precision", "fp32",
+            "--device", "cpu", "--body-reference", "self", "--out", str(evidence)])
+    trial = json.loads(evidence.read_text())
+    assert trial["mean_bpb"] == measured["mean_bpb"]
+    assert trial["document_scores"] == measured["document_scores"]
+    for detail, reference in zip(trial["body_scores"]["domains"]["alpha"],
+                                 measured["document_scores"]["domains"]["alpha"], strict=True):
+        assert detail["with_start"] + detail["excluded_nll"] == pytest.approx(reference["nll"])
+        assert detail["tokens"] == reference["tokens"] - detail["chunks"]
 
 
 # ── hm_backfill mapping ──────────────────────────────────────────────────────

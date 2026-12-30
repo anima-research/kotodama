@@ -79,3 +79,14 @@ def test_hf_and_batched_cli_document_records_are_optional(tmp_path, monkeypatch)
     rows = result["document_scores"]["domains"]["fixture"]
     assert [r["bytes"] for r in rows] == [len(text.encode()) for text in texts]
     assert result["mean_bpb"] == pytest.approx(8, abs=.1)
+    assert "body_scores" not in result
+    hf.main([*args, "--device", "cpu", "--body-reference", "self"])
+    repeat = json.loads(path.read_text())
+    assert repeat["mean_bpb"] == result["mean_bpb"]
+    assert repeat["document_scores"] == result["document_scores"]
+    body = repeat["body_scores"]
+    assert body["alignment"] == "tokens" and body["precision"] == "fp32" and body["start_id"] == 0
+    for row, full in zip(body["domains"]["fixture"], rows, strict=True):
+        assert row["sha256"] == full["sha256"]
+        assert row["tokens"] == full["tokens"] - 1
+        assert row["with_start"] == row["bare"]
