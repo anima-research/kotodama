@@ -167,11 +167,12 @@ def restore_position(dataset: Dataset, state: Record, record: Record | None, pol
     dataset.load_state_dict(state)
 
 
-def _validate_parent(state: Record) -> Record:
+def _validate_position(state: Record, token_delta: int) -> Record:
     """Validate the cursor against its original partitions, before any fresh partition is selected."""
     from kotodama.data.provenance import BYTES_PER_TOKEN
 
     order = _record(state)
+    total = 0
     for slot in ("primary", "secondary"):
         part = order[slot]
         if part is None:
@@ -187,9 +188,18 @@ def _validate_parent(state: Record) -> Record:
         position = state.get(slot) if "primary" in state else state
         if not isinstance(position, dict):
             raise ValueError("Missing parent stream cursor")
-        _cursor(position, n // (BYTES_PER_TOKEN * world * seq))
+        capacity = n // (BYTES_PER_TOKEN * world * seq)
+        _cursor(position, capacity)
+        total += (position["epoch"] * capacity + position["position"]) * world * seq
+    if total != token_delta:
+        raise ValueError(f"Data cursors cover {total} tokens since the last fork, expected {token_delta}")
     if "primary" in state:
         _counters(state, False)
+        n = state["n_total"]
+        opening = order["mix"]["window"]
+        window = n if opening is None else max(0, min(n, opening[1]) - opening[0])
+        if state["n_window"] != window or state["n_secondary"] != math.ceil(order["mix"]["fraction"] * window):
+            raise ValueError("Mix counters do not match the recorded fraction and window")
     return order
 
 
@@ -197,15 +207,16 @@ def _history(state: Record, step: int, tokens: int) -> tuple[Record, ...]:
     events = state.get("forks", [])
     if not isinstance(events, list):
         raise ValueError("Invalid data fork history")
-    last = -1
+    last, base = -1, 0
     for entry in events:
         if (not isinstance(entry, dict) or type(entry.get("step")) is not int
                 or not last < entry["step"] < step or type(entry.get("tokens_consumed")) is not int
-                or not 0 <= entry["tokens_consumed"] <= tokens or not isinstance(entry.get("parent_data"), dict)
-                or not isinstance(entry.get("initial_order"), str)):
+                or not base < entry["tokens_consumed"] < tokens or not isinstance(entry.get("parent_data"), dict)
+                or not isinstance(entry.get("initial_order"), str) or len(entry["initial_order"]) != 64
+                or any(c not in "0123456789abcdef" for c in entry["initial_order"])):
             raise ValueError("Invalid data fork history entry")
-        _validate_parent(entry["parent_data"])
-        last = entry["step"]
+        _validate_position(entry["parent_data"], entry["tokens_consumed"] - base)
+        last, base = entry["step"], entry["tokens_consumed"]
     return tuple(events)
 
 
@@ -231,16 +242,19 @@ def restore_training_data(dataset: Dataset, checkpoint: Record | None, record: R
     if type(step) is not int or step < 0 or type(tokens) is not int or tokens < 0:
         raise ValueError("Invalid step or token count on data resume")
     forks = _history(state, step, tokens)
-    if forks and "stream_record" not in state:
-        raise ValueError("Missing stream record on a data fork")
+    if fork_step is not None or forks:
+        if "tokens_consumed" not in checkpoint or tokens <= 0:
+            raise ValueError("A data fork needs a positive cumulative token count")
+        old = _validate_position(state, tokens - (forks[-1]["tokens_consumed"] if forks else 0))
     if fork_step is None or (forks and forks[-1]["step"] == fork_step):
+        if forks and policy == "require_same" and record and old["secondary"] != record["secondary"]:
+            raise ValueError("Cannot resume a data fork with a different secondary stream")
         restore_position(dataset, state, record, policy)
         return forks
     if step != fork_step:
         raise ValueError(f"Expected a data fork at checkpoint step {fork_step}, found step {step}")
     if record is None or not isinstance(dataset, (TokenizedDataset, MixedTokenDataset)):
         raise ValueError("A data fork requires file-backed inputs")
-    old = _validate_parent(state)
     for key in ("dp_size", "seq_len", "doc_masking"):
         if old["primary"].get(key) != record["primary"][key]:
             raise ValueError(f"A data fork cannot change {key}")

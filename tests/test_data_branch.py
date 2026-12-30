@@ -136,3 +136,55 @@ def test_fork_cannot_be_combined_with_an_incompatible_restart(monkeypatch, extra
 def test_fork_step_is_the_saved_step_not_the_number_of_updates(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["train", "--fork_data_at_step", "0"])
     assert parse_args().fork_data_at_step == 0
+
+def test_same_fork_does_not_implicitly_enable_a_supplement(tmp_path):
+    first = stream(tmp_path, "parent", 31)
+    take(first, 13)
+    child = stream(tmp_path, "child", 11)
+    event = restore(child, checkpoint(first, 12), 12)
+    take(child, 6)
+    saved = checkpoint(child, 18, event)
+    changed = MixedTokenDataset(child, stream(tmp_path, "extra", 819), .5)
+    for flag in (12, None):
+        with pytest.raises(ValueError, match="order|secondary"):
+            restore(changed, saved, flag)
+
+
+@pytest.mark.parametrize("field", ["missing clock", "wrong parent", "wrong child", "empty digest", "past clock"])
+def test_branch_accounting_agrees_with_the_consumed_tokens(tmp_path, field):
+    src = stream(tmp_path, "source", 10)
+    take(src, 33)
+    parent = checkpoint(src, 32)
+    child = stream(tmp_path, "fresh", 11)
+    events = restore(child, parent, 32)
+    take(child, 7)
+    saved = checkpoint(child, 39, events)
+    if field == "missing clock":
+        del parent["tokens_consumed"]
+    elif field == "wrong parent":
+        parent["data"]["position"] -= 1
+    elif field == "wrong child":
+        saved["data"]["position"] = 0
+    elif field == "empty digest":
+        saved["data"]["forks"][0]["initial_order"] = ""
+    else:
+        saved["data"]["forks"][0]["tokens_consumed"] = saved["tokens_consumed"]
+    before = child.state_dict()
+    with pytest.raises(ValueError):
+        restore(child, parent if field in ("missing clock", "wrong parent") else saved, 32)
+    assert child.state_dict() == before
+
+
+@pytest.mark.parametrize("field", ["n_window", "n_secondary", "n_total"])
+def test_mix_dose_cannot_move_without_the_data(tmp_path, field):
+    a = stream(tmp_path, "first", 1)
+    take(a, 4)
+    parent = checkpoint(a, 3)
+    m = MixedTokenDataset(stream(tmp_path, "a", 50), stream(tmp_path, "b", 33), .25, window=(2, 15))
+    events = restore(m, parent, 3)
+    take(m, 12)
+    state = checkpoint(m, 15, events)
+    assert restore(m, state, 3) == events
+    state["data"][field] -= 1
+    with pytest.raises(ValueError):
+        restore(m, state, 3)

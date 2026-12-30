@@ -1343,6 +1343,8 @@ def train(args: argparse.Namespace) -> None:
     ckpt_state = ckpt_mgr.load_latest(model, muon_opt, adamw_opt, device)
     if fork_step is not None and (ckpt_state is None or not ckpt_state.get("rank_rng")):
         raise ValueError("--fork_data_at_step requires a full checkpoint with per-rank random state")
+    if fork_step is not None and ckpt_state["step"] == fork_step and loop_end <= fork_step + 1:
+        raise ValueError("--fork_data_at_step needs at least one update past its anchor. Check --stop_at_step and the cumulative schedule")
     data_forks = data_resume.restore_training_data(dataset, ckpt_state, stream_record, mix_policy, fork_step)
     if _has_existing_ckpts and ckpt_state is None:
         raise RuntimeError("NCA initialization was skipped for full resume but no checkpoint could be loaded")
