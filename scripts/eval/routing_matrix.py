@@ -131,12 +131,9 @@ def step_of(path: str, meta: dict[str, Any]) -> int:
 def token_bin_sequences(path: str, seq_len: int, n_seqs: int) -> list[list[int]]:
     """``n_seqs`` windows of raw uint16 tokens (the training .bin format), evenly spaced
     over the file — deterministic, no BOS added (the stream is used as trained)."""
-    import numpy as np
-    data = np.memmap(path, dtype=np.uint16, mode="r")
-    if len(data) < seq_len * n_seqs:
-        raise SystemExit(f"{path}: {len(data)} tokens < {n_seqs} x {seq_len}")
-    stride = (len(data) - seq_len) // max(n_seqs - 1, 1)
-    return [data[i * stride:i * stride + seq_len].astype(np.int64).tolist() for i in range(n_seqs)]
+    from kotodama.data.provenance import probe_windows
+
+    return probe_windows(Path(path), seq_len, n_seqs).tolist()
 
 
 def build_sequences(domains: dict[str, list[str]], encode: Any, bos: int, seq_len: int,
@@ -168,18 +165,18 @@ def probe_identity(config: Any) -> tuple[str, int]:
     return digest or name, config.vocab_size
 
 
-def check_probe_bin(path: str, config: Any) -> None:
+def check_probe_bin(path: str, config: Any, seq_len: int) -> None:
     """Use the trainer's input policy, including its checks for a file-trained vocabulary."""
     from kotodama.training.train import validate_stream_tokenizers
 
-    validate_stream_tokenizers(argparse.Namespace(eval_data_path=path), config)
+    validate_stream_tokenizers(argparse.Namespace(eval_data_path=path, sequence_length=seq_len), config)
 
 
 def capture_sequences(args: argparse.Namespace, config: Any) -> dict[str, list[list[int]]]:
     from kotodama.eval.uncheatable import DEFAULT_DATASET, domain_tokenizer, load_domains
 
     if args.token_bin:
-        check_probe_bin(args.token_bin, config)
+        check_probe_bin(args.token_bin, config, args.seq_len)
         return {Path(args.token_bin).stem: token_bin_sequences(
             args.token_bin, args.seq_len, args.token_bin_seqs)}
     domains = load_domains(args.data_dir or os.environ.get("KOTODAMA_UNCHEATABLE_DATA", DEFAULT_DATASET))

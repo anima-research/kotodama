@@ -295,10 +295,10 @@ def cka_transition_scores(hiddens: list[torch.Tensor]) -> list[float]:
 
 def _probe(args: argparse.Namespace, device: str) -> torch.Tensor:
     if args.probe_bin:
-        data = np.memmap(args.probe_bin, dtype=np.uint16, mode="r")
-        stride = (len(data) - args.seq_len) // max(args.probe_seqs - 1, 1)
-        rows = [data[i * stride:i * stride + args.seq_len].astype(np.int64) for i in range(args.probe_seqs)]
-        return torch.tensor(np.stack(rows), device=device)
+        from kotodama.data.provenance import probe_windows
+
+        rows = probe_windows(Path(args.probe_bin), args.seq_len, args.probe_seqs, overlap=True)
+        return torch.tensor(rows, device=device)
     g = torch.Generator().manual_seed(args.seed)
     return torch.randint(0, 10002, (args.probe_seqs, args.seq_len), generator=g).to(device)
 

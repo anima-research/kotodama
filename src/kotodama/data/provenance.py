@@ -165,6 +165,30 @@ def stream_policy(stream: Path, requested: int | None = None) -> StreamPolicy:
                         data.get("stream_sha256"), recorded is not None, width)
 
 
+def probe_windows(path: Path, seq_len: int, count: int, *, overlap: bool = False) -> np.ndarray:
+    """Evenly spaced probe rows. Shuffle provenance restricts the set of legal start positions."""
+    if min(seq_len, count) <= 0:
+        raise ValueError("Probe row length and count must be positive")
+    policy = stream_policy(path)
+    policy.check_window(seq_len)
+    data = np.memmap(path, dtype=np.uint16, mode="r")
+    if len(data) < seq_len or (not overlap and len(data) < seq_len * count):
+        raise ValueError(f"Too few tokens in {path} for {count} probes of length {seq_len}")
+    if policy.shuffled_width is None:
+        stride = (len(data) - seq_len) // max(count - 1, 1)
+        starts = [i * stride for i in range(count)]
+    else:
+        width = policy.shuffled_width
+        step = 1 if overlap and count * seq_len > len(data) else seq_len
+        per_chunk = 1 + (width - seq_len) // step
+        available = (len(data) // width) * per_chunk
+        if available < count:
+            raise ValueError(f"Only {available} distinct probe starts fit inside the shuffled chunks of {path}")
+        offsets = [i * (available - 1) // max(count - 1, 1) for i in range(count)]
+        starts = [(k // per_chunk) * width + (k % per_chunk) * step for k in offsets]
+    return np.stack([data[i:i + seq_len] for i in starts]).astype(np.int64)
+
+
 def source_name(entry: str) -> str:
     """A ``sources`` entry as a source name: a path's file stem, a bare name unchanged."""
     return Path(entry).name.removesuffix(".bin")

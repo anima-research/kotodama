@@ -174,3 +174,23 @@ def test_base_server_uses_recorded_tokenizer_and_stop_id(tmp_path, monkeypatch):
     assert tok.encode("east west", add_special_tokens=False) == [2, 3]
     with pytest.raises(ValueError, match="ChatML"):
         server.load_model(str(ck), model_size="smoke", engine="reference", mode="chat", device="cpu")
+
+
+def test_evenly_spaced_probes_keep_each_window_in_one_chunk(tmp_path):
+    from kotodama.data.provenance import Provenance, provenance_path
+
+    path = tmp_path / "data.bin"
+    values = np.repeat(np.arange(1, 7, dtype=np.uint16), 8)
+    values.tofile(path)
+    args = argparse.Namespace(seq_len=4, probe_bin=str(path), probe_seqs=4)
+    assert any(len(set(row)) > 1 for row in matrix.token_bin_sequences(str(path), 4, 4))
+    Provenance(["source"], [6], 8, 42).save(provenance_path(path))
+    chosen = matrix.token_bin_sequences(str(path), 4, 4)
+    assert len(chosen) == 4 and all(len(set(row)) == 1 for row in chosen)
+    assert chosen == fit.npf._probe(args, "cpu").tolist()
+    assert chosen[0] == [1] * 4 and chosen[-1] == [6] * 4
+    with pytest.raises(ValueError, match="shuffled"):
+        matrix.token_bin_sequences(str(path), 16, 2)
+    args.seq_len = 16
+    with pytest.raises(ValueError, match="shuffled"):
+        fit.npf._probe(args, "cpu")

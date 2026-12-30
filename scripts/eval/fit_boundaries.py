@@ -196,7 +196,7 @@ def main() -> int:
         current = rmx.probe_identity(model.config)
         if probe is None:
             if args.probe_bin:
-                rmx.check_probe_bin(args.probe_bin, model.config)
+                rmx.check_probe_bin(args.probe_bin, model.config, args.seq_len)
                 probe = npf._probe(args, "cpu")
             else:
                 probe = probe_language(args, model.config)
