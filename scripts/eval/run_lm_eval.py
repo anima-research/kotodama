@@ -15,6 +15,8 @@ from pathlib import Path
 
 import torch
 
+from scripts.eval.merge_lmeval_shards import publish_results
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s: %(message)s",
@@ -23,6 +25,22 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 DEFAULT_TASKS = "hellaswag,piqa,arc_easy,arc_challenge,boolq,lambada_openai,winogrande,wikitext,copa,sciq"
+
+
+def checked_task_results(evaluation: dict, tasks: list[str]) -> dict:
+    """Check the standard battery by name. Other task groups can expand to named subtasks."""
+    rows = evaluation.get("results")
+    if not isinstance(rows, dict) or not rows or any(not isinstance(v, dict) or not v for v in rows.values()):
+        raise ValueError("Empty or malformed evaluation results")
+    required = set(tasks).intersection(DEFAULT_TASKS.split(","))
+    if not required <= rows.keys():
+        raise ValueError(f"Missing task results for {sorted(required - rows.keys())}")
+    if required == set(tasks) and rows.keys() != required:
+        raise ValueError(f"Unexpected task results for {sorted(rows.keys() - required)}")
+    # Detect unserializable or nonfinite results before any existing sweep output is replaced.
+    json.dumps(rows, allow_nan=False, default=str)
+    return rows
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -34,6 +52,9 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Checkpoint path(s), comma-separated for multiple",
     )
+    parser.add_argument("--labels", help="Unique comma-separated output names, one per checkpoint. "
+                        "Required for checkpoints with the same file stem.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing results for these labels")
     parser.add_argument(
         "--tasks",
         type=str,
@@ -101,7 +122,27 @@ def run_eval(args: argparse.Namespace) -> None:
     checkpoints = [p.strip() for p in args.checkpoint.split(",")]
     task_list = [t.strip() for t in args.tasks.split(",")]
     output_dir = Path(args.output_dir)
+    labels = ([v.strip() for v in args.labels.split(",")] if getattr(args, "labels", None) is not None
+              else [Path(p).stem for p in checkpoints])
+    if (len(labels) != len(checkpoints) or len(set(labels)) != len(labels)
+            or any(k in ("", ".", "..") or Path(k).name != k for k in labels)):
+        raise ValueError("Pass --labels with a unique, single-directory name for each checkpoint")
+    if not all(checkpoints) or not all(task_list) or len(set(task_list)) != len(task_list):
+        raise ValueError("Empty checkpoint, empty task or duplicated task in evaluation")
+    overwrite = getattr(args, "overwrite", False)
+    defer = overwrite and len(checkpoints) > 1
     output_dir.mkdir(parents=True, exist_ok=True)
+    outputs = [output_dir / label / "results.json" for label in labels]
+    if len(checkpoints) > 1:
+        outputs.append(output_dir / "comparison.json")
+    if len({p.resolve() for p in outputs}) != len(outputs):
+        raise ValueError("Output labels refer to the same location")
+    if len(checkpoints) > 1 and "comparison.json" in labels:
+        raise ValueError("The label comparison.json is reserved for sweep results")
+    if not overwrite:
+        for path in outputs:
+            if path.exists():
+                raise FileExistsError(f"{path} exists. Choose a new output directory, --labels or --overwrite.")
 
     from kotodama.presets import parse_boundaries
 
@@ -113,8 +154,8 @@ def run_eval(args: argparse.Namespace) -> None:
         attn_res_config = {"attn_res": False} if b is None else {"attn_res": True, "attn_res_boundaries": b}
     all_results: dict[str, dict] = {}
 
-    for ckpt_path in checkpoints:
-        ckpt_name = Path(ckpt_path).stem
+    failures = []
+    for ckpt_path, ckpt_name in zip(checkpoints, labels, strict=True):
         logger.info("Evaluating checkpoint: %s", ckpt_name)
 
         lm = None
@@ -143,15 +184,13 @@ def run_eval(args: argparse.Namespace) -> None:
 
             results = lm_eval.simple_evaluate(**eval_kwargs)
 
-            # Save full results
-            ckpt_dir = output_dir / ckpt_name
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            results_file = ckpt_dir / "results.json"
-
-            serializable = results.get("results", {})
-            with open(results_file, "w") as f:
-                json.dump(serializable, f, indent=2, default=str)
-            logger.info("Results saved to %s", results_file)
+            serializable = checked_task_results(results, task_list)
+            if all_results and serializable.keys() != next(iter(all_results.values())).keys():
+                raise ValueError("Task coverage differs between checkpoints")
+            if not defer:
+                results_file = output_dir / ckpt_name / "results.json"
+                publish_results(results_file, serializable, overwrite=overwrite)
+                logger.info("Results saved to %s", results_file)
 
             # Print summary
             print(f"\n{'=' * 60}")
@@ -169,6 +208,7 @@ def run_eval(args: argparse.Namespace) -> None:
             all_results[ckpt_name] = serializable
 
         except Exception:
+            failures.append(ckpt_name)
             logger.exception("Failed to evaluate %s", ckpt_path)
             continue
         finally:
@@ -177,6 +217,13 @@ def run_eval(args: argparse.Namespace) -> None:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+    if failures:
+        detail = "No results replaced." if defer else f"Successful results remain in {output_dir}."
+        raise RuntimeError(f"Evaluation failed for {failures}. {detail}")
+    if defer:
+        for name, rows in all_results.items():
+            publish_results(output_dir / name / "results.json", rows, overwrite=True)
 
     # Summary comparison if multiple checkpoints
     if len(all_results) > 1:
@@ -201,8 +248,7 @@ def run_eval(args: argparse.Namespace) -> None:
 
         # Save comparison
         comparison_file = output_dir / "comparison.json"
-        with open(comparison_file, "w") as f:
-            json.dump(all_results, f, indent=2, default=str)
+        publish_results(comparison_file, all_results, overwrite=overwrite)
         logger.info("Comparison saved to %s", comparison_file)
 
 

@@ -16,8 +16,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
+
+
+def publish_results(path: Path, results: dict, *, overwrite: bool = False) -> None:
+    """Publish complete JSON without replacing an earlier result unless requested."""
+    if not results:
+        raise ValueError("No results to publish")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+            staged = Path(file.name)
+            json.dump(results, file, indent=2, default=str, allow_nan=False)
+        if overwrite:
+            staged.replace(path)
+        else:
+            os.link(staged, path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -25,6 +46,8 @@ def main() -> int:
     parser.add_argument("--shard-root", type=Path, required=True,
                         help="Directory containing shard*/ subdirectories")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--expected-tasks", help="Require exactly these comma-separated task names")
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing merged result")
     args = parser.parse_args()
 
     shard_files = sorted(args.shard_root.glob("shard*/**/results.json"))
@@ -41,17 +64,23 @@ def main() -> int:
         except (json.JSONDecodeError, OSError) as e:
             print(f"ERROR: cannot read {f}: {e}", file=sys.stderr)
             return 1
+        if not isinstance(shard, dict) or not shard or any(not isinstance(v, dict) or not v for v in shard.values()):
+            print(f"ERROR: empty or malformed results in {f}", file=sys.stderr)
+            return 1
         for task, res in shard.items():
-            if task in merged and merged[task] != res:
-                print(f"ERROR: task '{task}' appears in multiple shards "
-                      f"with different results", file=sys.stderr)
+            if task in merged:
+                print(f"ERROR: task '{task}' appears in multiple shards", file=sys.stderr)
                 return 1
             merged[task] = res
         print(f"  {f}: {sorted(shard.keys())}")
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.output, "w") as fh:
-        json.dump(merged, fh, indent=2, default=str)
+    if args.expected_tasks is not None:
+        expected = {t.strip() for t in args.expected_tasks.split(",")}
+        if set(merged) != expected:
+            print(f"ERROR: missing tasks {sorted(expected - merged.keys())}, "
+                  f"unexpected tasks {sorted(merged.keys() - expected)}", file=sys.stderr)
+            return 1
+    publish_results(args.output, merged, overwrite=args.overwrite)
     print(f"Merged {len(shard_files)} shards, {len(merged)} tasks "
           f"-> {args.output}")
     return 0

@@ -41,23 +41,17 @@ if [ "${#GPU_ARR[@]}" -ne "${#SHARD_TASKS[@]}" ]; then
   exit 1
 fi
 
-mkdir -p "$ROOT/logs" "$SHARD_ROOT"
+mkdir -p "$ROOT/logs" "$(dirname "$SHARD_ROOT")"
+if ! mkdir "$SHARD_ROOT" 2>/dev/null; then
+  SHARD_ROOT="$(mktemp -d "${SHARD_ROOT}.XXXXXXXX")"
+fi
+echo "Shard results: $SHARD_ROOT"
 
 # Pre-decompress .zst once so the three shards don't race on it (the loader
 # also handles this atomically, but doing it here avoids 3x the work).
 if [[ "$CKPT" == *.zst ]]; then
   export TMPDIR="${TMPDIR:-$KOTODAMA_DATA_ROOT/tmp}"
-  DECOMP_DIR="$TMPDIR/kotodama_checkpoints"
-  # Key the cache on the SOURCE path, not the basename: every ladder arm ends in
-  # step_00014304.pt.zst, and a basename key silently scores one model twice.
-  SRC_KEY="$(readlink -f "$CKPT" | sha1sum | cut -c1-12)"
-  DECOMP="$DECOMP_DIR/${SRC_KEY}-$(basename "${CKPT%.zst}")"
-  if [ ! -f "$DECOMP" ] && [ ! -f "${CKPT%.zst}" ]; then
-    mkdir -p "$DECOMP_DIR"
-    echo "pre-decompressing $CKPT -> $DECOMP"
-    zstd -d "$CKPT" -o "$DECOMP.partial.$$" -f
-    mv "$DECOMP.partial.$$" "$DECOMP"
-  fi
+  python -c 'from kotodama.ckpt import decompress_cached; import sys; print(decompress_cached(sys.argv[1]))' "$CKPT"
 fi
 
 PIDS=()
@@ -75,7 +69,7 @@ for i in "${!SHARD_TASKS[@]}"; do
       ${EVAL_EXTRA_ARGS:-} \
       --batch-size "$BS" --device cuda:0 \
       --output-dir "$SHARD_ROOT/shard$N"
-  ) > "$ROOT/logs/lmeval_${STEM}_shard$N.log" 2>&1 &
+  ) > "$ROOT/logs/lmeval_$(basename "$SHARD_ROOT")_shard$N.log" 2>&1 &
   PIDS+=($!)
   sleep 2   # stagger .zst decompression / HF cache access
 done
@@ -84,7 +78,7 @@ echo "waiting on shards: ${PIDS[*]}"
 FAIL=0
 for i in "${!PIDS[@]}"; do
   if ! wait "${PIDS[$i]}"; then
-    echo "ERROR: shard$((i + 1)) failed — see logs/lmeval_${STEM}_shard$((i + 1)).log" >&2
+    echo "ERROR: shard$((i + 1)) failed — see logs/lmeval_$(basename "$SHARD_ROOT")_shard$((i + 1)).log" >&2
     FAIL=1
   fi
 done
@@ -101,5 +95,6 @@ if [ -f "$MERGED" ]; then
 fi
 python -m scripts.eval.merge_lmeval_shards \
   --shard-root "$SHARD_ROOT" \
+  --expected-tasks "$(IFS=,; echo "${SHARD_TASKS[*]}")" \
   --output "$MERGED"
 echo "DONE: $MERGED"
