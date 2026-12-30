@@ -345,3 +345,90 @@ def test_thread_metadata_survives_dedup_but_never_becomes_training_text(tmp_path
     tokenize_dir(kept, dest, tok, workers=0)
     ids = np.fromfile(dest / "stackexchange.bin", dtype=np.uint16)
     assert ids.tolist() == [vocab[word] for word in thread.text.split()] + [tok.eos_token_id]
+
+
+@pytest.mark.parametrize(
+    "defect, reason",
+    [
+        ("missing_license", "license"),
+        ("unclosed", "markup"),
+        ("missing_body", "post"),
+        ("author", "author"),
+        ("bad_comment", "comment"),
+        ("comment_license", "license"),
+    ],
+)
+def test_unreadable_thread_counted_once_as_an_indivisible_unit(tmp_path, defect, reason):
+    root = _fixture(tmp_path).parent
+    question = _post(1, 1, "Exclude the parent if an answer or comment is unusable. " * 9)
+    answer = _post(2, 2, "<p>An answer.</p>", parent=1)
+    other = _post(4, 1, "<p>Keep the separate question about a different meaning in a new sentence. </p>" * 7)
+    note = {
+        "Id": "1",
+        "PostId": "2",
+        "UserId": "1",
+        "Text": "A comment.",
+        "CreationDate": DAY,
+        "ContentLicense": LICENSE,
+    }
+    if defect == "missing_license":
+        answer.pop("ContentLicense")
+    elif defect == "unclosed":
+        answer["Body"] = "<p><code>incomplete"
+    elif defect == "missing_body":
+        answer.pop("Body")
+    elif defect == "author":
+        question["OwnerUserId"] = "invalid"
+    elif defect == "bad_comment":
+        note.pop("Text")
+    elif defect == "comment_license":
+        note.pop("ContentLicense")
+    _table(root / SITE / "Posts.xml", [question, answer, other])
+    _table(root / SITE / "Comments.xml", [note])
+    path = _pin(root)
+    with pytest.raises(SourceError):
+        api.ingest(_selected(path), tmp_path / "strict", workers=0)
+    selected = snapshot_spec(path, sites=(SITE,), drop_invalid_threads=True)
+    out = tmp_path / "counted"
+    stats = api.ingest(selected, out, workers=0, docs_per_chunk=1)
+    assert (stats.docs_in, stats.kept, stats.dropped) == (2, 1, 1)
+    assert stats.drop_reasons == {"snapshot_" + reason: 1}
+    (doc,) = [r for f in discover_chunks(out)["stackexchange"] for r in iter_records(f)]
+    assert doc.meta["thread_id"] == "4"
+    assert "Exclude the parent" not in doc.text
+    assert all(x["id"] == "4" for x in doc.meta["attribution"])
+    with pytest.raises(ValueError, match="inputs"):
+        api.ingest(_selected(path), out, workers=0, docs_per_chunk=1)
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "date", "identity", "empty"])
+def test_thread_mode_still_rejects_structural_errors(tmp_path, fault):
+    root = _fixture(tmp_path).parent
+    q = _post(7, 1, "<p>Some text.</p>")
+    if fault == "date":
+        q["LastEditDate"] = "2025-01-01"
+    _table(root / SITE / "Posts.xml", [] if fault == "empty" else [q, q] if fault == "duplicate" else [q])
+    spec = snapshot_spec(_pin(root), sites=(SITE,), drop_invalid_threads=True)
+    if fault == "identity":
+        _table(root / SITE / "Posts.xml", [q, _post(5, 2, "<p>A second question.</p>")])
+    with pytest.raises(SourceError):
+        api.ingest(spec, tmp_path / "out", workers=0)
+    assert not (tmp_path / "out" / "stackexchange.stats.json").exists()
+
+
+def test_thread_mode_cli_is_snapshot_specific_and_cap_counts_drops(tmp_path):
+    path = _fixture(tmp_path)
+    q = _post(7, 1, "<p>Broken thread.</p>", ContentLicense=" ")
+    _table(path.parent / SITE / "Posts.xml", [q, _post(8, 1, "<p>Later question.</p>")])
+    out = tmp_path / "out"
+    flags = ["--drop_invalid_threads", "--max_docs", "1", "--workers", "0", "--out_dir", str(out)]
+    assert api.main(["--preset", "stackexchange", *flags]) == 2
+    assert (
+        api.main(
+            ["--preset", "stackexchange", "--snapshot_manifest", str(_pin(path.parent)), "--config", SITE, *flags]
+        )
+        == 0
+    )
+    stats = api.IngestStats.load(out / "stackexchange.stats.json")
+    assert (stats.docs_in, stats.dropped, stats.kept) == (1, 1, 0)
+    assert stats.drop_reasons == {"snapshot_license": 1}

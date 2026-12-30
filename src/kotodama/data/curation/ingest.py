@@ -99,6 +99,10 @@ def process_batch(docs: list[RawDoc], out_path: Path, spec: SourceSpec,
     with ChunkWriter(out_path, zstd_level=zstd_level) as w:
         for doc in docs:
             st.docs_in += 1
+            if isinstance(doc, stackexchange.RejectedThread):
+                st.dropped += 1
+                drops[doc.reason] += 1
+                continue
             st.chars_in += len(doc.text)
             cleaned = clean_document(doc.text, min_chars=spec.min_chars, max_chars=spec.max_chars,
                                      scrub=spec.scrub_pii)
@@ -247,11 +251,15 @@ def build_spec(args: argparse.Namespace) -> SourceSpec:
         "scrub_pii": True if args.scrub else None,
     }
     snapshot = getattr(args, "snapshot_manifest", None)
+    drop_invalid = getattr(args, "drop_invalid_threads", False)
+    if drop_invalid and snapshot is None:
+        raise SourceError("--drop_invalid_threads requires --snapshot_manifest")
     if snapshot is not None:
         if args.preset != "stackexchange":
             raise SourceError("--snapshot_manifest requires --preset stackexchange")
-        return stackexchange.snapshot_spec(Path(snapshot), sites=overrides["configs"]).with_overrides(
-            name=args.name, **overrides)
+        return stackexchange.snapshot_spec(
+            Path(snapshot), sites=overrides["configs"], drop_invalid_threads=drop_invalid
+        ).with_overrides(name=args.name, **overrides)
     if args.preset:
         if args.preset not in PRESETS:
             raise SourceError(f"unknown preset {args.preset!r}; --list_presets shows them")
@@ -287,6 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     ov.add_argument("--config", action="append", help="HF config name or snapshot site (repeatable)")
     ov.add_argument("--snapshot_manifest", type=Path, help="Use the local extracted XML manifest with "
                     "--preset stackexchange. Read verified files in preset or selected site order.")
+    ov.add_argument("--drop_invalid_threads", action="store_true",
+                    help="For XML snapshots, count and omit whole threads with unusable content or attribution. "
+                         "Table, date and input integrity errors still stop the ingest.")
     ov.add_argument("--split")
     ov.add_argument("--text_field")
     ov.add_argument("--format")

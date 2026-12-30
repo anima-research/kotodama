@@ -78,6 +78,14 @@ fields for attribution. Tokenization reads only the text. The shared cleaner
 preserves leading code indentation, trims trailing spaces and limits runs
 of blank lines to one.
 
+By default an invalid thread stops the ingest. With `--drop_invalid_threads`
+a content error in any post or comment drops the whole thread. Each
+rejection counts once toward `--max_docs`. The `drop_reasons` field in the
+source stats lists the first defect in each rejected thread under
+`snapshot_post`, `snapshot_comment`, `snapshot_license`, `snapshot_author`
+or `snapshot_markup`. Table errors, timestamps after the capture date and
+file changes still stop the ingest.
+
 ### Train
 
 | task | command |

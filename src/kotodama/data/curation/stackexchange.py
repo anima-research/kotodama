@@ -93,7 +93,9 @@ def _snapshot(path: Path) -> Snapshot:
     return Snapshot(path, day, m["url"], m["comments"], m["files"], hashlib.sha256(raw).hexdigest())
 
 
-def snapshot_spec(manifest: Path, *, sites: tuple[str, ...] | None = None) -> SourceSpec:
+def snapshot_spec(
+    manifest: Path, *, sites: tuple[str, ...] | None = None, drop_invalid_threads: bool = False
+) -> SourceSpec:
     """Select an extracted snapshot with the filters and sites of the existing preset."""
     base = PRESETS["stackexchange"]
     info = _snapshot(manifest)
@@ -109,6 +111,7 @@ def snapshot_spec(manifest: Path, *, sites: tuple[str, ...] | None = None) -> So
             "snapshot_date": info.captured.isoformat(),
             "archive": info.url,
             "comments": info.comments,
+            **({"drop_invalid_threads": True} if drop_invalid_threads else {}),
         },
     )
 
@@ -117,6 +120,8 @@ def _plan(spec: SourceSpec) -> Snapshot:
     base = PRESETS["stackexchange"]
     if not spec.dataset or spec.adapter != ADAPTER:
         raise SourceError("Use the Stack Exchange snapshot adapter with its manifest")
+    if type(spec.options.get("drop_invalid_threads", False)) is not bool:
+        raise SourceError("drop_invalid_threads needs a boolean")
     info = _snapshot(Path(spec.dataset))
     if (
         info.sha256 != spec.options.get("snapshot_sha256")
@@ -188,6 +193,21 @@ def snapshot_inputs(spec: SourceSpec, out: Path) -> SnapshotInputs:
             raise SourceError(f"Snapshot file missing or changed: {path}")
     receipt.verify()
     return receipt
+
+
+class _InvalidThread(SourceError):
+    """A local content error. Structural and input verification failures always stop the ingest."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = "snapshot_" + reason
+
+
+@dataclass(frozen=True, kw_only=True)
+class RejectedThread(RawDoc):
+    """One empty record so the raw limit and the rejection counter cover the same set of threads."""
+
+    reason: str
 
 
 def _fence(text: str, minimum: int) -> str:
@@ -281,7 +301,7 @@ def markdown(text: str) -> str:
     parser.feed(text)
     parser.close()
     if parser.literal or parser.quotes:
-        raise SourceError("Unclosed code span or quotation in a snapshot post")
+        raise _InvalidThread("markup", "Unclosed code span or quotation in a snapshot post")
     return "".join(parser.parts).strip()
 
 
@@ -380,7 +400,7 @@ def _author(row: Row, kind: str) -> tuple[str | None, str | None]:
     prefix = "User" if kind == "comment" else "OwnerUser"
     user = row.get(prefix + "Id")
     if user is not None and not re.fullmatch(r"-?\d+", user):
-        raise SourceError("Invalid snapshot author id")
+        raise _InvalidThread("author", "Invalid snapshot author id")
     display = row.get("UserDisplayName" if kind == "comment" else "OwnerDisplayName")
     return user, display
 
@@ -398,7 +418,7 @@ def _thread(
     def record(row: Row, kind: str) -> None:
         field = "Text" if kind == "comment" else "Body"
         if not row.get(field, "").strip():
-            raise SourceError(f"Missing {field} on {kind} {row['Id']}")
+            raise _InvalidThread("comment" if kind == "comment" else "post", f"Missing {field} on {kind} {row['Id']}")
         uid, display = _author(row, kind)
         key = ("user", uid) if uid else ("display", display) if display else ("deleted", kind, row["Id"])
         label = authors.setdefault(key, f"username_{len(authors)}")
@@ -412,7 +432,7 @@ def _thread(
             url = f"https://{site}/questions/{cid}"
         license_id = row.get("ContentLicense", "").strip()
         if not re.fullmatch(r"CC BY-SA (?:2\.5|3\.0|4\.0)", license_id):
-            raise SourceError(f"Missing or unsupported ContentLicense on {kind} {cid}")
+            raise _InvalidThread("license", f"Missing or unsupported ContentLicense on {kind} {cid}")
         attribution.append(
             {
                 "id": cid,
@@ -449,7 +469,7 @@ def _thread(
 
     title = question.get("Title", "").strip()
     if not title or not question.get("Body"):
-        raise SourceError(f"Incomplete question {qid}")
+        raise _InvalidThread("post", f"Incomplete question {qid}")
     tags = question.get("Tags", "")
     terms = re.findall(r"<([^<>]+)>", tags) if "<" in tags else [s for s in tags.split("|") if s]
     parts = [
@@ -527,7 +547,13 @@ def _site(spec: SourceSpec, site: str, info: Snapshot) -> Iterator[RawDoc]:
                 continue
             replies = list(members("Posts", q["Id"]))
             comments = {r["Id"]: list(members("Comments", r["Id"])) for r in (q, *replies)}
-            yield _thread(spec, site, info, q, replies, comments)
+            try:
+                doc = _thread(spec, site, info, q, replies, comments)
+            except _InvalidThread as exc:
+                if not spec.options.get("drop_invalid_threads", False):
+                    raise
+                doc = RejectedThread("", reason=exc.reason)
+            yield doc
         if any(_identity(p) != identity for p, identity in before.items()):
             raise SourceError("Snapshot changed during thread assembly")
 
