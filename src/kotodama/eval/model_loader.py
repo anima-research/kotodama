@@ -169,10 +169,14 @@ def load_model(
         meta["tokens_consumed"] = state.get("tokens_consumed") if wrapped else None
 
     rec = ckpt.checked_model_record(state)
-    if rec.get("tokenizer"):
-        if config_path and cfg.get("tokenizer"):
-            ckpt.match_tokenizer(rec, cfg)
-        ckpt.match_tokenizer(rec, overrides or {})
+    # Preset vocab sizes are defaults. Explicit encoders must agree even on weights
+    # that use the implicit default. A verified local file can replace a stale path.
+    for stated in (cfg if config_path else None, attn_res_config):
+        if stated and ("tokenizer" in stated or "tokenizer_sha256" in stated):
+            ckpt.match_tokenizer(rec, stated)
+            if rec.get("tokenizer") and stated.get("tokenizer"):
+                rec = {**rec, "tokenizer": stated["tokenizer"]}
+    ckpt.match_tokenizer(rec, overrides or {})
     route = ckpt.match_routing(rec, cfg)
     ckpt.match_routing(rec, overrides)
     cfg.update(attn_res_geometry(attn_res_config, cleaned, published,

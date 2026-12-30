@@ -241,3 +241,44 @@ def test_eval_accepts_relocation_and_rejects_a_different_tokenizer(tok_json, tmp
     for kw in ({"tokenizer": str(moved), "tokenizer_sha256": "3" * 64}, {"tokenizer": "wrong/name"}):
         with pytest.raises(ValueError, match="tokenizer"):
             load_model(path, config_section="smoke", device="cpu", overrides=kw)
+
+
+def test_yaml_relocation_survives_record_application(tok_json, tmp_path, monkeypatch):
+    from kotodama.eval.model_loader import load_model
+
+    original = tmp_path / "original.json"
+    original.write_bytes(Path(tok_json).read_bytes())
+    model = _trained_with_tokenizer(original, monkeypatch)
+    weights = save_weights_only(tmp_path / "run", 4, model, tokens_consumed=256)
+    moved = original.rename(tmp_path / "moved.json")
+    config = tmp_path / "tiny.yaml"
+    shape = {**presets.shape("smoke"), "vocab_size": model.config.vocab_size, "tokenizer": str(moved)}
+    config.write_text(json.dumps({"tiny": shape}))
+    reloaded = load_model(weights, config_path=config, config_section="tiny", device="cpu",
+                          overrides={"attn_impl": "sdpa"})
+    assert presets.tokenizer_for(reloaded.config) == str(moved)
+    assert reloaded.config.tokenizer_sha256 == model.config.tokenizer_sha256
+    with pytest.raises(ValueError, match="tokenizer"):
+        load_model(weights, config_path=config, config_section="tiny", device="cpu",
+                   overrides={"tokenizer": "wrong/name"})
+    moved.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="tokenizer.*digest"):
+        load_model(weights, config_path=config, config_section="tiny", device="cpu")
+
+
+@pytest.mark.parametrize("source", ["yaml", "overrides", "attn_res_config"])
+def test_implicit_default_refuses_a_different_encoder(tmp_path, source):
+    from kotodama.eval.model_loader import load_model
+
+    shape = presets.shape("smoke")
+    weights = tmp_path / "plain.pt"
+    torch.save({"model": KotodamaModel(KotodamaModelConfig(**shape)).state_dict()}, weights)
+    changed = {"tokenizer": "other/encoder"}
+    if source == "yaml":
+        config = tmp_path / "model.yaml"
+        config.write_text(json.dumps({"smoke": {**shape, **changed}}))
+        kw = {"config_path": config}
+    else:
+        kw = {source: changed}
+    with pytest.raises(ValueError, match="tokenizer"):
+        load_model(weights, config_section="smoke", device="cpu", **kw)
