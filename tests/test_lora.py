@@ -235,6 +235,17 @@ def test_recorded_base_must_match_before_an_adapter_merge(tmp_path):
         lora.merge(alternate, new)
     assert torch.equal(alternate.layers[2].attn.q_proj.weight, before)
     assert lora.merge(_model(), new)["modules"] == 1
+    # A stated table must agree. A record without positional fields still checks other settings.
+    meta["base_model_record"]["rope_theta"] *= 2
+    (new / lora.META_FILE).write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="rope_theta"):
+        lora.merge(_model(), new)
+    for key in ("rope_theta", "max_position_embeddings"):
+        del meta["base_model_record"][key]
+    (new / lora.META_FILE).write_text(json.dumps(meta))
+    assert lora.merge(_model(), new)["modules"] == 1
+    with pytest.raises(ValueError, match="attn_res_boundaries"):
+        lora.merge(alternate, new)
     # Adapter metadata without the optional record remains usable.
     del meta["base_model_record"]
     (new / lora.META_FILE).write_text(json.dumps(meta))

@@ -43,7 +43,7 @@ ENGINE_FLAGS: tuple[str, ...] = (
     "regional", "autotune_min_rows",
 )
 # Optional settings are present only when enabled, so defaults preserve the existing keys.
-ENGINE_OPTIONS: tuple[str, ...] = ("rope_table_exact", "emulate_casts", "prefill_buckets")
+ENGINE_OPTIONS: tuple[str, ...] = ("rope_table_exact", "emulate_casts", "prefill_buckets", "max_position_embeddings")
 # Environment variables that change the kernels a compile emits.
 ENGINE_ENV: tuple[str, ...] = ("KOTODAMA_ATTNRES_EPS_FP64_COMPAT",)
 SOURCE_PACKAGE = Path(__file__).resolve().parents[1] / "model"

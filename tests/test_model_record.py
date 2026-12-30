@@ -16,12 +16,18 @@ def _cfg(**kw) -> KotodamaModelConfig:
     return KotodamaModelConfig(**presets.shape("smoke"), attn_impl="sdpa", use_liger=False, **kw)
 
 
-def test_a_default_model_records_nothing():
-    assert model_record(_cfg()) == {}
+def _positions():
+    return {"max_position_embeddings": presets.shape("smoke")["max_position_embeddings"],
+            "rope_theta": KotodamaModelConfig.rope_theta}
+
+
+def test_a_default_model_records_just_the_rotary_table():
+    assert model_record(_cfg()) == _positions()
 
 
 def test_numerics_switches_are_recorded_when_on():
-    assert model_record(_cfg(rope_fp32=True, rope_table_exact=True)) == {"rope_fp32": True, "rope_table_exact": True}
+    assert model_record(_cfg(rope_fp32=True, rope_table_exact=True)) == {
+        **_positions(), "rope_fp32": True, "rope_table_exact": True}
 
 
 def test_eval_loader_applies_the_weight_files_record(tmp_path):
@@ -32,7 +38,7 @@ def test_eval_loader_applies_the_weight_files_record(tmp_path):
     m = KotodamaModel(_cfg(rope_fp32=True, rope_table_exact=True))
     path = save_weights_only(tmp_path, 5, m, tokens_consumed=0)
     assert torch.load(path, map_location="cpu", weights_only=False)["model_record"] == {
-        "rope_fp32": True, "rope_table_exact": True}
+        **_positions(), "rope_fp32": True, "rope_table_exact": True}
     loaded = load_model(path, config_section="smoke", attn_res_config={"attn_res": False}, device="cpu",
                         overrides={"attn_impl": "sdpa", "use_liger": False})
     assert loaded.config.rope_fp32 and loaded.config.rope_table_exact
@@ -67,7 +73,7 @@ def test_published_config_only_supplies_declared_numerics(tmp_path):
     from kotodama import ckpt
 
     m = KotodamaModel(_cfg(rope_fp32=True, rope_table_exact=True))
-    cfg = {**presets.shape("smoke"), "rope_fp32": True, "rope_table_exact": True}
+    cfg = {**presets.shape("smoke"), **_positions(), "rope_fp32": True, "rope_table_exact": True}
     ckpt.save_hf_layout(m.state_dict(), tmp_path, cfg)
     path = tmp_path / "config.json"
     path.write_text(json.dumps({**cfg, "ffn_module": "test:factory", "unrelated": True}))
@@ -159,7 +165,7 @@ def test_explicit_default_policy_is_distinct_from_absent_metadata(tmp_path):
     scheduler = HybridScheduler(first, second, total_steps=8, warmup_steps=1)
     path = manager.save(3, m, first, second, scheduler)
     fields = torch.load(path, weights_only=True)["model_record"]
-    assert fields == {"rope_fp32": False, "rope_table_exact": False}
+    assert fields == {**_positions(), "rope_fp32": False, "rope_table_exact": False}
     from kotodama.eval.model_loader import load_model
 
     loaded = load_model(path, config_section="smoke", device="cpu", attn_res_config={"rope_fp32": True},

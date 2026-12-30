@@ -37,7 +37,7 @@ import torch.distributed as dist
 
 from kotodama.ckpt import (
     RECORDED_NUMERICS_FIELDS, ROUTING_EPS_FIELD, TrainingLineage, checked_model_record, config_digest,
-    match_routing, recorded_numerics, recorded_routing, snapshot_metadata, training_lineage,
+    match_routing, recorded_numerics, recorded_positions, recorded_routing, snapshot_metadata, training_lineage,
 )
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
 from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
@@ -247,11 +247,12 @@ def _vocabulary(config: Any) -> dict[str, Any]:
 def model_record(config: Any) -> dict[str, Any]:
     """Settings a preset cannot supply include routing geometry, the active pluggable modules and numerical
     switches (``RECORDED_NUMERICS_FIELDS``). The epsilon bit describes compiled Triton AttnRes routing.
-    Eager Triton and the functional decode engine have their own arithmetic. A plain model with default
-    numerics has an empty record. Loaders apply the record before building the model."""
+    Eager Triton and the functional decode engine have their own arithmetic. The rotary table length
+    can grow beyond a preset. Loaders need it and the frequency base to reconstruct the table."""
     if config is None:
         return {}
     out = {f: getattr(config, f) for f in EXTERNAL_MODULE_FIELDS if getattr(config, f, None) is not None}
+    out.update(recorded_positions(vars(config)))
     if getattr(config, "tokenizer", None):
         out.update(_vocabulary(config))
     if getattr(config, "attn_res", False):
@@ -281,6 +282,13 @@ def check_weight_routing(raw_model: torch.nn.Module, state: dict[str, Any]) -> d
 
     record = checked_model_record(state)
     config = getattr(raw_model, "config", None)
+    if "rope_theta" in record and record["rope_theta"] != getattr(config, "rope_theta", None):
+        raise ValueError("Weight import needs the recorded rope_theta")
+    if "max_position_embeddings" in record:
+        before, after = record["max_position_embeddings"], getattr(config, "max_position_embeddings", None)
+        if before != after:
+            # A length curriculum can resize the tables. Frequencies on the shared prefix stay fixed.
+            logger.warning("Resizing the rotary table from %s to %s positions for training", before, after)
     current = _vocabulary(config) if getattr(config, "tokenizer", None) else {}
     match_tokenizer(record, {"tokenizer": None, "tokenizer_sha256": None, **current})
     if recorded_routing(record):

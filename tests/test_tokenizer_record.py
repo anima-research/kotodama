@@ -62,13 +62,14 @@ def test_weight_file_records_tokenizer_and_vocab_and_reloads(tok_json, tmp_path)
     vocab = len(presets.load_tokenizer(tok_json))
     torch.manual_seed(0)
     m = KotodamaModel(KotodamaModelConfig(**kw, vocab_size=vocab, tokenizer=tok_json))
-    assert model_record(KotodamaModelConfig(**kw)) == {}
+    positions = {"max_position_embeddings": kw["max_position_embeddings"], "rope_theta": KotodamaModelConfig.rope_theta}
+    assert model_record(KotodamaModelConfig(**kw)) == positions
     blob = torch.load(save_weights_only(tmp_path, 3, m, tokens_consumed=0), weights_only=False)
     assert blob["model_record"] == {
-        "tokenizer": tok_json, "vocab_size": vocab,
+        **positions, "tokenizer": tok_json, "vocab_size": vocab,
         "tokenizer_sha256": hashlib.sha256(Path(tok_json).read_bytes()).hexdigest(),
     }
-    again = KotodamaModel(KotodamaModelConfig(**kw, **blob["model_record"]), init_weights=False)
+    again = KotodamaModel(KotodamaModelConfig(**{**kw, **blob["model_record"]}), init_weights=False)
     again.load_state_dict(blob["model"], strict=True)
     assert presets.tokenizer_for(again.config) == tok_json
 

@@ -59,6 +59,16 @@ def test_cache_separates_vocabulary_sizes_and_resolved_routes(monkeypatch, tmp_p
     assert len(set(shapes)) == len(shapes)
 
 
+def test_cache_distinguishes_rotary_table_shape_at_a_fixed_serving_limit(monkeypatch, tmp_path):
+    def key(**options):
+        return compile_cache.cache_key(_fields(monkeypatch, tmp_path, max_seq_len=4096, **options))
+
+    assert key() == key(max_position_embeddings=None)
+    assert len({key(), key(max_position_embeddings=8192), key(max_position_embeddings=32768)}) == 3
+    # Frequency changes the table values. The buffers are graph inputs.
+    assert key(rope_theta=10000.) == key(rope_theta=500000.)
+
+
 def test_artifacts_round_trip_and_bad_blobs_compile_cold(monkeypatch, tmp_path: Path) -> None:
     import torch
 

@@ -399,7 +399,9 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # model is built from the config's KotodamaModelConfig fields, and the strict weight load below checks it
         fields = {f.name for f in dataclass_fields(KotodamaModelConfig)}
         model_cfg = {key: value for key, value in cfg_saved.items() if key in fields}
-        model_cfg.update(ckpt.recorded_tokenizer(ckpt.checked_model_record(loaded)))
+        rec = ckpt.checked_model_record(loaded)
+        model_cfg.update(ckpt.recorded_tokenizer(rec))
+        model_cfg.update(ckpt.recorded_positions(rec))
         ignored = sorted(set(cfg_saved) - fields)
         if ignored:
             logger.info("Strands checkpoint config: keys outside KotodamaModelConfig, left out of the model: %s", ignored)
@@ -562,6 +564,9 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         store_fields = compile_cache.key_fields({
             "model_size": model_size, "vocab_size": config.vocab_size,
             "rope_fp32": config.rope_fp32, "rope_table_exact": config.rope_table_exact,
+            # The decode engine keeps the full table even under a shorter serving limit.
+            "max_position_embeddings": (config.max_position_embeddings
+                                        if config.max_position_embeddings != _max_seq_len else None),
             "attn_res": _attn_res_override,
             "routing": ckpt.recorded_routing(vars(config)) if config.attn_res else None,
             "attnres_eps_fp64_compat": routing_eps_compat(config),

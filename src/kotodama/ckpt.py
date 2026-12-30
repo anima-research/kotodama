@@ -128,6 +128,22 @@ ROUTING_EPS_FIELD = "attnres_eps_fp64_compat"
 RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact", ROUTING_EPS_FIELD)
 
 
+def recorded_positions(values: dict[str, Any]) -> dict[str, int | float]:
+    """Read the rotary table length and frequency base independently of the table precision."""
+    out: dict[str, int | float] = {}
+    if "max_position_embeddings" in values:
+        size = values["max_position_embeddings"]
+        if type(size) is not int or size <= 0:
+            raise ValueError("max_position_embeddings must be a positive integer")
+        out["max_position_embeddings"] = size
+    if "rope_theta" in values:
+        theta = values["rope_theta"]
+        if type(theta) not in (int, float) or not math.isfinite(theta) or theta <= 0:
+            raise ValueError("rope_theta must be finite and positive")
+        out["rope_theta"] = theta
+    return out
+
+
 def recorded_numerics(values: dict[str, Any]) -> dict[str, bool]:
     """Read numerical switches. An explicit false epsilon mode also overrides a process default."""
     result: dict[str, bool] = {}
@@ -253,6 +269,7 @@ def checked_model_record(state: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Unsupported model_record fields: {names}. Load with a compatible Kotodama version.")
         recorded_numerics(rec)  # the numerical switches must be booleans
         recorded_tokenizer(rec)
+        recorded_positions(rec)
     return rec
 
 
@@ -302,6 +319,7 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
     # A config also contains release metadata. Only recognized forward fields enter the record.
     switches = {k: v for k, v in cfg.items() if k != ROUTING_EPS_FIELD or v is not None}
     rec: dict[str, Any] = dict(recorded_numerics(switches))
+    rec.update(recorded_positions(cfg))
     if "routing_record_version" in cfg:
         if type(cfg["routing_record_version"]) is not int or cfg["routing_record_version"] != 1:
             raise ValueError("Unsupported routing_record_version")
@@ -755,6 +773,7 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
         size = preset
     else:
         raise ValueError("the checkpoint carries no config: pass --model_size <preset>")
+    model_cfg.update(recorded_positions(rec))
     model_cfg.update(recorded_numerics(rec))
     model_cfg.update(recorded_tokenizer(rec))
     if rope_fp32:

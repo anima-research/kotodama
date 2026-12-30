@@ -135,13 +135,17 @@ def merge(model: torch.nn.Module, directory: str | Path) -> dict[str, Any]:
     directory = Path(directory)
     meta = json.loads((directory / META_FILE).read_text())
     if "base_model_record" in meta:
-        from kotodama.ckpt import match_tokenizer
+        from kotodama.ckpt import match_tokenizer, recorded_positions
         from kotodama.training.checkpoint import model_record
 
         expected = meta["base_model_record"]
         if not isinstance(expected, dict):
             raise ValueError("The adapter's base_model_record must be a dictionary")
         actual = model_record(getattr(model, "config", None))
+        # A legacy adapter cannot attest to unrecorded rotary settings.
+        for key in recorded_positions(actual):
+            if key not in expected:
+                del actual[key]
         if expected.get("tokenizer_sha256") and actual.get("tokenizer_sha256"):
             match_tokenizer(expected, actual)
             expected = {**expected, "tokenizer": actual["tokenizer"]}
