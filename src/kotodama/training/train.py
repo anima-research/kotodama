@@ -78,6 +78,7 @@ from kotodama.training.checkpoint import (
     SIGTERMHandler,
     ShardedCheckpointManager,
     TokenThresholds,
+    averaging_recipe,
     capture_rank_rng,
     check_weight_routing,
     load_checkpoint_file,
@@ -85,6 +86,7 @@ from kotodama.training.checkpoint import (
     parse_token_count,
     restore_rank_rng,
     save_weights_only,
+    start_trajectory,
 )
 from kotodama.training.inloop import InloopConfig, InloopEvaluator
 from kotodama.training.fsdp import is_dtensor, replicate_group, tensor_stats
@@ -1488,6 +1490,10 @@ def train(args: argparse.Namespace) -> None:
                 logger.info("Geo monitor sharded over %d ranks", dist.get_world_size())
 
     # The model, optimizers, data and probe own their live state. Release the checkpoint's extra device copy.
+    recipe = averaging_recipe(config, scheduler, stream_record, vars(args))
+    new_order = ckpt_state is not None and fork_step == ckpt_state["step"]
+    lineage = start_trajectory(ckpt_state, recipe=recipe,
+                               reset=new_order or getattr(args, "reset_rng_on_resume", False))
     resume_rng = ckpt_state.get("rank_rng") if ckpt_state is not None else None
     del ckpt_state
 
@@ -1601,7 +1607,8 @@ def train(args: argparse.Namespace) -> None:
 
     def _checkpoint_extra() -> dict[str, Any]:
         # All ranks contribute, including those that do not write the model or its shards.
-        extra: dict[str, Any] = {"rank_rng": capture_rank_rng(device)}
+        extra: dict[str, Any] = {"rank_rng": capture_rank_rng(device), "training_lineage": lineage,
+                                 "averaging_recipe": recipe}
         if monitor is not None and monitor._probe_batch is not None:
             extra["probe_batch"] = monitor._probe_batch.cpu()
         return extra
@@ -2122,7 +2129,7 @@ def train(args: argparse.Namespace) -> None:
 
         if weight_saves is not None and weight_saves.due(tokens_consumed):
             save_weights_only(Path(args.checkpoint_dir) / "weights", step, model,
-                              tokens_consumed, rank=rank)
+                              tokens_consumed, rank=rank, lineage=lineage, phase=scheduler.phase(step))
         if anchor_saves is not None and anchor_mgr is not None and anchor_saves.due(tokens_consumed):
             anchor_mgr.save(
                 step=step, model=model, muon_opt=muon_opt, adamw_opt=adamw_opt,

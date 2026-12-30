@@ -483,3 +483,70 @@ def test_full_resume_reproduces_the_next_optimizer_draw_with_a_periodic_eval(cpu
     checkpoint = torch.load(tmp_path / "split" / "step_00000005.pt", weights_only=True)
     assert checkpoint["rank_rng"]["version"] == 1
     assert len(checkpoint["rank_rng"]["ranks"]) == 1
+
+
+def test_scheduled_averages_across_restart_and_refuse_warm_import(cpu_args, tmp_path):
+    from kotodama import ckpt
+    from kotodama.training import train as tr
+
+    args = cpu_args
+    args.save_schedule = "32:end"
+    args.total_steps = 6
+    args.warmup_steps = 1
+    args.decay_start_pct = .7
+    args.stop_at_step = 3
+    tr.train(args)
+    args.stop_at_step = None
+    tr.train(args)
+    snapshots = sorted((tmp_path / "run/weights").glob("*.pt"))
+    assert len(snapshots) == 6
+    reads = [ckpt.load(p) for p in snapshots]
+    assert [r["snapshot"]["phase"] for r in reads] == ["warmup", "plateau", "plateau", "plateau", "decay", "decay"]
+    assert [len(r["training_lineage"]) for r in reads] == [1, 1, 1, 2, 2, 2]
+    assert reads[3]["training_lineage"][1][1:] == (3, 96)
+    out = ckpt.load(ckpt.average(snapshots[1:4], tmp_path / "p.pt"))
+    assert out["average"]["steps"] == [1, 2, 3]
+    decayed = ckpt.load(ckpt.average(snapshots[4:], tmp_path / "d.pt"))
+    assert decayed["average"]["phase"] == "decay"
+    with pytest.raises(ValueError, match="phase"):
+        ckpt.average(snapshots[3:], tmp_path / "mixed.pt")
+    args.checkpoint_dir = str(tmp_path / "warm")
+    args.resume_warm = str(snapshots[1])
+    args.stop_at_step = 4
+    tr.train(args)
+    changed = sorted((tmp_path / "warm/weights").glob("*.pt"))[-1]
+    with pytest.raises(ValueError, match="lineage"):
+        ckpt.average([snapshots[1], changed], tmp_path / "bad.pt")
+
+
+@pytest.mark.parametrize("change", ["lr", "skip_decay", "rng", "batch"])
+def test_a_changed_training_regime_resets_the_averaging_window(cpu_args, tmp_path, change):
+    from kotodama import ckpt
+    from kotodama.training import train as tr
+
+    args = cpu_args
+    args.save_schedule = "32:end"
+    args.total_steps = 8
+    args.warmup_steps = 1
+    args.decay_start_pct = 1.
+    args.stop_at_step = 3
+    tr.train(args)
+    first = sorted((tmp_path / "run/weights").glob("*.pt"))[-1]
+    if change == "lr":
+        args.adamw_lr *= 2
+    elif change == "skip_decay":
+        args.decay_start_pct = .25
+        args.stop_at_step = 5
+        tr.train(args)
+        args.decay_start_pct = 1.
+    elif change == "rng":
+        args.reset_rng_on_resume = True
+    else:
+        args.global_batch_tokens *= 2
+    args.stop_at_step = None
+    tr.train(args)
+    *_, left, end = sorted((tmp_path / "run/weights").glob("*.pt"))
+    assert ckpt.load(first)["snapshot"]["phase"] == ckpt.load(end)["snapshot"]["phase"] == "plateau"
+    with pytest.raises(ValueError, match="lineage"):
+        ckpt.average([first, end], tmp_path / "mixed.pt")
+    ckpt.average([left, end], tmp_path / "valid.pt")

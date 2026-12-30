@@ -224,6 +224,26 @@ Other run-shape flags:
 | `--mix_data_path`, `--mix_fraction`, `--mix_window START:END` | interleave a second token stream at an exact token fraction (token-debt scheduler, resumable), optionally only inside a global-token window |
 | `--data_seed` | data-order seed, independent of the init `--seed` (default: `--seed`) |
 
+### Reading a rolling weight average
+
+`python -m kotodama.ckpt average mean.pt <earliest.pt> <next.pt> [<later.pt> ...]`
+takes at least two scheduled snapshots from `weights/`, in increasing step order.
+A typical check compares the current snapshot with the mean of the five or nine
+most recent snapshots. Each input receives the same weight. The command reads one
+file at a time, averages tied parameters once in fp32 and writes their original
+dtypes. It records the source steps and token counts. The output holds weights
+only and can be scored like any other model checkpoint.
+
+A plateau average under a warmup–stable–decay schedule smooths the fluctuations
+at constant learning rate. A decay average describes a model that is already
+cooling. Each average stays in one phase and one training history. A full restart
+with the same settings can extend that history. A deliberate data fork, a new
+learning-rate schedule, a change of batch size or a reset of the random state
+starts a fresh window. Separate branches and weight-only imports cannot be
+pooled. The command checks the model settings, tokenizer and routing.
+Snapshots without a training history cannot establish continuity. They remain
+usable for ordinary evaluation.
+
 ### Training length and shuffled chunks
 
 A training row has to fit inside a contiguous chunk. An 8,192-token chunk can

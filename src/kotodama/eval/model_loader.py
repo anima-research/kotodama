@@ -135,7 +135,7 @@ def load_model(
             any field left out is decided by :func:`attn_res_geometry`.
         device: Target device for the model.
         meta: If given, filled with the checkpoint's bookkeeping (``step``,
-            ``tokens_consumed``; None when the file does not carry them).
+            ``tokens_consumed``, and ``average`` for averaged weights).
         overrides: Extra KotodamaModelConfig fields applied last, independent of
             the AttnRes handling (e.g. ``{"rope_fp32": True}`` for the ladder arms).
 
@@ -167,6 +167,10 @@ def load_model(
         wrapped = isinstance(state, dict) and "model" in state
         meta["step"] = state.get("step") if wrapped else None
         meta["tokens_consumed"] = state.get("tokens_consumed") if wrapped else None
+        if wrapped and "average" in state:
+            meta["average"] = state["average"]
+        else:
+            meta.pop("average", None)
 
     rec = ckpt.checked_model_record(state)
     # Preset vocab sizes are defaults. Explicit encoders must agree even on weights

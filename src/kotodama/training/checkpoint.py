@@ -36,8 +36,8 @@ import torch
 import torch.distributed as dist
 
 from kotodama.ckpt import (
-    RECORDED_NUMERICS_FIELDS, ROUTING_EPS_FIELD, checked_model_record, match_routing, recorded_numerics,
-    recorded_routing,
+    RECORDED_NUMERICS_FIELDS, ROUTING_EPS_FIELD, TrainingLineage, checked_model_record, config_digest,
+    match_routing, recorded_numerics, recorded_routing, snapshot_metadata, training_lineage,
 )
 from kotodama.training.fsdp import full_model_state_dict, is_dtensor, is_fsdp2
 from kotodama.training.tensor_parallel import has_tp_shards, tp_full_states, tp_local_states
@@ -314,12 +314,51 @@ def _check_resume_record(raw_model: torch.nn.Module, saved: dict[str, Any], *, s
         raise ValueError(error)
 
 
+def averaging_recipe(config: Any, scheduler: Any, stream: dict[str, Any] | None,
+                     options: dict[str, Any]) -> str:
+    """Settings whose change at a full restart starts a separate series of weight snapshots."""
+    from kotodama.data.curation.manifest import fingerprint
+
+    fields = {"global_batch_tokens", "micro_batch_size", "sequence_length", "gradient_clip", "clip_norm_fp32",
+              "batch_ramp_initial", "batch_ramp_pct", "doc_masking", "balance_windows"}
+    if stream is None:
+        fields.update(("data_seed", "seed"))
+    knobs = {k: v for k, v in options.items() if k in fields or
+             k.startswith(("adamw_", "muon_", "attn_lr_", "attnres_query_"))}
+    return fingerprint({"config": config_digest(config), "schedule": _scheduler_state(scheduler),
+                        "input": stream, "settings": knobs})
+
+
+def start_trajectory(restored: dict[str, Any] | None, *, recipe: str | None = None,
+                     reset: bool = False) -> TrainingLineage:
+    """A full restart can extend a compatible history. A new treatment starts at the resume point.
+
+    Segment IDs use the OS random source, independent of the model and sampler. A checkpoint
+    without history can resume but cannot establish continuity with any earlier snapshot.
+    """
+    origin = None
+    if restored is not None:
+        origin = {k: restored.get(k) for k in ("step", "tokens_consumed", "training_lineage", "averaging_recipe")}
+    reports = _reports((uuid.uuid4().hex, origin, recipe, reset))
+    if any(report[1:] != (origin, recipe, reset) for report in reports):
+        raise ValueError("Cannot continue from different training lineage or settings across ranks")
+    segment = reports[0][0]
+    if origin is None:
+        return ((segment, 0, 0),)
+    compatible = not reset and recipe == origin["averaging_recipe"] and origin["training_lineage"] is not None
+    history = training_lineage(origin) if compatible else ()
+    return (*history, (segment, origin["step"] + 1, origin["tokens_consumed"] or 0))
+
+
 def save_weights_only(
     directory: str | Path,
     step: int,
     model: torch.nn.Module,
     tokens_consumed: int,
     rank: int = 0,
+    *,
+    lineage: TrainingLineage | None = None,
+    phase: str | None = None,
 ) -> Optional[Path]:
     """Model-only checkpoint in the ``kotodama.ckpt`` format (``{"model", "step",
     "tokens_consumed"}``) — the formation-ladder cadence save. Never pruned.
@@ -345,6 +384,11 @@ def save_weights_only(
             tmp = path.with_suffix(".tmp")
             saved = {"model": full_sd if full_sd is not None else raw.state_dict(), "step": step,
                      "tokens_consumed": tokens_consumed}
+            if lineage is not None:
+                if phase is None:
+                    raise ValueError("A scheduled snapshot needs its learning-rate phase")
+                saved["training_lineage"] = lineage
+                saved["snapshot"] = snapshot_metadata(raw, phase)
             torch.save(_add_model_record(saved, raw), tmp)
             tmp.rename(path)
             logger.info("Weights saved: %s (%.1fs, %.2fB tokens)",

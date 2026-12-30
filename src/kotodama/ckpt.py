@@ -24,6 +24,7 @@ before it returns.
 
 CLI:
   python -m kotodama.ckpt info   <name-or-path>
+  python -m kotodama.ckpt average <out> <earliest> <next> [<later> ...]
   python -m kotodama.ckpt strip  <name-or-path> <out> [--bf16]    (<out> ending .zst is compressed)
   python -m kotodama.ckpt export <name-or-path> <out-dir> [--model_size <preset>] [--rope_fp32] [--name <name>]
   python -m kotodama.ckpt list
@@ -35,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import math
 import os
@@ -326,18 +328,19 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
     return result
 
 
-def load(path: str | Path) -> dict[str, Any]:
+def load(path: str | Path, *, mmap_weights: bool = False) -> dict[str, Any]:
     """Load a checkpoint dict. ``.zst`` streams through a temp file so the
     compressed bytes, decompressed bytes, and tensors are never all in RAM.
     Published weights (a directory, or ``hf:REPO[@REVISION]``) load through
-    :func:`load_hf_layout`."""
+    :func:`load_hf_layout`. For native weight files, ``mmap_weights`` maps storages on demand
+    with the restricted weight loader. This lets a reader inspect metadata before touching a large model."""
     if is_hf_ref(path):
         return load_hf_layout(fetch_hf(str(path)))
     if is_hf_layout(path):
         return load_hf_layout(path)
     path = resolve(path)
     if path.suffix != ".zst":
-        return torch.load(path, map_location="cpu", weights_only=False)
+        return torch.load(path, map_location="cpu", weights_only=mmap_weights, mmap=mmap_weights)
 
     import zstandard as zstd
 
@@ -348,7 +351,7 @@ def load(path: str | Path) -> dict[str, Any]:
             temp_path = Path(temp_file.name)
             with path.open("rb") as source, zstd.ZstdDecompressor().stream_reader(source) as reader:
                 shutil.copyfileobj(reader, temp_file, length=16 * 1024 * 1024)
-        return torch.load(temp_path, map_location="cpu", weights_only=False)
+        return torch.load(temp_path, map_location="cpu", weights_only=mmap_weights, mmap=mmap_weights)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -402,6 +405,7 @@ def info(path: str | Path) -> dict[str, Any]:
         "file_gb": round(path.stat().st_size / 2**30, 2),
         "keys": sorted(k for k in ckpt if k != "model") if "model" in ckpt else [],
         "step": ckpt.get("step"),
+        **({"average": ckpt["average"]} if "average" in ckpt else {}),
         "tokens_consumed": ckpt.get("tokens_consumed"),
         "params_b": round(sum(t.numel() for t in tensors) / 1e9, 4),
         "dtypes": sorted({str(t.dtype) for t in tensors}),
@@ -425,6 +429,16 @@ def strip(src: str | Path, dst: str | Path, *, bf16: bool = False) -> Path:
     out = {"model": state, "step": ckpt.get("step"), "tokens_consumed": ckpt.get("tokens_consumed")}
     if "model_record" in ckpt:
         out["model_record"] = ckpt["model_record"]
+    if "average" in ckpt:
+        out["average"] = ckpt["average"]
+    return _write_model_only(out, dst)
+
+
+def _write_model_only(out: dict[str, Any], dst: Path) -> Path:
+    """Publish atomically without replacing any existing file."""
+    if dst.exists():
+        raise FileExistsError(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     # The plain sibling of a compressed destination can be the source itself.
     # A same-filesystem link publishes the complete file without replacing a concurrent writer.
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".strip-") as temp:
@@ -435,9 +449,177 @@ def strip(src: str | Path, dst: str | Path, *, bf16: bool = False) -> Path:
             if shutil.which("zstd") is None:
                 raise RuntimeError("zstd not on PATH")
             ready = plain.with_suffix(".pt.zst")
-            subprocess.run(["zstd", "-T0", "-q", str(plain), "-o", str(ready)], check=True)
+            subprocess.run(["zstd", "-T1" if "average" in out else "-T0", "-q", str(plain), "-o", str(ready)], check=True)
         os.link(ready, dst)
     return dst
+
+
+# A segment starts at an update and the number of input tokens consumed before that update.
+TrainingLineage = tuple[tuple[str, int, int], ...]
+
+
+def _hex(value: Any, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def training_lineage(payload: dict[str, Any]) -> TrainingLineage:
+    """A full restart extends the history at the loaded step. Sibling histories diverge after their shared prefix."""
+    data = payload.get("training_lineage")
+    step, tokens = payload.get("step"), payload.get("tokens_consumed")
+    if not isinstance(data, tuple) or not data or type(step) is not int or type(tokens) is not int:
+        raise ValueError("Missing or invalid checkpoint lineage")
+    seen: set[str] = set()
+    previous_step = previous_tokens = -1
+    for segment in data:
+        if not isinstance(segment, tuple) or len(segment) != 3:
+            raise ValueError("Malformed checkpoint lineage segment")
+        key, start, consumed = segment
+        if (not _hex(key, 32) or key in seen or type(start) is not int or type(consumed) is not int
+                or not previous_step < start <= step or not previous_tokens < consumed < tokens
+                or (start == 0 and consumed != 0)):
+            raise ValueError("Invalid step or token order in checkpoint lineage")
+        seen.add(key)
+        previous_step, previous_tokens = start, consumed
+    return data
+
+
+def config_digest(config: Any) -> str:
+    """Pin effective model settings independently of the tokenizer file's location."""
+    cfg = asdict(config)
+    if cfg.get("tokenizer_sha256"):
+        cfg.pop("tokenizer")  # a file path may change without changing the encoder
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def snapshot_metadata(model: torch.nn.Module, phase: str) -> dict[str, Any]:
+    return {"version": 1, "phase": phase, "config_sha256": config_digest(model.config),
+            "aliases": parameter_aliases(model)}
+
+
+def _check_snapshot(payload: dict[str, Any]) -> tuple[dict[str, Any], TrainingLineage, dict[str, Any]]:
+    required = {"model", "step", "tokens_consumed", "snapshot", "training_lineage"}
+    if not required <= payload.keys() <= required | {"model_record"}:
+        raise ValueError("Use original scheduled weight snapshots with training lineage, without optimizer state")
+    meta = payload["snapshot"]
+    if (not isinstance(meta, dict) or set(meta) != {"version", "phase", "config_sha256", "aliases"}
+            or type(meta["version"]) is not int or meta["version"] != 1 or not _hex(meta["config_sha256"], 64)
+            or meta["phase"] not in ("warmup", "plateau", "decay") or not isinstance(meta["aliases"], dict)):
+        raise ValueError("Invalid snapshot metadata")
+    rec = dict(checked_model_record(payload))
+    recorded_routing(rec)
+    if rec.get("tokenizer_sha256"):
+        rec["tokenizer"] = TOKENIZER_FILE  # compare the digest, verify the last usable path at publication
+    elif str(rec.get("tokenizer", "")).endswith(".json"):
+        raise ValueError("A file tokenizer needs a digest for averaging")
+    return meta, training_lineage(payload), rec
+
+
+@torch.no_grad()
+def average(snapshots: list[str | Path], dst: str | Path) -> Path:
+    """Uniform fp32 mean of one trajectory's scheduled snapshots in one learning-rate phase.
+
+    Inputs are read in increasing update order, one weight file at a time. A restart's first step
+    bounds which parent weights can precede it. Each tied parameter has one accumulator. Buffers with
+    discrete values must be identical. The output has the input dtypes and is for evaluation.
+    """
+    if len(snapshots) < 2:
+        raise ValueError("A mean needs at least two weight snapshots")
+    dest = Path(dst)
+    if dest.exists():
+        raise FileExistsError(dest)
+    # A power of two keeps low-precision additions in fp32 range without rounding normal inputs.
+    divisor = float(1 << (len(snapshots) - 1).bit_length())
+    acc: dict[str, torch.Tensor] = {}
+    dtypes: dict[str, torch.dtype] = {}
+    steps: list[int] = []
+    counts: list[int] = []
+    previous: TrainingLineage = ()
+    meta: dict[str, Any] = {}
+    baseline: dict[str, Any] = {}
+    final_record: dict[str, Any] = {}
+
+    def consume(path: Path) -> None:
+        nonlocal previous, meta, baseline, final_record
+        payload = load(path, mmap_weights=True)
+        incoming, history, rec = _check_snapshot(payload)
+        step, tokens = payload["step"], payload["tokens_consumed"]
+        if steps:
+            if step <= steps[-1] or tokens <= counts[-1]:
+                raise ValueError("Supply snapshots in increasing step and token order")
+            if history[:len(previous)] != previous:
+                raise ValueError("Snapshots have different training lineage")
+            if len(history) > len(previous):
+                _, start, consumed = history[len(previous)]
+                if (steps[-1] >= start or counts[-1] > consumed
+                        or (steps[-1] + 1 == start) != (counts[-1] == consumed)):
+                    raise ValueError("A snapshot lies past the branch point in the training lineage")
+            if incoming != meta or rec != baseline:
+                raise ValueError("Snapshot configuration, phase, ties, routing or tokenizer differs")
+        else:
+            meta, baseline = incoming, rec
+        state = payload["model"]
+        if not isinstance(state, dict) or not state or any(not isinstance(t, torch.Tensor) for t in state.values()):
+            raise ValueError("A weight snapshot needs a nonempty tensor mapping")
+        if steps and state.keys() != dtypes.keys():
+            raise ValueError("Snapshot tensor names differ")
+        aliases = meta["aliases"]
+        for alias, source in aliases.items():
+            if (alias not in state or source not in state or source in aliases
+                    or state[alias].dtype != state[source].dtype or not torch.equal(state[alias], state[source])):
+                raise ValueError(f"Invalid or unequal tied weights at {alias}")
+        for name, tensor in state.items():
+            if tensor.dtype != dtypes.setdefault(name, tensor.dtype):
+                raise ValueError(f"Snapshot dtype differs at {name}")
+            if name in aliases:
+                continue
+            if tensor.is_complex() or (tensor.is_floating_point() and
+                                      tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32)):
+                raise ValueError(f"Unsupported averaging dtype at {name}")
+            if name in acc and tensor.shape != acc[name].shape:
+                raise ValueError(f"Snapshot tensor shape differs at {name}")
+            if tensor.is_floating_point():
+                if not torch.isfinite(tensor).all():
+                    raise ValueError(f"Non-finite snapshot parameter {name}")
+                if tensor.dtype != torch.float32:
+                    if not steps:
+                        acc[name] = tensor.float().div_(divisor)
+                    else:
+                        acc[name].add_(tensor, alpha=1.0 / divisor)
+                elif not steps:
+                    acc[name] = tensor.clone()
+                else:
+                    # Interpolation preserves identical fp32 weights exactly. At opposite finite
+                    # extremes the subtraction can overflow, so fall back to the weighted sum.
+                    weight = 1.0 / (len(steps) + 1)
+                    mean = torch.lerp(acc[name], tensor, weight)
+                    if not torch.isfinite(mean).all():
+                        mean = acc[name].mul_(1.0 - weight).add_(tensor, alpha=weight)
+                    acc[name] = mean
+            elif not steps:
+                acc[name] = tensor.clone()
+            elif not torch.equal(acc[name], tensor):
+                raise ValueError(f"Discrete snapshot buffer differs at {name}")
+        previous = history
+        final_record = dict(payload.get("model_record", {}))
+        steps.append(step)
+        counts.append(tokens)
+
+    for src in snapshots:
+        consume(resolve(src))
+    match_tokenizer(final_record, {})
+    for key, tensor in acc.items():
+        if dtypes[key] in (torch.bfloat16, torch.float16):
+            acc[key] = tensor.mul_(divisor / len(steps)).to(dtypes[key])
+        if tensor.is_floating_point() and not torch.isfinite(acc[key]).all():
+            raise ValueError(f"Non-finite average at {key}")
+    weights = {k: acc[meta["aliases"].get(k, k)] for k in dtypes}
+    out: dict[str, Any] = {"model": weights, "step": steps[-1], "tokens_consumed": counts[-1],
+                           "average": {"method": f"mean of {len(steps)}", "steps": steps, "tokens": counts,
+                                       "phase": meta["phase"], "training_lineage": previous,
+                                       "config_sha256": meta["config_sha256"]}}
+    if final_record:
+        out["model_record"] = final_record
+    return _write_model_only(out, dest)
 
 
 # ── the published layout (writer) ─────────────────────────────────────────────
@@ -455,6 +637,11 @@ def tied_keys(config: dict[str, Any]) -> dict[str, str]:
     copy of the unique weights."""
     from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
     model = KotodamaModel(KotodamaModelConfig(**_model_config_kwargs(config)), init_weights=False)
+    return parameter_aliases(model)
+
+
+def parameter_aliases(model: torch.nn.Module) -> dict[str, str]:
+    """Map tied parameter names to the first position using each parameter."""
     first: dict[int, str] = {}
     aliases: dict[str, str] = {}
     for key, param in model.named_parameters(remove_duplicate=False):
@@ -602,6 +789,9 @@ def main(argv: list[str] | None = None) -> int:
     p_strip.add_argument("ckpt")
     p_strip.add_argument("out")
     p_strip.add_argument("--bf16", action="store_true")
+    p_avg = sub.add_parser("average", help="mean of successive weights from one training phase, in step order")
+    p_avg.add_argument("out", type=Path)
+    p_avg.add_argument("snapshots", nargs="+", type=Path)
     p_export = sub.add_parser("export", help="the published layout (model.safetensors + aliases.json + config.json)")
     p_export.add_argument("ckpt")
     p_export.add_argument("out")
@@ -617,6 +807,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{k:16s} {v}")
     elif args.cmd == "strip":
         print(strip(args.ckpt, args.out, bf16=args.bf16))
+    elif args.cmd == "average":
+        print(average(args.snapshots, args.out))
     elif args.cmd == "export":
         ckpt = load(args.ckpt)
         config = export_config(ckpt, args.model_size, rope_fp32=args.rope_fp32, name=args.name)

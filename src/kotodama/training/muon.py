@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 
 import logging
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import torch
 from torch.optim import AdamW, Optimizer
@@ -989,16 +989,20 @@ class HybridScheduler:
         self.muon_base_lr = muon_opt.defaults["lr"]
         self.adamw_base_lr = adamw_opt.defaults["lr"]
 
-    def get_lr_multiplier(self, step: int) -> float:
+    def phase(self, step: int) -> Literal["warmup", "plateau", "decay"]:
+        """The learning-rate phase of a zero-based optimizer step."""
         if step < self.warmup_steps:
-            # Linear warmup
+            return "warmup"
+        return "plateau" if step < self.decay_start_step else "decay"
+
+    def get_lr_multiplier(self, step: int) -> float:
+        phase = self.phase(step)
+        if phase == "warmup":
             return step / self.warmup_steps
-        elif step < self.decay_start_step:
-            # Stable phase
+        elif phase == "plateau":
             return 1.0
         else:
-            # Decay to zero
-            # Decay to zero; past total_steps the progress stays at 1.
+            # Beyond the schedule the decay stays at its endpoint.
             decay_steps = self.total_steps - self.decay_start_step
             progress = min((step - self.decay_start_step) / max(decay_steps, 1), 1.0)
 
