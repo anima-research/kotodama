@@ -300,8 +300,16 @@ def test_cli_scores_with_the_checkpoints_recorded_tokenizer(tmp_path, monkeypatc
     U.main(["--checkpoint", str(ck), "--config-section", "smoke", "--attn-res-boundaries", "0,2", "--rope-fp32",
             "--data-dir", str(data), "--domains", "alpha", "--chunk-size", "8", "--loss-precision", "fp32",
             "--device", "cpu", "--out", str(out)])
+    assert "document_scores" not in json.loads(out.read_text())
     assert asked == ["trained-bpe.json"]
     assert json.loads(out.read_text())["settings"]["tokenizer"] == "trained-bpe.json"
+    evidence = tmp_path / "scored.json"
+    U.main(["--checkpoint", str(ck), "--config-section", "smoke", "--attn-res-boundaries", "0,2", "--rope-fp32",
+            "--data-dir", str(data), "--domains", "alpha", "--chunk-size", "8", "--loss-precision", "fp32",
+            "--device", "cpu", "--document-scores", "--out", str(evidence)])
+    measured = json.loads(evidence.read_text())
+    assert measured["mean_bpb"] == json.loads(out.read_text())["mean_bpb"]
+    assert len(measured["document_scores"]["domains"]["alpha"]) == len(DOCS["alpha"])
 
 
 # ── hm_backfill mapping ──────────────────────────────────────────────────────
@@ -359,3 +367,53 @@ def test_static_shape_padding_leaves_nll_unchanged():
     plain = U.doc_nll(logits_fn, ids, 0, chunk_size=20, loss_precision="fp32")
     padded = U.doc_nll(logits_fn, ids, 0, chunk_size=20, loss_precision="fp32", pad_to=21)
     assert padded == pytest.approx(plain, rel=1e-5, abs=1e-5)
+
+
+def test_document_scores_preserve_totals_and_identify_equal_length_replacements(monkeypatch):
+    import hashlib
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(U, "time", SimpleNamespace(time=lambda: 100.0))
+    settings = _settings(chunk_size=5)
+    plain = U.evaluate(uniform_logits, encode, DOCS, settings)
+    audited = U.evaluate(uniform_logits, encode, DOCS, settings, document_scores=True)
+    assert "document_scores" not in plain
+    record = audited.pop("document_scores")
+    assert json.dumps(plain) == json.dumps(audited)
+    assert record["version"] == 1
+    for name, texts in DOCS.items():
+        values = record["domains"][name]
+        assert len(values) == len(texts)
+        assert U.bpb_from_sums([r["nll"] for r in values], [r["bytes"] for r in values]) == plain["domains"][name]["bpb"]
+        for t, r in zip(texts, values, strict=True):
+            assert t not in json.dumps(record)
+            assert r["sha256"] == hashlib.sha256(t.encode()).hexdigest()
+            assert r["bytes"] == len(t.encode()) and r["tokens"] == len(encode(t))
+    other = {**DOCS, "beta": ["y" * 50, DOCS["beta"][1]]}
+    moved = U.evaluate(uniform_logits, encode, other, settings, document_scores=True)
+    assert moved["domains"] == plain["domains"]
+    assert record["domains"]["beta"][0]["sha256"] != moved["document_scores"]["domains"]["beta"][0]["sha256"]
+    assert record["sha256"] != moved["document_scores"]["sha256"]
+
+
+def test_different_tokenizers_can_cross_a_budget_on_different_documents():
+    settings = _settings(chunk_size=6, max_tokens_per_domain=12)
+    texts = {"words": ["abcde", "fghij", "klmno", "pqrst"]}
+    before = U.evaluate(uniform_logits, encode, texts, settings, document_scores=True)
+    after = U.evaluate(uniform_logits, lambda s: encode(s * 2), texts, settings, document_scores=True)
+    left = before["document_scores"]["domains"]["words"]
+    right = after["document_scores"]["domains"]["words"]
+    assert (len(left), len(right)) == (3, 2)
+    assert left[0]["sha256"] == right[0]["sha256"]
+    assert left[0]["tokens_sha256"] != right[0]["tokens_sha256"]
+    assert sum(x["bytes"] for x in left) == before["domains"]["words"]["n_bytes"]
+    assert sum(x["bytes"] for x in right) == after["domains"]["words"]["n_bytes"]
+
+
+@pytest.mark.parametrize("score", [-1., float("inf"), float("nan")])
+def test_invalid_document_loss_refused(score):
+    values = []
+    with pytest.raises(ValueError, match="loss"):
+        U.domain_summary(["sample"], [[1, 2]], [score], 0, values)
+    assert not values

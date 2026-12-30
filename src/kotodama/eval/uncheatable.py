@@ -46,6 +46,7 @@ as ``uncheatable/{domain}`` + ``uncheatable/mean``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -249,6 +250,7 @@ def eval_domain(logits_fn: LogitsFn, encode: EncodeFn, texts: Sequence[str],
                 device: str | torch.device = "cpu",
                 progress: Callable[[Iterable[Any]], Iterable[Any]] | None = None,
                 pad_to: int | None = None,
+                documents: list[dict] | None = None,
                 ) -> DomainResult:
     t0 = time.time()
     token_ids = [encode(t) for t in texts]
@@ -260,9 +262,27 @@ def eval_domain(logits_fn: LogitsFn, encode: EncodeFn, texts: Sequence[str],
     for i in it:
         nlls.append(doc_nll(logits_fn, token_ids[i], bos_id, chunk_size,
                             loss_precision, device, pad_to))
+    return domain_summary(texts, token_ids, nlls, t0, documents)
+
+
+def domain_summary(texts: Sequence[str], token_ids: Sequence[Sequence[int]], nlls: Sequence[float],
+                   t0: float, documents: list[dict] | None = None) -> DomainResult:
+    """Reduce the scored prefix once for all backends and optionally retain per-document evidence."""
+    n = len(nlls)
+    if not n or not n <= len(token_ids) == len(texts):
+        raise ValueError("A domain needs a nonempty prefix of scored documents")
     kept = texts[:n]
     n_bytes = [len(t.encode("utf-8")) for t in kept]
     n_chars = [len(t) for t in kept]
+    if documents is not None:
+        for i, text in enumerate(kept):
+            if not math.isfinite(nlls[i]) or nlls[i] < 0 or not n_bytes[i] or not token_ids[i]:
+                raise ValueError(f"Invalid document size or loss at index {i}")
+            documents.append({
+                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "tokens_sha256": hashlib.sha256(json.dumps(list(token_ids[i])).encode()).hexdigest(),
+                "bytes": n_bytes[i], "tokens": len(token_ids[i]), "nll": float(nlls[i]),
+            })
     mean_nll = sum(nlls) / n
     return DomainResult(
         bpb=bpb_from_sums(nlls, n_bytes),
@@ -297,22 +317,36 @@ class Settings:
     static_shapes: bool = True
 
 
+def add_document_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--document-scores", action="store_true",
+                        help="Record each scored document's text and token hashes, counts and summed NLL in nats")
+
+
+def document_record(domains: dict[str, list[dict]]) -> dict[str, Any]:
+    """Identify ordered UTF-8 documents and their likelihoods without keeping their contents."""
+    raw = json.dumps(domains, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return {"version": 1, "domains": domains, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def evaluate(logits_fn: LogitsFn, encode: EncodeFn,
              domains: dict[str, list[str]], settings: Settings,
              step: int | None = None, tokens: int | None = None,
              progress: Callable[[Iterable[Any]], Iterable[Any]] | None = None,
+             document_scores: bool = False,
              ) -> dict[str, Any]:
-    """Score every domain; return the result JSON (schema ``SCHEMA``)."""
+    """Score every domain and optionally include the per-document sums behind each result."""
     if not domains:
         raise ValueError("no domains to evaluate")
     per: dict[str, dict[str, Any]] = {}
+    items: dict[str, list[dict]] = {}
     for name, texts in domains.items():
         r = eval_domain(logits_fn, encode, texts, settings.bos_id,
                         settings.chunk_size, settings.loss_precision,
                         settings.max_docs_per_domain,
                         settings.max_tokens_per_domain,
                         settings.device, progress,
-                        settings.chunk_size + 1 if settings.static_shapes else None)
+                        settings.chunk_size + 1 if settings.static_shapes else None,
+                        items.setdefault(name, []) if document_scores else None)
         per[name] = asdict(r)
         logger.info("%-24s bpb %.6f  (%d/%d docs, %d tok, %.1fs)", name, r.bpb,
                     r.n_docs, r.n_docs_total, r.n_tokens, r.seconds)
@@ -327,6 +361,7 @@ def evaluate(logits_fn: LogitsFn, encode: EncodeFn,
         "trimmed": any(d["trimmed"] for d in per.values()),
         "domains": per,
         "settings": asdict(settings),
+        **({"document_scores": document_record(items)} if document_scores else {}),
     }
 
 
@@ -382,6 +417,7 @@ def _step_from_name(path: str) -> int | None:
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     ap = argparse.ArgumentParser(description="Uncheatable Eval BPB per domain")
+    add_document_flag(ap)
     ap.add_argument("--checkpoint", required=True,
                     help="path or kotodama.ckpt registry name")
     ap.add_argument("--config-section", default=None,
@@ -486,7 +522,7 @@ def main(argv: list[str] | None = None) -> None:
         progress = None
 
     result = evaluate(logits_fn, encode, domains, settings, step=step,
-                      tokens=tokens, progress=progress)
+                      tokens=tokens, progress=progress, document_scores=args.document_scores)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=1))

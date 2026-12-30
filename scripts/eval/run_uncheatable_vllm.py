@@ -55,7 +55,9 @@ from kotodama.eval.uncheatable import (
     SCHEMA,
     DomainResult,
     Settings,
-    bpb_from_sums,
+    add_document_flag,
+    document_record,
+    domain_summary,
     load_domains,
     select_docs,
 )
@@ -142,7 +144,7 @@ def chunk_nll_from_prompt_logprobs(prompt_ids: Sequence[int], prompt_logprobs: A
 def eval_domain_batched(score_chunks: ChunkScorer, encode: EncodeFn, texts: Sequence[str],
                         bos_id: int, chunk_size: int = CHUNK_SIZE,
                         max_docs: int | None = None, max_tokens: int | None = None,
-                        batch_chunks: int = 512, name: str = "") -> DomainResult:
+                        batch_chunks: int = 512, name: str = "", documents: list[dict] | None = None) -> DomainResult:
     """``eval_domain``'s result, with the chunks scored ``batch_chunks`` at a time."""
     if batch_chunks < 1:
         raise ValueError("batch_chunks must be >= 1")
@@ -165,33 +167,22 @@ def eval_domain_batched(score_chunks: ChunkScorer, encode: EncodeFn, texts: Sequ
             nlls[owner[b + k]] += s
         logger.info("  %s: %d/%d chunks (%.1fs)", name, min(b + batch_chunks, len(chunks)),
                     len(chunks), time.time() - t0)
-    kept = texts[:n]
-    n_bytes = [len(t.encode("utf-8")) for t in kept]
-    n_chars = [len(t) for t in kept]
-    mean_nll = sum(nlls) / n
-    return DomainResult(
-        bpb=bpb_from_sums(nlls, n_bytes),
-        bpc=(mean_nll / (sum(n_chars) / n)) * (1 / math.log(2)),
-        nll_mean=mean_nll,
-        n_docs=n, n_docs_total=len(texts),
-        n_tokens=sum(len(token_ids[i]) for i in range(n)),
-        n_bytes=sum(n_bytes), n_chars=sum(n_chars),
-        trimmed=n < len(texts),
-        seconds=round(time.time() - t0, 2),
-    )
+    return domain_summary(texts, token_ids, nlls, t0, documents)
 
 
 def evaluate_batched(score_chunks: ChunkScorer, encode: EncodeFn,
                      domains: dict[str, list[str]], settings: Settings,
-                     batch_chunks: int = 512) -> dict[str, Any]:
+                     batch_chunks: int = 512, document_scores: bool = False) -> dict[str, Any]:
     """``evaluate``'s result JSON (schema ``SCHEMA``), scored in batches."""
     if not domains:
         raise ValueError("no domains to evaluate")
     per: dict[str, dict[str, Any]] = {}
+    items: dict[str, list[dict]] = {}
     for name, texts in domains.items():
         r = eval_domain_batched(score_chunks, encode, texts, settings.bos_id,
                                 settings.chunk_size, settings.max_docs_per_domain,
-                                settings.max_tokens_per_domain, batch_chunks, name)
+                                settings.max_tokens_per_domain, batch_chunks, name,
+                                items.setdefault(name, []) if document_scores else None)
         per[name] = asdict(r)
         logger.info("%-24s bpb %.6f  (%d/%d docs, %d tok, %.1fs)", name, r.bpb,
                     r.n_docs, r.n_docs_total, r.n_tokens, r.seconds)
@@ -206,6 +197,7 @@ def evaluate_batched(score_chunks: ChunkScorer, encode: EncodeFn,
         "trimmed": any(d["trimmed"] for d in per.values()),
         "domains": per,
         "settings": asdict(settings),
+        **({"document_scores": document_record(items)} if document_scores else {}),
     }
 
 
@@ -338,6 +330,7 @@ def make_vllm_scorer(llm: Any) -> ChunkScorer:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    add_document_flag(p)
     p.add_argument("--model", required=True, help="HF repo id, or a local model directory")
     p.add_argument("--revision", default="main")
     p.add_argument("--out", required=True, help="result JSON path")
@@ -439,7 +432,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     t0 = time.time()
     result = evaluate_batched(make_vllm_scorer(llm), encode, domains, settings,
-                              args.batch_chunks)
+                              args.batch_chunks, document_scores=args.document_scores)
     result["settings"]["extra"]["score_seconds"] = round(time.time() - t0, 1)
     return result
 

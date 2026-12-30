@@ -46,3 +46,36 @@ def test_static_shape_padding_matches_unpadded_on_hf_model():
     plain = doc_nll(logits_fn, ids, bos_id=0, chunk_size=30, loss_precision="fp32")
     padded = doc_nll(logits_fn, ids, bos_id=0, chunk_size=30, loss_precision="fp32", pad_to=31)
     assert padded == pytest.approx(plain, abs=1e-4)
+
+
+def test_hf_and_batched_cli_document_records_are_optional(tmp_path, monkeypatch):
+    import json
+    from scripts.eval import run_uncheatable_hf as hf, run_uncheatable_vllm as batched
+
+    class Tokens:
+        bos_token_id = 0
+
+        def __call__(self, text, **_):
+            return {"input_ids": list(text.encode())}
+
+        def convert_ids_to_tokens(self, _):
+            return "<start>"
+
+    def load(*_):
+        def model(input_ids):
+            return SimpleNamespace(logits=torch.zeros(*input_ids.shape, 256))
+
+        return model, Tokens(), {"context": 256, "local": True}
+
+    texts = ["A first document.", "Résumé after a second document."]
+    monkeypatch.setattr(hf, "load_hf_model", load)
+    monkeypatch.setattr(hf, "load_domains", lambda _: {"fixture": texts})
+    path = tmp_path / "sample.json"
+    args = ["--model", "toy", "--out", str(path)]
+    assert not batched.parse_args(args).document_scores
+    assert batched.parse_args([*args, "--document-scores"]).document_scores
+    hf.main([*args, "--device", "cpu", "--document-scores"])
+    result = json.loads(path.read_text())
+    rows = result["document_scores"]["domains"]["fixture"]
+    assert [r["bytes"] for r in rows] == [len(text.encode()) for text in texts]
+    assert result["mean_bpb"] == pytest.approx(8, abs=.1)

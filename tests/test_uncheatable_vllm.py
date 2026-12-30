@@ -195,3 +195,16 @@ def test_engine_length_leaves_room_for_the_sampled_token():
     assert engine_max_model_len(4000, 4002) == (4002, False)
     assert engine_max_model_len(4000, 4001) == (4002, True)   # chunk capped at context - 1
     assert engine_max_model_len(2047, 2048) == (2049, True)
+
+
+def test_document_hashes_and_losses_match_the_direct_path():
+    settings = _settings(max_docs_per_domain=2)
+    ref = U.evaluate(toy_logits, encode, DOCS, settings, document_scores=True)
+    got = evaluate_batched(fake_scorer(False), encode, DOCS, settings, 3, document_scores=True)
+    for domain in DOCS:
+        left = ref["document_scores"]["domains"][domain]
+        right = got["document_scores"]["domains"][domain]
+        assert len(left) == len(right) == min(2, len(DOCS[domain]))
+        for a, b in zip(left, right, strict=True):
+            assert a["nll"] == pytest.approx(b["nll"], rel=1e-6)
+            assert {k:v for k,v in a.items() if k != "nll"} == {k:v for k,v in b.items() if k != "nll"}
