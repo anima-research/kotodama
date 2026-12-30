@@ -59,6 +59,7 @@ from kotodama.data.dataset import (
     collate_packed,
 )
 from kotodama import presets
+from kotodama.data import resume as data_resume
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.monitoring.geometric import (
     LAYER_RE as _LAYER_RE,
@@ -529,7 +530,7 @@ class _PrefetchIterator:
         )
         self._stop = threading.Event()
         self._exc: Optional[BaseException] = None
-        self.consumed_state: Optional[dict[str, int]] = (
+        self.consumed_state: Optional[dict[str, Any]] = (
             dataset.state_dict() if hasattr(dataset, "state_dict") else None
         )
         self._thread = threading.Thread(
@@ -1267,6 +1268,8 @@ def train(args: argparse.Namespace) -> None:
         )
         return iter(loader)
 
+    stream_record = data_resume.order_record(dataset)
+    data_resume.check_shared(stream_record)
     data_iter = _make_data_iter()
 
     # -- Eval data (optional held-out set) -------------------------------------
@@ -1362,7 +1365,7 @@ def train(args: argparse.Namespace) -> None:
             return
         # Restore data loader position
         if "data" in ckpt_state and hasattr(dataset, "load_state_dict"):
-            dataset.load_state_dict(ckpt_state["data"])
+            data_resume.restore_position(dataset, ckpt_state["data"], stream_record, args.resume_mix_policy)
             data_iter = _make_data_iter()
         # Restore scheduler position
         scheduler.step(start_step)
@@ -1581,12 +1584,11 @@ def train(args: argparse.Namespace) -> None:
         if is_main:
             logger.info("Data prefetcher enabled (depth=%d)", prefetch_depth)
 
-    def _current_data_state() -> Optional[dict[str, int]]:
+    def _current_data_state() -> Optional[dict[str, Any]]:
         """Dataset state for checkpointing — from the prefetcher when active,
         so prefetched-but-unconsumed batches are not skipped on resume."""
-        if prefetcher is not None:
-            return prefetcher.consumed_state
-        return dataset.state_dict() if hasattr(dataset, "state_dict") else None
+        cursor = prefetcher.consumed_state if prefetcher is not None else dataset.state_dict()
+        return data_resume.training_state(cursor, stream_record)
 
     def _checkpoint_extra() -> dict[str, Any]:
         # All ranks contribute, including those that do not write the model or its shards.
@@ -2988,6 +2990,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--substitute_source", type=str, default=None,
                    help="NAME=PATH reads a named source from another token stream while preserving batch order.")
     p.add_argument("--data_path", type=str, default="")
+    p.add_argument("--resume_mix_policy", choices=("require_same", "restart"), default="require_same",
+                   help="On full resume, require the recorded mix fraction and window. With restart, a changed or "
+                        "unrecorded policy starts at the fork with fresh counters and both file cursors retained. "
+                        "A matching policy always continues its counters.")
     p.add_argument("--mix_data_path", type=str, default=None,
                    help="Secondary token bin interleaved into --data_path "
                         "(e.g. the dyadic bin of configs/ladder-a4.yaml).")

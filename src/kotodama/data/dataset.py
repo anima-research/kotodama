@@ -23,7 +23,7 @@ import numpy as np
 import torch
 from torch.utils.data import IterableDataset
 
-from kotodama.data.provenance import BYTES_PER_TOKEN, stream_policy
+from kotodama.data.provenance import BYTES_PER_TOKEN, StreamPolicy, stream_policy
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +220,7 @@ class TokenizedDataset(IterableDataset):
         # Source substitution: chunks of one source read from another stream, everything else (order included) as is
         self._sub_mask: np.ndarray | None = None
         self._sub_data: np.ndarray | None = None
+        self.substitution: tuple[str, StreamPolicy] | None = None
         if substitute is not None:
             self._init_substitute(*substitute)
 
@@ -257,6 +258,7 @@ class TokenizedDataset(IterableDataset):
             raise ValueError(f"Replacement data ends in a partial token: {rep_path}")
         other = stream_policy(rep_path, self.eos_id)
         self.policy.require_compatible(other)
+        self.substitution = (source, other)
         self._sub_mask = labels.labels == names.index(source)
         self._sub_data = np.memmap(rep_path, dtype=np.uint16, mode="r")
         self._sub_n = len(self._sub_data) // self.seq_len
@@ -381,6 +383,7 @@ class MixedTokenDataset(IterableDataset):
             logger.warning("MixedTokenDataset: resuming from an unmixed data state; the "
                            "secondary stream and mix counters start fresh at this point")
             self.primary.load_state_dict(state)
+            self.secondary.load_state_dict({"position": 0, "epoch": 0})
             self._n_total = 0
             self._n_secondary = 0
             self._n_window = 0
