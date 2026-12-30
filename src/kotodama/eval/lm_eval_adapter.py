@@ -62,7 +62,10 @@ class KotodamaEvalLM(TemplateLM):
 
         self._device = torch.device(device)
         self._batch_size = batch_size
-        self._max_length = max_length
+        cfg = getattr(self.model, "config", None)
+        self._max_length = min(max_length, getattr(cfg, "max_position_embeddings", max_length))
+        if self._max_length < 2:
+            raise ValueError("A scoring window needs at least two positions")
         self._max_batch_tokens = max_batch_tokens
         self._checkpoint_name = Path(checkpoint_path).stem
 
@@ -129,7 +132,7 @@ class KotodamaEvalLM(TemplateLM):
             # Pad width to a multiple of 64: fewer distinct shapes for the
             # kernel/compile caches; extra trailing pads don't affect content
             # logits under causal attention.
-            width = max(64, ((len(items[pos][1]) + 63) // 64) * 64)
+            width = min(self._max_length, max(64, ((len(items[pos][1]) + 63) // 64) * 64))
             rows = 1
             while (
                 pos + rows < len(items)
@@ -158,13 +161,20 @@ class KotodamaEvalLM(TemplateLM):
         results: list[tuple[float, bool] | None] = [None] * n
 
         prepped: list[tuple[int, list[int]]] = []
-        cont_lens: dict[int, int] = {}
+        targets: list[tuple[int, list[int]]] = []
         for idx, (_strings, ctx_toks, cont_toks) in enumerate(requests):
+            if not ctx_toks:
+                raise ValueError("A scored continuation needs a nonempty context")
+            if not 1 <= len(cont_toks) <= self._max_length:
+                raise ValueError(f"Expected 1 to {self._max_length} continuation tokens, got {len(cont_toks)}")
             full = ctx_toks + cont_toks
+            # Keep the ordinary padded batch for inputs that fit. At the limit, the final target
+            # needs one logit but no input position. Preserve its predecessor and every scored token.
+            end = min(len(full) - 1, self._max_length)
             if len(full) > self._max_length:
-                full = full[-self._max_length :]
+                full = full[-(self._max_length + 1):-1]
             prepped.append((idx, full))
-            cont_lens[idx] = len(cont_toks)
+            targets.append((end, cont_toks))
 
         done = 0
         for batch, input_ids in self._iter_padded_batches(prepped):
@@ -172,19 +182,13 @@ class KotodamaEvalLM(TemplateLM):
                 logits = self.model(input_ids)["logits"]
 
             for r, (idx, toks) in enumerate(batch):
-                seq_len = len(toks)
-                cont_len = cont_lens[idx]
-
-                # Logits at position t predict token t+1.
-                # Continuation spans positions [seq_len - cont_len, seq_len),
-                # so we need logits at [seq_len - cont_len - 1, seq_len - 1).
-                start = seq_len - cont_len - 1
-                end = seq_len - 1
-
+                end, continuation = targets[idx]
+                start = end - len(continuation)
                 token_log_probs = F.log_softmax(
                     logits[r, start:end, :].float(), dim=-1
                 )
-                cont_ids = input_ids[r, start + 1 : end + 1]
+                cont_ids = (input_ids[r, start + 1:end + 1] if end < len(toks) else
+                            torch.tensor(continuation, device=input_ids.device, dtype=torch.long))
                 gathered = torch.gather(
                     token_log_probs, 1, cont_ids.unsqueeze(-1)
                 ).squeeze(-1)

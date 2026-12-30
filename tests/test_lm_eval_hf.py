@@ -66,6 +66,16 @@ def test_batched_loglikelihood_matches_unbatched():
         assert ll == pytest.approx(_alone(model, ctx, cont), abs=1e-4)
 
 
+def test_likelihood_keeps_one_full_window_of_predecessors():
+    model = _tiny_model()
+    lm = _lm(model, max_length=11)
+    ctx = list(range(30, 54))
+    requests = [(("ctx", "end"), ctx, list(range(n))) for n in (1, 10, 11)]
+    for (_, _, cont), (score, _) in zip(requests, lm._loglikelihood_tokens(requests), strict=True):
+        prefix = ctx[-(lm.max_length + 1 - len(cont)):]
+        assert score == pytest.approx(_alone(model, prefix, cont), abs=1e-4)
+
+
 def test_fingerprint_tracks_weights():
     a, b = _tiny_model(), _tiny_model()
     assert weight_fingerprint(a)["sha256"] == weight_fingerprint(b)["sha256"]
