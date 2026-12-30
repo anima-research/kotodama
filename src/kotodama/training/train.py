@@ -60,6 +60,7 @@ from kotodama.data.dataset import (
 )
 from kotodama import presets
 from kotodama.data import resume as data_resume
+from kotodama.data.curation.manifest import fingerprint
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.monitoring.geometric import (
     LAYER_RE as _LAYER_RE,
@@ -78,6 +79,7 @@ from kotodama.training.checkpoint import (
     SIGTERMHandler,
     ShardedCheckpointManager,
     TokenThresholds,
+    _reports,
     averaging_recipe,
     capture_rank_rng,
     check_weight_routing,
@@ -770,11 +772,47 @@ def setup_logging(rank: int) -> None:
 # =============================================================================
 
 
+def _check_training_launch(args: argparse.Namespace) -> None:
+    """Agree on the treatment and collective schedule before creating groups, models or checkpoints.
+
+    A rank whose requested end is already covered can exit while its peers start the next update.
+    Compare resolved options so new training switches participate by default. The config's location
+    and rank-zero logging labels are local. Staged inputs may use different paths on each host.
+    The data loader checks the underlying training stream identities separately.
+    """
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    local = {"config", "wandb", "wandb_project", "wandb_run_name", "hf_upload_repo"}
+    settings = {k: v for k, v in vars(args).items() if not k.startswith("_") and k not in local}
+    for key in ("data_path", "mix_data_path", "tokenizer", "eval_data_path", "inloop_uncheatable_path",
+                "inloop_nca_gates_dir", "checkpoint_dir", "checkpoint_shm_dir", "profile_dir", "stop_file"):
+        if key in settings:
+            settings[key] = bool(settings[key])
+    if isinstance(settings.get("substitute_source"), str):
+        name, _, path = settings["substitute_source"].partition("=")
+        settings["substitute_source"] = (name, bool(path))
+    try:
+        digest = fingerprint(settings)
+    except (TypeError, ValueError, OverflowError):
+        digest = None
+    signatures = _reports(digest)
+    if None in signatures:
+        raise RuntimeError("A training rank has non-serializable launch options")
+    if len(set(signatures)) == 1:
+        return
+    # Exchange individual digests only on the error path. Do not print option values or paths.
+    reports = _reports({k: fingerprint(v) for k, v in settings.items()})
+    keys = set().union(*reports)
+    changed = sorted(k for k in keys if len({r.get(k) for r in reports}) != 1)
+    raise RuntimeError("Training ranks did not agree on launch options: " + ", ".join(changed))
+
+
 def train(args: argparse.Namespace) -> None:
     # -- Distributed setup -----------------------------------------------------
     validate_fsdp2_args(args)
     use_fsdp2 = bool(getattr(args, "fsdp2", False))
     rank, world_size, local_rank = setup_distributed()
+    _check_training_launch(args)
     setup_logging(rank)
     device = torch.device(f"cuda:{local_rank}")
     is_main = rank == 0
