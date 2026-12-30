@@ -148,7 +148,8 @@ def test_the_koto_loader_skips_the_decode_engine(monkeypatch):
     from transformers import AutoTokenizer
     model = torch.nn.Linear(4, 8)
     model.config = SimpleNamespace(attn_res=False, max_position_embeddings=128)
-    monkeypatch.setattr(server, "load_model", lambda *args, **kw: (model, None))
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kw: object())
-    bench_plugin.load_koto(spec, "cpu")
+    expected = object()
+    monkeypatch.setattr(server, "load_model", lambda *args, **kw: (model, expected))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kw: pytest.fail("redundant tokenizer"))
+    assert bench_plugin.load_koto(spec, "cpu").tokenizer is expected
     assert settings() == (False, "off", "none")

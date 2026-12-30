@@ -17,13 +17,11 @@ if TYPE_CHECKING:
 
 def load_koto(spec: "ModelSpec", device: str) -> "LoadedModel":
     """A kotodama checkpoint as a scorer: logits from the parity-tested capture forward (AttnRes models) or the
-    model's own forward (plain residual), with the kotodama tokenizer and ``rope_fp32`` on."""
+    model's own forward (plain residual), with the tokenizer that the server loaded and ``rope_fp32`` on."""
     import torch
     from binding_bench.binding.models import LoadedModel
-    from transformers import AutoTokenizer
 
     from kotodama.model import capture
-    from kotodama.presets import TOKENIZER_NAME
     from kotodama.serve import server
 
     # These choices belong to the scorer. A later server load in this process keeps its own settings.
@@ -33,11 +31,10 @@ def load_koto(spec: "ModelSpec", device: str) -> "LoadedModel":
         server._attn_res_override = spec.attn_res
         server._attn_res_boundaries_override = spec.bounds
         # Scoring needs the reference forward only. No decode engine is compiled.
-        model, _ = server.load_model(spec.path, device=device, model_size=spec.size, engine="reference")
+        model, tok = server.load_model(spec.path, device=device, model_size=spec.size, engine="reference")
     finally:
         server._rope_fp32_override, server._attn_res_override, server._attn_res_boundaries_override = prior
     model.eval()
-    tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
     if getattr(model.config, "attn_res", False) and getattr(model.config, "attn_res_energy_steps", 0) <= 0:
         def fwd(ids: torch.Tensor) -> torch.Tensor:
             return capture.instrumented_forward(model, ids, light=True)[0]

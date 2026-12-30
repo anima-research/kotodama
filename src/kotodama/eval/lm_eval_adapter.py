@@ -14,8 +14,7 @@ import torch
 import torch.nn.functional as F
 from lm_eval.api.instance import Instance
 from lm_eval.api.model import TemplateLM
-from transformers import AutoTokenizer
-
+from kotodama import presets
 from kotodama.eval.generate import generate as kotodama_generate
 from kotodama.eval.model_loader import load_model
 
@@ -49,14 +48,14 @@ class KotodamaEvalLM(TemplateLM):
             overrides=model_overrides,
         )
 
+        # The tokenizer the checkpoint was trained with: its recorded one, else the SmolLM2 default.
+        self.tokenizer = presets.load_tokenizer(presets.tokenizer_for(getattr(self.model, "config", None)))
+
         if compile:
             logger.info("Compiling model with torch.compile...")
             self.model = torch.compile(self.model)
             logger.info("Compilation registered (will compile on first forward)")
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            "HuggingFaceTB/SmolLM2-135M"
-        )
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 

@@ -28,6 +28,15 @@ CHAT_STOP_TOKEN_IDS = frozenset({EOS_TOKEN_ID, IM_END_TOKEN_ID})
 SELF_DISTILL_SYSTEM = "transcript; a language model, speaking for itself."
 
 
+def require_chat_ids(tokenizer) -> None:
+    """Check the chat format's control IDs before applying its stop conditions."""
+    if tokenizer.eos_token_id != EOS_TOKEN_ID:
+        raise ValueError("ChatML needs the expected EOS id")
+    for text, expected in (("<|im_start|>", IM_START_TOKEN_ID), ("<|im_end|>", IM_END_TOKEN_ID)):
+        if tokenizer.encode(text, add_special_tokens=False) != [expected]:
+            raise ValueError(f"ChatML needs {text} as token {expected}")
+
+
 def render_chatml(messages: list[dict[str, str]]) -> str:
     """``CHATML_TEMPLATE`` with a generation prompt appended, as a plain string."""
     parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages]

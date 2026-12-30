@@ -45,6 +45,20 @@ def test_cache_distinguishes_the_enabled_rotary_and_decoder_options(monkeypatch,
                 key(prefill_buckets=[256, 64])}) == 5
 
 
+def test_cache_separates_vocabulary_sizes_and_resolved_routes(monkeypatch, tmp_path: Path):
+    def key(**options):
+        return compile_cache.cache_key(_fields(monkeypatch, tmp_path, **options))
+
+    shapes = [
+        key(vocab_size=49152),
+        key(vocab_size=65535),
+        key(vocab_size=65535, routing={"attn_res_boundaries": [0, 2]}),
+        key(vocab_size=65535, routing={"attn_res_boundaries": [0, 3]}),
+        key(vocab_size=65535, attnres_eps_fp64_compat=True),
+    ]
+    assert len(set(shapes)) == len(shapes)
+
+
 def test_artifacts_round_trip_and_bad_blobs_compile_cold(monkeypatch, tmp_path: Path) -> None:
     import torch
 

@@ -202,18 +202,19 @@ def summarize_heads(scores: np.ndarray, top_k: int = 8) -> dict[str, Any]:
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
-def resolve_special_ids() -> tuple[list[int], int | None]:
-    """(special ids, eos id) from the presets tokenizer; ``([0], 0)`` fallback."""
-    try:
-        from transformers import AutoTokenizer
+def resolve_special_ids(config: Any = None) -> tuple[list[int], int | None]:
+    """Read control IDs from the checkpoint's tokenizer. A missing default cache falls back to EOS only."""
+    from kotodama import presets
 
-        from kotodama.presets import TOKENIZER_NAME
-        tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
-        return sorted(set(tok.all_special_ids)), tok.eos_token_id
-    except Exception as e:  # offline / missing cache: stay runnable, say so
-        logger.warning("tokenizer unavailable (%s); excluding only id 0 and "
-                       "treating it as EOS — pass --exclude-ids to be exact", e)
+    name = presets.tokenizer_for(config)
+    try:
+        tok = presets.load_tokenizer(name)
+    except OSError:
+        if name != presets.TOKENIZER_NAME:
+            raise
+        logger.warning("Default tokenizer unavailable, excluding only id 0 and treating it as EOS")
         return [0], 0
+    return sorted(presets.special_token_ids(tok)), tok.eos_token_id
 
 
 def _force_sdpa(model: torch.nn.Module) -> int:
@@ -286,7 +287,7 @@ def main() -> None:
         logger.info("CPU run: attention -> sdpa on %d modules",
                     _force_sdpa(model))
 
-    special, eos = resolve_special_ids()
+    special, eos = resolve_special_ids(model.config)
     exclude = ([int(x) for x in args.exclude_ids.split(",")]
                if args.exclude_ids else special)
     vocab_hi = args.vocab_hi or model.config.vocab_size

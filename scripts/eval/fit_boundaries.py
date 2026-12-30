@@ -33,6 +33,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -94,6 +95,13 @@ def summarize(run_dir: Path, k: int) -> dict[str, Any]:
                    key=lambda r: r["step"])
     if not snaps:
         raise SystemExit(f"no step_*.json in {run_dir}")
+    from kotodama import presets
+    labels = {s.get("tokenizer_sha256") or s.get("tokenizer") or presets.TOKENIZER_NAME for s in snaps}
+    if len(labels) != 1:
+        raise ValueError("Cannot compare fits from different tokenizers in one run directory")
+    digests = {s["probe_sha256"] for s in snaps if "probe_sha256" in s}
+    if len(digests) > 1:
+        raise ValueError("Cannot compare fits from different probe tokens in one run directory")
     summ: dict[str, Any] = {"run": run_dir.name, "steps": [s["step"] for s in snaps], "methods": {}}
     for m in METHODS:
         series = [(s["step"], s["fits"][m]["boundaries"]) for s in snaps]
@@ -110,17 +118,14 @@ def summarize(run_dir: Path, k: int) -> dict[str, Any]:
     return summ
 
 
-def probe_language(args: argparse.Namespace) -> torch.Tensor:
+def probe_language(args: argparse.Namespace, config: Any) -> torch.Tensor:
     """Held-out language: Uncheatable docs (first in data order), [BOS] + chunk sequences,
     round-robin over domains — the same text at every snapshot."""
-    from transformers import AutoTokenizer
-
-    from kotodama.eval.uncheatable import DEFAULT_DATASET, load_domains
-    from kotodama.presets import TOKENIZER_NAME
+    from kotodama.eval.uncheatable import DEFAULT_DATASET, domain_tokenizer, load_domains
     import routing_matrix as rmx
 
     domains = load_domains(args.data_dir or DEFAULT_DATASET)
-    tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+    _, tok = domain_tokenizer(config)
     per = max(1, -(-args.probe_seqs // len(domains)))
     seqs = rmx.build_sequences(domains, lambda t: tok(t, add_special_tokens=False)["input_ids"],
                                int(tok.bos_token_id), args.seq_len, per * (args.seq_len - 1))
@@ -167,15 +172,12 @@ def main() -> int:
         ap.error("--checkpoint required (or --summarize)")
     torch.set_num_threads(args.threads)
 
+    from kotodama import presets
     from kotodama.eval.model_loader import load_model
+    import routing_matrix as rmx
 
-    if args.probe_bin:
-        ns = argparse.Namespace(probe_bin=args.probe_bin, seq_len=args.seq_len,
-                                probe_seqs=args.probe_seqs, seed=0)
-        probe = npf._probe(ns, "cpu")
-    else:
-        probe = probe_language(args)
-    logger.info("probe %s (%s)", tuple(probe.shape), args.probe_bin or "uncheatable text")
+    probe = None
+    identity = None
     for ck in args.checkpoint:
         m = re.search(r"step[_-]?0*(\d+)", Path(ck).name)
         step = int(m.group(1)) if m else -1
@@ -191,6 +193,18 @@ def main() -> int:
         except Exception as e:  # keep the sweep going; the gap is visible in the summary
             logger.error("SKIP %s: %s: %s", ck, type(e).__name__, e)
             continue
+        current = rmx.probe_identity(model.config)
+        if probe is None:
+            if args.probe_bin:
+                rmx.check_probe_bin(args.probe_bin, model.config)
+                probe = npf._probe(args, "cpu")
+            else:
+                probe = probe_language(args, model.config)
+            identity = current
+            probe_hash = hashlib.sha256(probe.numpy().astype("<i8", copy=False).tobytes()).hexdigest()
+            logger.info("probe %s (%s)", tuple(probe.shape), args.probe_bin or "uncheatable text")
+        elif current != identity:
+            raise ValueError("Use one tokenizer per boundary sweep")
         if args.device == "cpu":
             model = model.float()
         hiddens: list[torch.Tensor] = []
@@ -199,7 +213,9 @@ def main() -> int:
         n = len(model.layers)
         fits = fits_for(profiles, npf.cka_transition_scores(hiddens), n, args)
         out.write_text(json.dumps({"run": args.run, "checkpoint": ck, "step": step, "num_layers": n,
-                                   "probe_shape": list(probe.shape), "settings": {
+                                   "tokenizer": presets.tokenizer_for(model.config),
+                                   "tokenizer_sha256": model.config.tokenizer_sha256,
+                                   "probe_shape": list(probe.shape), "probe_sha256": probe_hash, "settings": {
                                        k: getattr(args, k) for k in ("v1_max_boundaries", "v1_min_block",
                                                                      "max_boundaries", "min_block", "forced",
                                                                      "min_last_block", "min_mid_block")},

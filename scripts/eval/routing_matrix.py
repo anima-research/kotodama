@@ -157,33 +157,53 @@ def build_sequences(domains: dict[str, list[str]], encode: Any, bos: int, seq_le
     return out
 
 
-def run_capture(args: argparse.Namespace) -> None:
-    from transformers import AutoTokenizer
+def probe_identity(config: Any) -> tuple[str, int]:
+    """A sweep must keep the same meaning of each token, even for equal-size vocabularies."""
+    from kotodama import presets
 
+    name = presets.tokenizer_for(config)
+    digest = config.tokenizer_sha256
+    if name.endswith(".json") and digest is None:
+        raise ValueError("A local tokenizer needs a checkpoint file digest for a probe")
+    return digest or name, config.vocab_size
+
+
+def check_probe_bin(path: str, config: Any) -> None:
+    """Use the trainer's input policy, including its checks for a file-trained vocabulary."""
+    from kotodama.training.train import validate_stream_tokenizers
+
+    validate_stream_tokenizers(argparse.Namespace(eval_data_path=path), config)
+
+
+def capture_sequences(args: argparse.Namespace, config: Any) -> dict[str, list[list[int]]]:
+    from kotodama.eval.uncheatable import DEFAULT_DATASET, domain_tokenizer, load_domains
+
+    if args.token_bin:
+        check_probe_bin(args.token_bin, config)
+        return {Path(args.token_bin).stem: token_bin_sequences(
+            args.token_bin, args.seq_len, args.token_bin_seqs)}
+    domains = load_domains(args.data_dir or os.environ.get("KOTODAMA_UNCHEATABLE_DATA", DEFAULT_DATASET))
+    if args.domains:
+        want = [d.strip() for d in args.domains.split(",") if d.strip()]
+        missing = [d for d in want if d not in domains]
+        if missing:
+            raise SystemExit(f"unknown domains {missing}, have {sorted(domains)}")
+        domains = {d: domains[d] for d in want}
+    _, tok = domain_tokenizer(config)
+    return build_sequences(domains, lambda t: tok(t, add_special_tokens=False)["input_ids"],
+                           int(tok.bos_token_id), args.seq_len, args.tokens_per_domain)
+
+
+def run_capture(args: argparse.Namespace) -> None:
+    from kotodama import presets
     from kotodama.eval.model_loader import load_model
-    from kotodama.eval.uncheatable import DEFAULT_DATASET, load_domains, resolve_arch
+    from kotodama.eval.uncheatable import resolve_arch
     from kotodama.model import routing_read as rr
     from kotodama.model.capture import instrumented_forward
-    from kotodama.presets import TOKENIZER_NAME
 
     torch.set_num_threads(args.threads)
-    if args.token_bin:
-        seqs = {Path(args.token_bin).stem: token_bin_sequences(
-            args.token_bin, args.seq_len, args.token_bin_seqs)}
-    else:
-        domains = load_domains(args.data_dir or os.environ.get("KOTODAMA_UNCHEATABLE_DATA", DEFAULT_DATASET))
-        if args.domains:
-            want = [d.strip() for d in args.domains.split(",") if d.strip()]
-            missing = [d for d in want if d not in domains]
-            if missing:
-                raise SystemExit(f"unknown domains {missing}; have {sorted(domains)}")
-            domains = {d: domains[d] for d in want}
-        tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
-        seqs = build_sequences(domains, lambda t: tok(t, add_special_tokens=False)["input_ids"],
-                               int(tok.bos_token_id), args.seq_len, args.tokens_per_domain)
-    logger.info("text: %d domains × %d seqs × %d tokens", len(seqs),
-                min(len(v) for v in seqs.values()), args.seq_len)
-
+    seqs = None
+    identity = None
     run_dir = Path(args.out_dir) / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
     for ckpt_path in args.checkpoint:
@@ -210,6 +230,14 @@ def run_capture(args: argparse.Namespace) -> None:
         if out_json.exists() and not args.overwrite:
             logger.info("exists, skipping: %s", out_json)
             continue
+        current = probe_identity(model.config)
+        if seqs is None:
+            seqs = capture_sequences(args, model.config)
+            identity = current
+            logger.info("text: %d domains × %d seqs × %d tokens", len(seqs),
+                        min(len(v) for v in seqs.values()), args.seq_len)
+        elif current != identity:
+            raise ValueError("Use one tokenizer per routing sweep")
         ranges = [tuple(r) for r in model._attn_res_block_ranges]
         sites: list[SiteInfo] | None = None
         per_dom: dict[str, Acc] = {}
@@ -246,6 +274,7 @@ def run_capture(args: argparse.Namespace) -> None:
                    for b, _, _ in POS_BUCKETS if all(dom_res[d]["pos"][b] for d in dom_res)}
         result = {
             "run": args.run, "checkpoint": str(ckpt_path), "step": step,
+            "tokenizer": presets.tokenizer_for(model.config), "tokenizer_sha256": model.config.tokenizer_sha256,
             "tokens_seen": step * TOKENS_PER_STEP, "block_ranges": ranges,
             "seq_len": args.seq_len, "tokens_per_domain": args.tokens_per_domain,
             "dtype": "fp32", "sites": [asdict(s) for s in sites],
@@ -297,7 +326,9 @@ def run_plot(args: argparse.Namespace) -> None:
         names, cols, rows = _matrix(latest[r])
         im = ax.imshow(np.array(rows), aspect="auto", cmap="viridis", vmin=0, vmax=1)
         ax.set_xticks(range(len(cols)), cols, rotation=60, fontsize=7)
-        ax.set_yticks(range(len(names)), names, fontsize=6)
+        stride = max(1, math.ceil(len(names) / 80))
+        ticks = sorted({*range(0, len(names), stride), len(names) - 1})
+        ax.set_yticks(ticks, [names[i] for i in ticks], fontsize=6)
         ax.set_title(f"{r} step {latest[r]['step']}", fontsize=9)
     fig.colorbar(im, ax=axes[0].tolist(), shrink=0.4, label="token-mean routing weight")
     fig.savefig(root / "matrix_latest.png", dpi=130, bbox_inches="tight")
@@ -307,12 +338,13 @@ def run_plot(args: argparse.Namespace) -> None:
         pts = [json.loads(line) for line in (root / r / "points.jsonl").read_text().splitlines()]
         pts.sort(key=lambda p: p["step"])
         steps = [p["step"] for p in pts]
+        depth = max(s["layer"] for s in latest[r]["sites"] if s["sublayer"] != "final") + 1
         fig, axes = plt.subplots(2, 6, figsize=(24, 8), squeeze=False)
         for row, sub in enumerate(("pre_attn", "pre_mlp")):
             for c, q in enumerate(("from_emb", "from_prev", "from_older", "from_self",
                                    "lookback", "token_entropy")):
                 grid = np.array([[p["metrics"].get(f"offline/attnres/route/layer_{i}/{sub}/{q}", np.nan)
-                                  for p in pts] for i in range(28)])
+                                  for p in pts] for i in range(depth)])
                 ax = axes[row][c]
                 vmax = None if q == "lookback" else 1
                 im = ax.imshow(grid, aspect="auto", cmap="magma" if q == "lookback" else "viridis",

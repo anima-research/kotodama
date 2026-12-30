@@ -281,6 +281,29 @@ def test_cli_end_to_end(tmp_path, monkeypatch):
         nll / nbytes / math.log(2), rel=1e-5)
 
 
+def test_cli_scores_with_the_checkpoints_recorded_tokenizer(tmp_path, monkeypatch):
+    """main() encodes with presets.tokenizer_for(model.config) and records that name in the result settings."""
+    from kotodama import presets
+
+    torch.manual_seed(0)
+    cfg = KotodamaModelConfig(**presets.shape("smoke"), attn_res=True, attn_res_boundaries=[0, 2],
+                              rope_fp32=True, attn_impl="sdpa")
+    ck = tmp_path / "step_00000001.pt"
+    torch.save({"model": KotodamaModel(cfg).state_dict(), "step": 1}, ck)
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "alpha.json").write_text(json.dumps(DOCS["alpha"]))
+    asked = []
+    monkeypatch.setattr(presets, "tokenizer_for", lambda config=None: "trained-bpe.json")
+    monkeypatch.setattr(presets, "load_tokenizer", lambda name=None: asked.append(name) or _StubTok())
+    out = tmp_path / "res.json"
+    U.main(["--checkpoint", str(ck), "--config-section", "smoke", "--attn-res-boundaries", "0,2", "--rope-fp32",
+            "--data-dir", str(data), "--domains", "alpha", "--chunk-size", "8", "--loss-precision", "fp32",
+            "--device", "cpu", "--out", str(out)])
+    assert asked == ["trained-bpe.json"]
+    assert json.loads(out.read_text())["settings"]["tokenizer"] == "trained-bpe.json"
+
+
 # ── hm_backfill mapping ──────────────────────────────────────────────────────
 
 def _hm():

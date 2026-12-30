@@ -118,6 +118,7 @@ from kotodama.serve.chatml import (  # noqa: E402
     CHAT_STOP_TOKEN_IDS,
     CHATML_TEMPLATE,
     encode_prompt,
+    require_chat_ids,
 )
 
 # Sampling defaults — shared by the native /generate and the OpenAI-compatible
@@ -381,16 +382,6 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # The banks' vectors and the median norms that dose them are measurements of the base weights.
         raise ValueError("--steer-npz is calibrated on the base model and does not describe it with --adapter merged")
     _serve_mode = mode
-    _stop_token_ids = CHAT_STOP_TOKEN_IDS if mode == "chat" else BASE_STOP_TOKEN_IDS
-    # first: a tokenizer that cannot load fails the start in seconds, not after the engine has compiled
-    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
-    global _penalty_exempt
-    _penalty_exempt = frozenset() if _penalize_whitespace_arg else frozenset(laws.whitespace_token_ids(tokenizer))
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    if mode == "chat":
-        tokenizer.chat_template = CHATML_TEMPLATE
-    logger.info("Tokenizer loaded: %s (vocab %d, mode=%s)", TOKENIZER_NAME, len(tokenizer), mode)
     if device.startswith("cuda") and torch.cuda.is_available():
         _device = torch.device(device)
     else:
@@ -408,6 +399,7 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # model is built from the config's KotodamaModelConfig fields, and the strict weight load below checks it
         fields = {f.name for f in dataclass_fields(KotodamaModelConfig)}
         model_cfg = {key: value for key, value in cfg_saved.items() if key in fields}
+        model_cfg.update(ckpt.recorded_tokenizer(ckpt.checked_model_record(loaded)))
         ignored = sorted(set(cfg_saved) - fields)
         if ignored:
             logger.info("Strands checkpoint config: keys outside KotodamaModelConfig, left out of the model: %s", ignored)
@@ -450,6 +442,23 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # a checkpoint trained with an attention backend this GPU lacks (fa4 is Blackwell-only) serves on another
         model_cfg = {**model_cfg, "attn_impl": _attn_impl_override}
     config = KotodamaModelConfig(**model_cfg)
+    tok_name = presets.tokenizer_for(config)
+    tokenizer = presets.load_tokenizer(tok_name)
+    if config.tokenizer and len(tokenizer) != config.vocab_size:
+        raise ValueError("Tokenizer size differs from the model vocabulary")
+    if mode == "chat":
+        if config.tokenizer:
+            require_chat_ids(tokenizer)
+        _stop_token_ids = CHAT_STOP_TOKEN_IDS
+        tokenizer.chat_template = CHATML_TEMPLATE
+    else:
+        eos = getattr(tokenizer, "eos_token_id", None)
+        _stop_token_ids = frozenset({eos}) if eos is not None else BASE_STOP_TOKEN_IDS
+    global _penalty_exempt
+    _penalty_exempt = frozenset() if _penalize_whitespace_arg else frozenset(laws.whitespace_token_ids(tokenizer))
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    logger.info("Tokenizer loaded: %s (vocab %d, mode=%s)", tok_name, len(tokenizer), mode)
     _max_seq_len = config.max_position_embeddings if max_seq_len is None else max_seq_len
     if not 16 <= _max_seq_len <= config.max_position_embeddings:
         raise ValueError(
@@ -551,7 +560,8 @@ def load_model(checkpoint_path: str, device: str = "cuda", mode: str = "base", m
         # The compiled decode graphs depend on the model code, the runtime and these flags, not on the weights:
         # a stored blob for the same key turns the compiles below into cache hits.
         store_fields = compile_cache.key_fields({
-            "model_size": model_size, "rope_fp32": config.rope_fp32, "rope_table_exact": config.rope_table_exact,
+            "model_size": model_size, "vocab_size": config.vocab_size,
+            "rope_fp32": config.rope_fp32, "rope_table_exact": config.rope_table_exact,
             "attn_res": _attn_res_override,
             "routing": ckpt.recorded_routing(vars(config)) if config.attn_res else None,
             "attnres_eps_fp64_compat": routing_eps_compat(config),

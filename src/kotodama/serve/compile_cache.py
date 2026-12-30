@@ -36,7 +36,8 @@ logger = logging.getLogger(__name__)
 
 # Server flags that change which graphs the engine compiles, or what they contain.
 ENGINE_FLAGS: tuple[str, ...] = (
-    "model_size", "rope_fp32", "attn_res", "attn_res_boundaries", "max_seq_len", "engine", "mode", "prefix_cache",
+    "model_size", "vocab_size", "routing", "attnres_eps_fp64_compat",
+    "rope_fp32", "attn_res", "attn_res_boundaries", "max_seq_len", "engine", "mode", "prefix_cache",
     "multi_rows", "xbatch_rows", "xbatch_refill", "prefix_pool_tokens", "prefix_pool_block", "cascade_attn",
     "cascade_groups", "cascade_tail_tokens", "levers", "seeded_rows", "steer_npz", "compile_mode", "warm_truncated",
     "regional", "autotune_min_rows",

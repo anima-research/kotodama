@@ -281,11 +281,11 @@ def _is_sharded(model: torch.nn.Module) -> bool:
     return is_fsdp2(model)
 
 
-def _load_tokenizer() -> Any:
-    from transformers import AutoTokenizer
+def _load_tokenizer(name: str | None = None) -> Any:
+    """The tokenizer in-loop prompts are encoded with: the trained model's (``name``), else the presets default."""
+    from kotodama.presets import load_tokenizer
 
-    from kotodama.presets import TOKENIZER_NAME
-    return AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+    return load_tokenizer(name)
 
 
 # ── The evaluator ─────────────────────────────────────────────────────────────
@@ -330,7 +330,7 @@ class InloopEvaluator:
     def __init__(self, cfg: InloopConfig, *, out_dir: Path | str, rank: int,
                  world_size: int, device: torch.device, max_seq_len: int,
                  vocab_size: int, log_fn: Optional[LogFn] = None,
-                 tokenizer: Any = None) -> None:
+                 tokenizer: Any = None, tokenizer_name: Optional[str] = None) -> None:
         if not cfg.suites:
             raise ValueError("InloopEvaluator needs at least one suite")
         self.cfg = cfg
@@ -344,7 +344,7 @@ class InloopEvaluator:
         self.pending: set[int] = set()
         self.notes: dict[str, Any] = {}
         need_tok = bool({"riders", "setbind", "uncheatable", "induction", "energy"} & set(cfg.suites))
-        self.tok = tokenizer if tokenizer is not None else (_load_tokenizer() if need_tok else None)
+        self.tok = tokenizer if tokenizer is not None else (_load_tokenizer(tokenizer_name) if need_tok else None)
         text_suites = sorted({"riders", "setbind", "uncheatable"} & set(cfg.suites))
         if text_suites and len(self.tok) > vocab_size:
             raise ValueError(f"in-loop {','.join(text_suites)} need the language vocab: "
@@ -430,7 +430,9 @@ class InloopEvaluator:
     def _prep_induction(self) -> None:
         from kotodama.eval.induction import build_repeat_batch, candidate_ids
         L = self.cfg.induction_len
-        special = sorted(set(getattr(self.tok, "all_special_ids", []) or []))
+        from kotodama.presets import special_token_ids
+
+        special = sorted(special_token_ids(self.tok))
         exclude = [i for i in special if i < self.vocab_size] or [0]
         eos = getattr(self.tok, "eos_token_id", None)
         prepend = eos if eos is not None and eos < self.vocab_size else None

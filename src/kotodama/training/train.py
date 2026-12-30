@@ -1566,7 +1566,7 @@ def train(args: argparse.Namespace) -> None:
         inloop = InloopEvaluator(
             _inloop_cfg, out_dir=args.checkpoint_dir, rank=rank, world_size=world_size,
             device=device, max_seq_len=config.max_position_embeddings,
-            vocab_size=config.vocab_size, log_fn=hm_log)
+            vocab_size=config.vocab_size, log_fn=hm_log, tokenizer_name=presets.tokenizer_for(config))
         _cum_tokens = None
         if args.batch_ramp_pct > 0 and args.batch_ramp_initial < 1.0:
             _cum_tokens = list(itertools.accumulate(

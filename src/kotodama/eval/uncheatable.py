@@ -5,7 +5,7 @@ A port of the Uncheatable Eval runner (Jellyfish042/uncheatable_eval,
 0.852 mean over 15 domains" on the 2026-04 release. The math is kept verbatim
 so numbers stay comparable with those logs:
 
-- each document is tokenized with the presets tokenizer, no special tokens;
+- each document uses the tokenizer recorded by the checkpoint with no special tokens;
 - the token list is cut into chunks of ``chunk_size`` (4000) tokens and every
   chunk is scored as ``[BOS] + chunk`` (``bos_mode=add_default_bos``; the
   SmolLM2 BOS is ``<|endoftext|>``), so each document token is predicted
@@ -73,6 +73,22 @@ EncodeFn = Callable[[str], list[int]]
 
 
 # ── Data ──────────────────────────────────────────────────────────────────────
+
+def domain_tokenizer(config: Any) -> tuple[str, Any]:
+    """Resolve the checkpoint's encoder and the token that opens a domain chunk."""
+    from kotodama import presets
+
+    tok_name = presets.tokenizer_for(config)   # the tokenizer the checkpoint trained with
+    tok = presets.load_tokenizer(tok_name)
+    if tok.bos_token_id is None and tok.eos_token == "<|endoftext|>":
+        tok.bos_token = tok.eos_token   # a trained BPE: <|endoftext|> opens each chunk, as it does for SmolLM2
+    if tok.bos_token_id is None:
+        raise SystemExit(f"{tok_name} has no BOS token")
+    if len(tok) > config.vocab_size:
+        raise SystemExit(f"tokenizer size {len(tok)} > model vocab {config.vocab_size}")
+    return tok_name, tok
+
+
 
 def _read_json_domain(path: Path) -> list[str]:
     if path.suffix == ".jsonl":
@@ -416,10 +432,8 @@ def main(argv: list[str] | None = None) -> None:
     logger.info("data: %d domains, %d docs from %s", len(domains),
                 sum(len(v) for v in domains.values()), args.data_dir)
 
-    from transformers import AutoTokenizer
 
     from kotodama.eval.model_loader import load_model
-    from kotodama.presets import TOKENIZER_NAME
 
     model_cfg: dict[str, Any] = dict(geometry)   # nothing stated: the loader decides (weights, config, preset)
     if args.rope_fp32:
@@ -434,11 +448,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"chunk_size {args.chunk_size} + BOS exceeds "
                          f"max_position_embeddings {model.config.max_position_embeddings}")
 
-    tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
-    if tok.bos_token_id is None:
-        raise SystemExit(f"{TOKENIZER_NAME} has no BOS token")
-    if len(tok) > model.config.vocab_size:
-        raise SystemExit(f"tokenizer size {len(tok)} > model vocab {model.config.vocab_size}")
+    tok_name, tok = domain_tokenizer(model.config)
 
     def encode(text: str) -> list[int]:
         return tok(text, add_special_tokens=False)["input_ids"]
@@ -457,7 +467,7 @@ def main(argv: list[str] | None = None) -> None:
         attn_res=bool(model.config.attn_res),
         attn_res_boundaries=(list(model.config.attn_res_boundaries)
                              if model.config.attn_res and model.config.attn_res_boundaries else None),
-        rope_fp32=model.config.rope_fp32, tokenizer=TOKENIZER_NAME,
+        rope_fp32=model.config.rope_fp32, tokenizer=tok_name,
         bos_mode="add_default_bos", bos_id=int(tok.bos_token_id),
         chunk_size=args.chunk_size, loss_precision=args.loss_precision,
         max_docs_per_domain=args.max_docs_per_domain,
