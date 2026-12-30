@@ -60,6 +60,20 @@ class StreamPolicy:
     vocab_size: int | None = None
     stream_sha256: str | None = None
     recorded_eos: bool = False
+    shuffled_width: int | None = None
+
+    def check_window(self, seq_len: int, *, allow_spliced_rows: bool = False) -> None:
+        """A training row may subdivide a shuffled chunk, without crossing into an unrelated chunk."""
+        if seq_len <= 0:
+            raise ProvenanceError("seq_len must be positive")
+        if self.shuffled_width is None or self.shuffled_width % seq_len == 0:
+            return
+        problem = (f"seq_len={seq_len} crosses shuffled chunks of {self.shuffled_width} tokens. "
+                   "Document masking cannot identify these joins. Reassemble from contiguous source streams "
+                   "at the requested length or an integer multiple of it.")
+        if not allow_spliced_rows:
+            raise ProvenanceError(problem + " Only a throughput benchmark should use --allow_spliced_rows.")
+        logger.warning("Benchmark with spliced rows. %s", problem)
 
     def require_compatible(self, other: "StreamPolicy") -> None:
         """Reject contradictions between two streams independent of the model that consumes them."""
@@ -90,8 +104,17 @@ def stream_policy(stream: Path, requested: int | None = None) -> StreamPolicy:
     side = stream.with_name(stream.name + ".json")
     backend = file_hash = vocab_size = None
     data: dict[str, Any] = {}
+    width = None
     if prov.exists():
         data = json.loads(prov.read_text())
+        if "chunks_per_source" in data or data.get("format") == FORMAT:
+            width = data.get("seq_len")
+            if type(width) is not int or width <= 0:
+                raise ProvenanceError(f"{stream} needs a positive shuffled chunk seq_len")
+            counts = data.get("chunks_per_source")
+            if (not isinstance(counts, list) or any(type(n) is not int or n < 0 for n in counts)
+                    or sum(counts) * width * BYTES_PER_TOKEN != stream.stat().st_size):
+                raise ProvenanceError(f"{stream} size differs from its shuffled chunk counts and seq_len")
         parts = data.get("selection") or {}
         if not isinstance(parts, dict) or not all(isinstance(item, dict) for item in parts.values()):
             raise ProvenanceError(f"{stream} has malformed source metadata")
@@ -139,7 +162,7 @@ def stream_policy(stream: Path, requested: int | None = None) -> StreamPolicy:
                 or not (data.get("total_tokens") or "tokens" in data)):
             raise ProvenanceError(f"{stream} has incomplete tokenizer or stream metadata")
     return StreamPolicy(int(eos), backend, file_hash, data.get("tokenizer"), vocab_size,
-                        data.get("stream_sha256"), recorded is not None)
+                        data.get("stream_sha256"), recorded is not None, width)
 
 
 def source_name(entry: str) -> str:

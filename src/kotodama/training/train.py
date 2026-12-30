@@ -719,6 +719,8 @@ def validate_stream_tokenizers(args: argparse.Namespace, config: KotodamaModelCo
                 raise ValueError("Stream vocabulary size differs from the model tokenizer")
             if local is not None and policy.eos_id != local.eos_token_id:
                 raise ValueError("Stream EOS differs from its tokenizer")
+            if not getattr(args, "allow_spliced_rows", False):
+                policy.check_window(args.sequence_length)
         except ValueError as exc:
             raise ValueError(f"--{flag} ({path}): {exc}") from exc
     if digest is not None:
@@ -1207,6 +1209,7 @@ def train(args: argparse.Namespace) -> None:
         raise ValueError("--balance_windows deals document-masked windows; it needs --doc_masking")
     varlen_dynamic = bool(getattr(args, "varlen_dynamic", True) and args.compile and doc_masking)
     data_seed = training_data_seed(args)
+    allow_spliced = getattr(args, "allow_spliced_rows", False)
     if is_main and data_seed != args.seed:
         logger.info("Data order seed %d (init seed %d)", data_seed, args.seed)
 
@@ -1238,6 +1241,7 @@ def train(args: argparse.Namespace) -> None:
             doc_masking=doc_masking,
             eos_id=None,
             substitute=substitute,
+            allow_spliced_rows=allow_spliced,
         )
         mix_fraction = float(getattr(args, "mix_fraction", 0.0) or 0.0)
         if getattr(args, "mix_data_path", None) and mix_fraction > 0.0:
@@ -1245,7 +1249,8 @@ def train(args: argparse.Namespace) -> None:
             dataset = MixedTokenDataset(
                 dataset,
                 TokenizedDataset(path=args.mix_data_path, seq_len=seq_len, rank=dp_rank,
-                                 world_size=dp_size, seed=data_seed, doc_masking=doc_masking, eos_id=None),
+                                 world_size=dp_size, seed=data_seed, doc_masking=doc_masking, eos_id=None,
+                                 allow_spliced_rows=allow_spliced),
                 mix_fraction,
                 window=window,
             )
@@ -1287,6 +1292,7 @@ def train(args: argparse.Namespace) -> None:
             seed=args.seed + 7919,
             doc_masking=doc_masking,
             eos_id=None,
+            allow_spliced_rows=allow_spliced,
         )
         def _make_eval_iter():
             collate_fn = collate_packed if doc_masking else None
@@ -2987,6 +2993,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tokenizer", type=str, default=None,
                    help="Hugging Face tokenizer ID or tokenizer.json file used for the data. Sets the model's "
                         "vocabulary size and is recorded in its checkpoints.")
+    p.add_argument("--allow_spliced_rows", action="store_true", default=argparse.SUPPRESS,
+                   help="Throughput benchmarks only. Permit a row to cross a recorded shuffle boundary. "
+                        "The resulting context can join unrelated documents. CLI only.")
     p.add_argument("--allow_unpinned_streams", action="store_true",
                    help="Allow a local tokenizer with legacy streams that have no file digest. Verify those inputs "
                         "independently before use. An explicit tokenizer mismatch always fails.")
@@ -3576,6 +3585,8 @@ def parse_args() -> argparse.Namespace:
     # so CLI flags take precedence over YAML values
     if args.config is not None:
         config = _load_yaml_config(args.config)
+        if "allow_spliced_rows" in config:
+            p.error("--allow_spliced_rows is a command-line benchmark option and cannot be set in a config")
         # Warn about unknown keys (likely typos)
         known_args = {a.dest for a in p._actions}
         unknown = set(config.keys()) - known_args

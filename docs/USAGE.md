@@ -224,6 +224,21 @@ Other run-shape flags:
 | `--mix_data_path`, `--mix_fraction`, `--mix_window START:END` | interleave a second token stream at an exact token fraction (token-debt scheduler, resumable), optionally only inside a global-token window |
 | `--data_seed` | data-order seed, independent of the init `--seed` (default: `--seed`) |
 
+### Training length and shuffled chunks
+
+A training row has to fit inside a contiguous chunk. An 8,192-token chunk can
+supply one 8,192-token row or two 4,096-token rows. When the stream records a
+shuffle width, the trainer checks that the row length divides it. This check
+also covers the secondary, evaluation and replacement streams.
+
+Reading an 8,192-token row from a stream shuffled in chunks of 4,096 can
+join unrelated passages. The attention mask sees no boundary unless the first
+chunk ends in EOS. For longer context, the assembly step takes the contiguous
+per-source streams and the new `--seq_len`. Raw files without a recorded
+shuffle width need an independent check. For throughput measurements only,
+`--allow_spliced_rows` permits these joins and logs a warning. The flag applies
+to a single launch.
+
 ### Branches that change the training data
 
 A full checkpoint records the input order and the last batch consumed on each data rank.

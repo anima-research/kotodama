@@ -184,6 +184,7 @@ class TokenizedDataset(IterableDataset):
         doc_masking: bool = False,
         eos_id: int | None = 0,
         substitute: tuple[str, str | Path] | None = None,
+        allow_spliced_rows: bool = False,
     ) -> None:
         super().__init__()
         self.path = Path(path)
@@ -198,6 +199,7 @@ class TokenizedDataset(IterableDataset):
         if self.path.stat().st_size % BYTES_PER_TOKEN:
             raise ValueError(f"Data ends in a partial token: {self.path}")
         self.policy = stream_policy(self.path, eos_id)
+        self.policy.check_window(seq_len, allow_spliced_rows=allow_spliced_rows)
         self.eos_id = self.policy.eos_id
 
         # Memory-map the data (read-only)
@@ -222,7 +224,7 @@ class TokenizedDataset(IterableDataset):
         self._sub_data: np.ndarray | None = None
         self.substitution: tuple[str, StreamPolicy] | None = None
         if substitute is not None:
-            self._init_substitute(*substitute)
+            self._init_substitute(*substitute, allow_spliced_rows=allow_spliced_rows)
 
         # Track position for checkpointing
         self._position: int = 0  # index into shuffled order
@@ -237,7 +239,7 @@ class TokenizedDataset(IterableDataset):
             doc_masking,
         )
 
-    def _init_substitute(self, source: str, replacement: str | Path) -> None:
+    def _init_substitute(self, source: str, replacement: str | Path, *, allow_spliced_rows: bool) -> None:
         """Read every ``source`` chunk of this stream from ``replacement`` instead (the same batch order otherwise).
 
         The stream's provenance names each chunk's source; ``seq_len`` must equal its chunk size. Chunk ``c`` reads
@@ -257,6 +259,7 @@ class TokenizedDataset(IterableDataset):
         if rep_path.stat().st_size % BYTES_PER_TOKEN:
             raise ValueError(f"Replacement data ends in a partial token: {rep_path}")
         other = stream_policy(rep_path, self.eos_id)
+        other.check_window(self.seq_len, allow_spliced_rows=allow_spliced_rows)
         self.policy.require_compatible(other)
         self.substitution = (source, other)
         self._sub_mask = labels.labels == names.index(source)

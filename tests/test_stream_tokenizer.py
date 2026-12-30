@@ -41,7 +41,7 @@ def _build(parent, name):
 
 
 def _args(monkeypatch, file, data_path, *flags):
-    args = ["train", "--model_size", "smoke", "--data_path", str(data_path), *flags]
+    args = ["train", "--model_size", "smoke", "--sequence_length", "4", "--data_path", str(data_path), *flags]
     if file:
         args.extend(["--tokenizer", str(file)])
     monkeypatch.setattr(sys, "argv", args)
