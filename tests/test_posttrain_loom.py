@@ -546,3 +546,16 @@ def test_switch_model_hands_the_scene_over_after_n_turns() -> None:
     assert path["depth"] == 6
     by_turn = [m for _, m in sorted(asked)]  # one draw per node: turn index = number of turn breaks in the prompt - 1
     assert by_turn[:3] == [None, None, None] and set(by_turn[3:]) == {"carry"}
+
+
+def test_engagement_does_not_hide_a_protocol_mismatch():
+    import pytest
+    from kotodama.serve.score_client import ScoringMismatch
+
+    async def incompatible(pairs):
+        raise ScoringMismatch("different tokenizers")
+
+    cfg = loom.LoomConfig(candidates=4, children=1, width=1, max_depth=3, min_turns=2, select="engage")
+    with pytest.raises(ScoringMismatch):
+        asyncio.run(loom.grow(SEED, "t0", fake()[0], cfg, SelfPlayConfig(min_turns=2), "s",
+                              lambda k, r: None, incompatible))

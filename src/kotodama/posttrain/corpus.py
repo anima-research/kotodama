@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from kotodama.posttrain.transcript import Transcript, Turn, parse_row, render
+from kotodama.serve.score_client import ScoreEncoders
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,7 @@ def meters(transcripts: list[dict[str, Any]], candidates: list[dict[str, Any]]) 
 # ── fluency ──────────────────────────────────────────────────────────────────
 
 
-def fluency_items(transcripts: list[dict[str, Any]], tokenizer: Any) -> list[dict[str, Any]]:
+def fluency_items(transcripts: list[dict[str, Any]], tokenizer: Any = None) -> list[dict[str, Any]]:
     """One scoring item per generated turn: the document up to the open tag, then the turn's text."""
     from kotodama.posttrain.transcript import render_prompt
 
@@ -174,29 +175,42 @@ def fluency_items(transcripts: list[dict[str, Any]], tokenizer: Any) -> list[dic
         for k in range(max(first, 0), len(tr.turns)):
             turn = tr.turns[k]
             prompt = render_prompt(Transcript(tr.turns[:k], tr.header), turn.speaker)
-            items.append({"id": f"{t.get('tid', t.get('seed'))}:{k}",
-                          "prompt_ids": tokenizer.encode(prompt, add_special_tokens=False),
-                          "completion_ids": tokenizer.encode(" " + turn.text, add_special_tokens=False)})
-    return [it for it in items if it["prompt_ids"] and it["completion_ids"]]
+            key = f"{t.get('tid', t.get('seed'))}:{k}"
+            if tokenizer is None:
+                items.append({"id": key, "prompt": prompt, "completion": " " + turn.text})
+            else:
+                p = tokenizer.encode(prompt, add_special_tokens=False)
+                c = tokenizer.encode(" " + turn.text, add_special_tokens=False)
+                if p and c:
+                    items.append({"id": key, "prompt_ids": p, "completion_ids": c})
+    return items
 
 
 def score_fluency(items: list[dict[str, Any]], endpoint: str, timeout: float = 600.0,
-                  transport: Any = None, per_item: bool = False) -> dict[str, Any]:
+                  transport: Any = None, per_item: bool = False,
+                  encoders: ScoreEncoders | None = None) -> dict[str, Any]:
     """Token-weighted mean NLL (and per-turn quantiles) from the server's ``/score_tokens``. ``per_item``: also
     ``{"items": {id: [sum_nll, n_tokens]}}``. ``transport``: an httpx transport (tests pass a mock)."""
     import httpx
 
     from kotodama.serve.logprobs import plan_batches
 
-    lens = [len(it["prompt_ids"]) + len(it["completion_ids"]) for it in items]
+    text = any("prompt" in it for it in items)
+    encoders = encoders or ScoreEncoders()
+    # The replica batches text by encoded length. The ID path can do that here.
+    lens = [1] * len(items) if text else [len(it["prompt_ids"]) + len(it["completion_ids"]) for it in items]
     per_turn: list[float] = []
     by_id: dict[str, list[float]] = {}
     tot_nll = tot_tok = 0.0
     with httpx.Client(timeout=timeout, transport=transport) as client:
         for batch in plan_batches(lens):
-            r = client.post(endpoint.rstrip("/") + "/score_tokens", json={"items": [items[i] for i in batch]})
+            payload = [items[i] for i in batch]
+            r = client.post(endpoint.rstrip("/") + "/score_tokens", json={"pairs" if text else "items": payload})
             r.raise_for_status()
-            for res in r.json()["results"]:
+            body = r.json()
+            if text:
+                encoders.check(body, payload)
+            for res in body["results"]:
                 if per_item:
                     by_id[str(res["id"])] = [round(float(res["sum_nll"]), 4), int(res["n_tokens"])]
                 if res["n_tokens"]:
@@ -207,6 +221,8 @@ def score_fluency(items: list[dict[str, Any]], endpoint: str, timeout: float = 6
     q = (lambda p: round(per_turn[min(len(per_turn) - 1, int(p * len(per_turn)))], 4)) if per_turn else (lambda p: None)
     out = {"turns": len(per_turn), "tokens": int(tot_tok), "mean_nll": round(tot_nll / max(tot_tok, 1), 4),
            "turn_nll_p10_p50_p90": [q(.1), q(.5), q(.9)]}
+    if text:
+        out.update(encoders.identity())
     if per_item:
         out["items"] = by_id
     return out
@@ -356,12 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(a.out).write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in items))
         logger.info("wrote %d items -> %s", len(items), a.out)
     elif a.cmd == "fluency":
-        from transformers import AutoTokenizer
-
-        from kotodama.presets import TOKENIZER_NAME
-
-        items = fluency_items(list(_read(Path(a.run) / "transcripts.jsonl")),
-                              AutoTokenizer.from_pretrained(TOKENIZER_NAME))
+        items = fluency_items(list(_read(Path(a.run) / "transcripts.jsonl")))
         res = score_fluency(items, a.endpoint)
         (Path(a.run) / "fluency.json").write_text(json.dumps(res, indent=1))
         print(json.dumps(res, indent=1))

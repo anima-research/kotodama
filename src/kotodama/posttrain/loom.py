@@ -78,6 +78,7 @@ from kotodama.posttrain.selfplay import (Complete, PromptTooLong, SeedSpec, Self
                                          split_completion, spoken_text)
 from kotodama.posttrain.transcript import Transcript, Turn, render_prompt, stop_sequences, to_row
 from kotodama.serve.laws import law
+from kotodama.serve.score_client import ScoreEncoders, ScoringMismatch
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +154,11 @@ async def engagement(turns: tuple[Turn, ...], header: str, cast: list[str], cand
     raw = await complete(with_c, replies, stops, **(fields or {}))
     texts = [split_completion(t, stops, fr, hit)[0].strip() for t, fr, hit in raw]
     texts = [t for t in texts if t] or ["..."]
-    lps = await score([(p, " " + t) for t in texts for p in (with_c, without)])
+    pairs = [(p, " " + t) for t in texts for p in (with_c, without)]
+    if isinstance(score, _RemoteScore):
+        lps = await score(pairs, model=(fields or {}).get("model"))
+    else:
+        lps = await score(pairs)
     return sum(lps[2 * i] - lps[2 * i + 1] for i in range(len(texts))) / len(texts)
 
 
@@ -266,6 +271,8 @@ async def grow(seed: SeedSpec, tree: str, complete: Complete, cfg: LoomConfig, s
                                                          Turn(speaker, cands[i].text), complete, score,
                                                          cfg.engage_replies, utility) for i in survivors))
                 eng = dict(zip(survivors, vals))
+            except ScoringMismatch:
+                raise
             except Exception as e:  # a failed scoring round costs this node its weighting, not the tree
                 logger.warning("node %s: engagement scoring failed (%s); choosing uniformly", node.id, e)
                 stats["engage_failures"] = stats.get("engage_failures", 0) + 1
@@ -334,44 +341,57 @@ async def grow(seed: SeedSpec, tree: str, complete: Complete, cfg: LoomConfig, s
     return stats
 
 
-def http_scorer(endpoints: list[str], timeout: float = 600.0, transport: Any = None,
-                max_completion_tokens: int = 256,
-                total: bool = False) -> tuple[Score, Callable[[], Awaitable[None]]]:
-    """A ``Score`` over the servers' /score_tokens (round-robin), tokenizing locally; and its async closer. A prompt
-    keeps its last 3500 tokens and a completion its first ``max_completion_tokens``. ``total``: the summed log-prob
-    of each completion instead of its per-token mean."""
-    import httpx
-    from transformers import AutoTokenizer
+class _RemoteScore:
+    """Round-robin scoring. The replica that owns the weights encodes both strings."""
 
-    from kotodama import presets
+    def __init__(self, endpoints: list[str], client: Any, limit: int, total: bool, model: str):
+        self.endpoints = endpoints
+        self.client = client
+        self.limit = limit
+        self.total = total
+        self.default_model = model
+        self.encoders = ScoreEncoders()
+        self.counter = 0
 
-    tok = AutoTokenizer.from_pretrained(presets.TOKENIZER_NAME)
-    client = httpx.AsyncClient(timeout=timeout, transport=transport)
-    counter = {"i": 0}
+    async def __call__(self, pairs: list[tuple[str, str]], model: str | None = None) -> list[float]:
+        import httpx
 
-    async def score(pairs: list[tuple[str, str]]) -> list[float]:
+        key = model or self.default_model
         out: list[float] = []
         for k in range(0, len(pairs), 32):
-            items = [{"id": str(j), "prompt_ids": tok.encode(p, add_special_tokens=False)[-3500:],
-                      "completion_ids": tok.encode(c, add_special_tokens=False)[:max_completion_tokens]}
-                     for j, (p, c) in enumerate(pairs[k:k + 32])]
-            for attempt in range(4):  # idle keep-alive sockets get closed server-side between engagement rounds
-                url = endpoints[counter["i"] % len(endpoints)].rstrip("/") + "/score_tokens"
-                counter["i"] += 1
+            items = [{"id": str(j), "prompt": p, "completion": c, "max_prompt_tokens": 3500,
+                      "max_completion_tokens": self.limit} for j, (p, c) in enumerate(pairs[k:k + 32])]
+            payload = {"pairs": items, **({"model": key} if key else {})}
+            for attempt in range(4):
+                url = self.endpoints[self.counter % len(self.endpoints)].rstrip("/") + "/score_tokens"
+                self.counter += 1
                 try:
-                    r = await client.post(url, json={"items": items})
+                    r = await self.client.post(url, json=payload)
+                    if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+                        raise ScoringMismatch(f"Replica refused text scoring (HTTP {r.status_code})")
                     r.raise_for_status()
                     break
-                except (httpx.HTTPError, httpx.TimeoutException) as e:
+                except httpx.HTTPError as e:
                     if attempt == 3:
                         raise
-                    logger.warning("score request failed (%s); retrying", e)
+                    logger.warning("score request failed (%s), retrying", e)
                     await asyncio.sleep(2 ** attempt)
-            out += [(-x["sum_nll"] if total else -x["mean_nll"]) if x["n_tokens"] else 0.0
-                    for x in r.json()["results"]]
+            body = r.json()
+            self.encoders.check(body, items, key)
+            out += [(-x["sum_nll"] if self.total else -x["mean_nll"]) if x["n_tokens"] else 0.0
+                    for x in body["results"]]
         return out
 
-    return score, client.aclose
+
+def http_scorer(endpoints: list[str], timeout: float = 600.0, transport: Any = None,
+                max_completion_tokens: int = 256, total: bool = False,
+                model: str = "") -> tuple[Score, Callable[[], Awaitable[None]]]:
+    """Score prompt suffixes of 3,500 tokens and completion prefixes of up to max_completion_tokens.
+    Returns the score function and its async closer. The default is per-token log-probability."""
+    import httpx
+
+    client = httpx.AsyncClient(timeout=timeout, transport=transport)
+    return _RemoteScore(endpoints, client, max_completion_tokens, total, model), client.aclose
 
 
 def finished(run_dir: Path) -> dict[str, str]:
@@ -824,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     complete, close = oai_completer(a.endpoint, sampling, a.max_tokens, model=a.model,
                                     steer=parse_steer(a.steer) or None, steer_rule=a.steer_rule)
 
-    score, close_score = http_scorer(a.endpoint) if a.select == "engage" else (None, None)
+    score, close_score = http_scorer(a.endpoint, model=a.model) if a.select == "engage" else (None, None)
 
     async def go() -> dict[str, Any]:
         try:

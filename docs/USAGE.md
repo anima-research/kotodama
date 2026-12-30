@@ -73,6 +73,11 @@ serving engine computes. Preference runs precompute reference log-probs once (di
 reuse) and refuse more than one epoch. The self-copy labeller flags verbatim reuse
 of the model's own text and template loops, never reuse of names or objects.
 
+SFT and preference training use the tokenizer that the base checkpoint
+records. An explicit `--tokenizer` can relocate a matching file. The preference
+reference needs the same vocabulary. ChatML requires the control IDs in
+`kotodama.serve.chatml`.
+
 ### Evaluate
 
 `<ckpt>` is a `.pt` / `.pt.zst` path, a registry name (`configs/checkpoints.yaml`), a published-weights directory, or
@@ -130,6 +135,27 @@ binding batteries' scorer), `/v1/models`, `/info` and `/health`. The default
 decode path is a static-KV-cache, compiled, CUDA-graphed engine
 (`kotodama/model/decode_engine.py`); the eager `llama.py` loop is the parity
 reference. ChatML and stop tokens live in `kotodama/serve/chatml.py`.
+
+#### Scoring a continuation
+
+`POST /score_tokens` accepts either `items` or `pairs`. Each result includes
+the number of completion tokens, the sum of their negative log probabilities
+and the mean per token. Results keep the request order.
+
+- `{"items":[{"id":"x","prompt_ids":[1,2],"completion_ids":[3]}]}` scores exact
+  token IDs. The response contains `results` and `model`. This form keeps the
+  token boundary that the sampler produced.
+- `{"pairs":[{"id":"x","prompt":"The door is","completion":" open"}]}` sends
+  text to the replica that holds the model. The replica encodes each side
+  separately, including leading spaces. Optional `max_prompt_tokens` and
+  `max_completion_tokens` on a pair keep the end of the prompt and the start of
+  the completion. The response adds `tokenizer` and `tokenizer_sha256`. A
+  file tokenizer reports its basename and digest. A named one reports its
+  model ID and a null digest.
+
+The Loom engagement scorer and the corpus and sampling-law fluency scorers
+send text pairs. They require a server with that protocol and reject calls
+that mix encoders for the same requested model.
 
 ### Telemetry and tooling
 

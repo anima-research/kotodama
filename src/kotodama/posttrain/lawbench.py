@@ -551,13 +551,18 @@ def row_meters(row: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
 # ── fluency (plain-model NLL of what each cell wrote) ────────────────────────
 
 
-def fluency_items(rows: list[dict[str, Any]], items: dict[str, dict[str, Any]], tokenizer: Any,
+def fluency_items(rows: list[dict[str, Any]], items: dict[str, dict[str, Any]], tokenizer: Any = None,
                   max_prompt_tokens: int = 3000, max_completion_tokens: int = 512) -> list[dict[str, Any]]:
     """One ``/score_tokens`` item per generated text: a completion draw 0 given its prompt; every dialogue turn
     given the transcript before it (header and seed turns included)."""
     out = []
 
     def add(rid: str, prompt: str, text: str) -> None:
+        if tokenizer is None:
+            if prompt and text:
+                out.append({"id": rid, "prompt": prompt, "completion": text, "max_prompt_tokens": max_prompt_tokens,
+                            "max_completion_tokens": max_completion_tokens})
+            return
         p = tokenizer.encode(prompt, add_special_tokens=False)[-max_prompt_tokens:]
         c = tokenizer.encode(text, add_special_tokens=False)[:max_completion_tokens]
         if p and c:
@@ -789,22 +794,20 @@ def main(argv: list[str] | None = None) -> int:
     panels = {p.name: p for p in _panels(a.panel)}
     run = Path(a.run)
     if a.cmd == "fluency":
-        from transformers import AutoTokenizer
-
         from kotodama.posttrain.corpus import score_fluency
-        from kotodama.presets import TOKENIZER_NAME
+        from kotodama.serve.score_client import ScoreEncoders
 
-        tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+        encoders = ScoreEncoders()
         (run / "fluency").mkdir(exist_ok=True)
         for name, p in panels.items():
             items = {it["id"]: it for it in p.items}
-            fi = fluency_items(read_jsonl(run / "gen" / f"{name}.jsonl"), items, tok)
-            res = score_parallel(fi, lambda part: score_fluency(part, a.endpoint, per_item=True)["items"],
-                                 a.workers)
+            fi = fluency_items(read_jsonl(run / "gen" / f"{name}.jsonl"), items)
+            res = score_parallel(fi, lambda part: score_fluency(
+                part, a.endpoint, per_item=True, encoders=encoders)["items"], a.workers)
             rows = fluency_by_row(res)
             tot = [sum(v[0] for v in res.values()), sum(v[1] for v in res.values())]
             out = {"texts": len(fi), "tokens": int(tot[1]), "mean_nll": round(tot[0] / max(tot[1], 1), 4),
-                   "rows": rows}
+                   "rows": rows, **encoders.identity()}
             (run / "fluency" / f"{name}.json").write_text(json.dumps(out))
             logger.info("%s: %d texts, mean NLL %s", name, len(fi), out["mean_nll"])
         return 0

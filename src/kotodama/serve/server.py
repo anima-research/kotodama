@@ -880,6 +880,7 @@ from kotodama.serve.logprobs import (  # noqa: E402
     LOGPROB_MAX_BATCH,
     LOGPROB_MAX_TOTAL_TOKENS,
     LogprobLimitError,
+    plan_batches,
     score_logprob_batch,
     score_token_nll_batch,
 )
@@ -913,8 +914,62 @@ class TokenScoreItem(BaseModel):
     completion_ids: list[int] = Field(default_factory=list)
 
 
-class TokenScoreRequest(BaseModel):
+class _ScoreRequest(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def one_input_form(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "items" in value and "pairs" in value:
+            raise ValueError("Send either exact token items or text pairs")
+        return value
+
+
+class TokenScoreRequest(_ScoreRequest):
     items: list[TokenScoreItem] = Field(..., min_length=1, max_length=LOGPROB_MAX_BATCH)
+
+
+class TextScorePair(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    prompt: str = Field(..., min_length=1)
+    completion: str
+    max_prompt_tokens: int | None = Field(None, ge=1)
+    max_completion_tokens: int | None = Field(None, ge=1)
+
+
+class TextScoreRequest(_ScoreRequest):
+    pairs: list[TextScorePair] = Field(..., min_length=1, max_length=LOGPROB_MAX_BATCH)
+
+
+def _score_text(request: TextScoreRequest) -> dict[str, Any]:
+    """Encode each side independently. Keep the prompt suffix and completion prefix when limits are set."""
+    assert _model is not None and _tokenizer is not None
+    items = []
+    lengths = []
+    for pair in request.pairs:
+        p = _tokenizer.encode(pair.prompt, add_special_tokens=False)
+        c = _tokenizer.encode(pair.completion, add_special_tokens=False)
+        if pair.max_prompt_tokens is not None:
+            p = p[-pair.max_prompt_tokens:]
+        c = c[:pair.max_completion_tokens]
+        if not p:
+            raise HTTPException(400, "Text scoring needs at least one prompt token")
+        items.append(TokenScoreItem(id=pair.id, prompt_ids=p, completion_ids=c))
+        lengths.append(len(p) + len(c))
+
+    # Bound padded logits as well as the sum of the unpadded lengths. Restore request order by index.
+    max_batch = min(LOGPROB_MAX_BATCH, max(1, LOGPROB_MAX_TOTAL_TOKENS // max(lengths)))
+    results: list[Any] = [None] * len(items)
+    for batch in plan_batches(lengths, max_batch=max_batch, max_total_tokens=LOGPROB_MAX_TOTAL_TOKENS):
+        scored = _score_tokens(TokenScoreRequest(items=[items[i] for i in batch]))
+        for i, row in zip(batch, scored["results"], strict=True):
+            results[i] = row
+    name = getattr(_model.config, "tokenizer", None) or presets.TOKENIZER_NAME
+    digest = getattr(_model.config, "tokenizer_sha256", None)
+    if name.endswith(".json"):
+        if not digest:
+            raise HTTPException(409, "Text scoring requires a verified local tokenizer")
+        name = Path(name).name
+    return {"results": results, "model": _model_name(), "tokenizer": name, "tokenizer_sha256": digest}
 
 
 @torch.inference_mode()
@@ -2258,12 +2313,12 @@ async def logprobs_endpoint(request: LogprobRequest):
 
 
 @app.post("/score_tokens")
-async def score_tokens_endpoint(request: TokenScoreRequest):
-    """Per-token NLL of exact token-id continuations under the plain model
-    (temperature 1, no penalty, no truncation) — the coherence read for
-    sampled text (ids as returned by /generate's completion_ids)."""
+async def score_tokens_endpoint(request: TokenScoreRequest | TextScoreRequest):
+    """Plain per-token NLL for exact ID continuations or text pairs encoded by this replica."""
     if _model is None or _tokenizer is None:
         raise HTTPException(503, "Model not loaded")
+    if isinstance(request, TextScoreRequest):
+        return await _run_generation(_score_text, request)
     return await _run_generation(_score_tokens, request)
 
 
