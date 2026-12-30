@@ -282,13 +282,6 @@ def check_weight_routing(raw_model: torch.nn.Module, state: dict[str, Any]) -> d
 
     record = checked_model_record(state)
     config = getattr(raw_model, "config", None)
-    if "rope_theta" in record and record["rope_theta"] != getattr(config, "rope_theta", None):
-        raise ValueError("Weight import needs the recorded rope_theta")
-    if "max_position_embeddings" in record:
-        before, after = record["max_position_embeddings"], getattr(config, "max_position_embeddings", None)
-        if before != after:
-            # A length curriculum can resize the tables. Frequencies on the shared prefix stay fixed.
-            logger.warning("Resizing the rotary table from %s to %s positions for training", before, after)
     current = _vocabulary(config) if getattr(config, "tokenizer", None) else {}
     match_tokenizer(record, {"tokenizer": None, "tokenizer_sha256": None, **current})
     if recorded_routing(record):
@@ -297,6 +290,13 @@ def check_weight_routing(raw_model: torch.nn.Module, state: dict[str, Any]) -> d
         from kotodama.model.llama import routing_eps_compat
 
         match_routing(record, {**vars(config), ROUTING_EPS_FIELD: routing_eps_compat(config)})
+    if "rope_theta" in record and record["rope_theta"] != getattr(config, "rope_theta", None):
+        raise ValueError("Weight import needs the recorded rope_theta")
+    if "max_position_embeddings" in record:
+        before, after = record["max_position_embeddings"], getattr(config, "max_position_embeddings", None)
+        if before != after:
+            # A length curriculum can resize the tables. Frequencies on the shared prefix stay fixed.
+            logger.warning("Resizing the rotary table from %s to %s positions for training", before, after)
     return record
 
 
