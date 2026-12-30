@@ -13,7 +13,7 @@ the global torch RNG (seeded by ``--seed`` before model construction), so a sche
                   (residual projections keep their 1/sqrt(2L) factor).
   depth_graded    standard weights; the QK-norm gains are raised so attention logits are DEPTH_PEAK× sharper in
                   the mid-stack (ramp up L4→L12, plateau L12–L17, ramp down L17→L25). Requires qk_norm (with QK-norm,
-                  scaling W_Q/W_K would not change the logits at all).
+                  scaling W_Q/W_K would not change the logits at all). Shared QK norms require one target gain.
   small_attn_out  attention o_proj × 0.1 (attention starts near-silent; which heads organize is left to the data).
 
 Embeddings, the LM head, norms (except depth_graded's QK gains) and AttnRes routing parameters are untouched.
@@ -122,19 +122,23 @@ def depth_gain(layer: int, n_layers: int) -> float:
 @torch.no_grad()
 def _depth_graded(model: nn.Module) -> None:
     layers = _layers(model)
+    gains: dict[nn.Parameter, float] = {}
     for i, layer in enumerate(layers):
         at = layer.attn
         if not getattr(at, "qk_norm", False):
             raise ValueError("depth_graded needs qk_norm (logits are only temperature-controlled through the norm gains)")
         g = math.sqrt(depth_gain(i, len(layers)))     # q·k scales with g_q·g_k
-        at.q_norm.weight.mul_(g)
-        at.k_norm.weight.mul_(g)
+        for norm in (at.q_norm, at.k_norm):
+            if not math.isclose(gains.setdefault(norm.weight, g), g, rel_tol=1e-12):
+                raise ValueError("depth_graded assigns different gains to a shared QK norm")
+    for weight, gain in gains.items():
+        weight.mul_(gain)
 
 
 @torch.no_grad()
 def _small_attn_out(model: nn.Module) -> None:
-    for layer in _layers(model):
-        layer.attn.o_proj.weight.mul_(SMALL_O)
+    for weight in dict.fromkeys(layer.attn.o_proj.weight for layer in _layers(model)):
+        weight.mul_(SMALL_O)
 
 
 def apply_init_scheme(model: nn.Module, scheme: str) -> None:

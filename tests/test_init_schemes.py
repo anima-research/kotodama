@@ -104,3 +104,39 @@ def test_small_attn_out():
     m = _model(); before = m.layers[1].attn.o_proj.weight.clone()
     apply_init_scheme(m, "small_attn_out")
     assert torch.allclose(m.layers[1].attn.o_proj.weight, before * 0.1)
+
+
+def _looped(start: int, span: int, passes: int = 2) -> KotodamaModel:
+    cfg = KotodamaModelConfig(hidden_size=32, num_layers=28, num_attention_heads=4, num_kv_heads=2,
+                              head_dim=8, intermediate_size=96, vocab_size=128, max_position_embeddings=64,
+                              use_liger=False, attn_impl="sdpa", loop_start=start, loop_len=span, loop_times=passes)
+    return KotodamaModel(cfg)
+
+
+@pytest.mark.parametrize("passes", [2, 3])
+def test_small_attn_out_scales_each_shared_weight_once(passes):
+    m = _looped(10, 4, passes)
+    assert m.layers[10].attn is m.layers[14].attn
+    before = [layer.attn.o_proj.weight.clone() for layer in m.layers]
+    apply_init_scheme(m, "small_attn_out")
+    for layer, weight in zip(m.layers, before, strict=True):
+        assert torch.equal(layer.attn.o_proj.weight, weight * .1)
+
+
+def test_depth_graded_checks_all_shared_targets_before_mutating_any_layer():
+    m = _looped(10, 4)
+    assert m.layers[10].attn is m.layers[14].attn
+    assert depth_gain(10, 28) != depth_gain(14, 28)
+    before = _state(m)
+    with pytest.raises(ValueError, match="depth_graded.*shared"):
+        apply_init_scheme(m, "depth_graded")
+    assert all(torch.equal(before[k], v) for k, v in m.state_dict().items())
+
+
+def test_depth_graded_allows_shared_plateau_at_single_gain():
+    m = _looped(12, 2, 3)
+    assert m.layers[12].attn is m.layers[14].attn is m.layers[16].attn
+    apply_init_scheme(m, "depth_graded")
+    for i, layer in enumerate(m.layers):
+        product = layer.attn.q_norm.weight * layer.attn.k_norm.weight
+        assert torch.allclose(product, torch.full_like(product, depth_gain(i, 28)))
