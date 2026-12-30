@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 class KotodamaEvalLM(TemplateLM):
     """lm-eval adapter for KotodamaModel checkpoints."""
+
+    observe_request: Callable[[tuple[str, str], list[int], list[int], int], None] | None = None
 
     def __init__(
         self,
@@ -173,6 +175,9 @@ class KotodamaEvalLM(TemplateLM):
             end = min(len(full) - 1, self._max_length)
             if len(full) > self._max_length:
                 full = full[-(self._max_length + 1):-1]
+            if self.observe_request is not None:
+                retained = end - len(cont_toks) + 1
+                self.observe_request(_strings, full[:retained], cont_toks, len(ctx_toks) - retained)
             prepped.append((idx, full))
             targets.append((end, cont_toks))
 

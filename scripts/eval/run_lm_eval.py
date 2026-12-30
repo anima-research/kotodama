@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from scripts.eval.merge_lmeval_shards import publish_results
+from scripts.eval.lm_eval_results import AccuracyItems, add_accuracy_flag, item_version, publish_results, weight_fingerprint
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,6 +46,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run lm-eval benchmarks on KotodamaModel checkpoints"
     )
+    add_accuracy_flag(parser)
     parser.add_argument(
         "--checkpoint",
         type=str,
@@ -131,6 +132,9 @@ def run_eval(args: argparse.Namespace) -> None:
         raise ValueError("Empty checkpoint, empty task or duplicated task in evaluation")
     overwrite = getattr(args, "overwrite", False)
     defer = overwrite and len(checkpoints) > 1
+    retain = getattr(args, "accuracy_items", False)
+    for label in labels:
+        AccuracyItems.check_output(output_dir / label, overwrite=overwrite and retain)
     output_dir.mkdir(parents=True, exist_ok=True)
     outputs = [output_dir / label / "results.json" for label in labels]
     comparison_file = output_dir / "comparison.json"
@@ -155,6 +159,7 @@ def run_eval(args: argparse.Namespace) -> None:
         attn_res_config = {"attn_res": False} if b is None else {"attn_res": True, "attn_res_boundaries": b}
     all_results: dict[str, dict] = {}
 
+    item_sets: dict[str, dict] = {}
     failures = []
     for ckpt_path, ckpt_name in zip(checkpoints, labels, strict=True):
         logger.info("Evaluating checkpoint: %s", ckpt_name)
@@ -173,10 +178,13 @@ def run_eval(args: argparse.Namespace) -> None:
                 model_overrides={"rope_fp32": True} if args.rope_fp32 else None,
             )
 
+            records = AccuracyItems() if retain else None
+            if records:
+                records.attach(lm)
             eval_kwargs: dict = {
                 "model": lm,
                 "tasks": task_list,
-                "log_samples": False,
+                "log_samples": retain,
             }
             if args.limit is not None:
                 eval_kwargs["limit"] = args.limit
@@ -188,6 +196,11 @@ def run_eval(args: argparse.Namespace) -> None:
             serializable = checked_task_results(results, task_list)
             if all_results and serializable.keys() != next(iter(all_results.values())).keys():
                 raise ValueError("Task coverage differs between checkpoints")
+            if records:
+                fingerprint = weight_fingerprint(getattr(lm.model, "_orig_mod", lm.model))
+                item_sets[ckpt_name] = records.build(results, item_version(), fingerprint["sha256"], lm.max_length)
+                if not defer:
+                    records.write(output_dir / ckpt_name, item_sets[ckpt_name], overwrite=overwrite)
             if not defer:
                 results_file = output_dir / ckpt_name / "results.json"
                 publish_results(results_file, serializable, overwrite=overwrite)
@@ -224,6 +237,8 @@ def run_eval(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Evaluation failed for {failures}. {detail}")
     if defer:
         for name, rows in all_results.items():
+            if retain:
+                AccuracyItems.write(output_dir / name, item_sets[name], overwrite=True)
             publish_results(output_dir / name / "results.json", rows, overwrite=True)
 
     # Summary comparison if multiple checkpoints

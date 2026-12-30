@@ -28,15 +28,14 @@ from __future__ import annotations
 
 import argparse
 import gc
-import hashlib
-import json
 import logging
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from scripts.eval.run_lm_eval import DEFAULT_TASKS
+from scripts.eval.lm_eval_results import AccuracyItems, add_accuracy_flag, item_version, publish_results, weight_fingerprint
+from scripts.eval.run_lm_eval import DEFAULT_TASKS, checked_task_results
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,21 +115,6 @@ def load_tokenizer(repo: str, revision: str, cache_dir: str | None, trust_remote
     return tok, "main"
 
 
-def weight_fingerprint(model: torch.nn.Module) -> dict[str, Any]:
-    """sha256 over every parameter's bytes (name-sorted) plus summary stats."""
-    h = hashlib.sha256()
-    total = 0.0
-    total_abs = 0.0
-    with torch.no_grad():
-        for name, p in sorted(model.named_parameters(), key=lambda kv: kv[0]):
-            flat = p.detach().reshape(-1)
-            h.update(name.encode())
-            h.update(flat.contiguous().view(torch.uint8).cpu().numpy().tobytes())
-            total += flat.sum(dtype=torch.float64).item()
-            total_abs += flat.abs().sum(dtype=torch.float64).item()
-    return {"sha256": h.hexdigest(), "sum": total, "abs_sum": total_abs}
-
-
 def load_hf_model(
     model_id: str, revision: str, cache_dir: str | None, weights: str, device: str
 ) -> tuple[torch.nn.Module, Any, dict[str, Any]]:
@@ -186,6 +170,7 @@ def load_hf_model(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    add_accuracy_flag(p)
     p.add_argument("--model", required=True, help="HF repo id, or a local model directory")
     p.add_argument("--revision", default="main")
     p.add_argument("--output-dir", required=True)
@@ -214,6 +199,11 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    records = AccuracyItems() if args.accuracy_items else None
+    AccuracyItems.check_output(out_dir, overwrite=False)
+    if records and ((out_dir / "results.json").exists() or (out_dir / "meta.json").exists()):
+        raise FileExistsError(f"Choose a new output directory for item scores, {out_dir} has results")
+
     model, tokenizer, info = load_hf_model(
         args.model, args.revision, args.cache_dir, args.weights, args.device
     )
@@ -225,10 +215,12 @@ def main() -> None:
         model, tokenizer, args.device, args.batch_size, max_length,
         args.max_batch_tokens, f"{args.model}@{args.revision}",
     )
+    if records:
+        records.attach(lm)
     eval_kwargs: dict[str, Any] = {
         "model": lm,
         "tasks": [t.strip() for t in args.tasks.split(",")],
-        "log_samples": False,
+        "log_samples": bool(records),
     }
     if args.limit is not None:
         eval_kwargs["limit"] = args.limit
@@ -236,9 +228,11 @@ def main() -> None:
         eval_kwargs["num_fewshot"] = args.num_fewshot
     results = lm_eval.simple_evaluate(**eval_kwargs)
 
-    serializable = results.get("results", {})
-    with open(out_dir / "results.json", "w") as f:
-        json.dump(serializable, f, indent=2, default=str)
+    serializable = checked_task_results(results, eval_kwargs["tasks"])
+    if records:
+        bundle = records.build(results, item_version(), fingerprint["sha256"], max_length)
+        records.write(out_dir, bundle)
+    publish_results(out_dir / "results.json", serializable, overwrite=records is None)
     meta = {
         "model": args.model,
         "revision": None if local else args.revision,
@@ -256,8 +250,7 @@ def main() -> None:
         "lm_eval_version": getattr(lm_eval, "__version__", None),
         "weight_fingerprint": fingerprint,
     }
-    with open(out_dir / "meta.json", "w") as f:
-        json.dump(meta, f, indent=2)
+    publish_results(out_dir / "meta.json", meta, overwrite=records is None)
     logger.info("Results saved to %s", out_dir / "results.json")
 
     for task_name, task_results in serializable.items():

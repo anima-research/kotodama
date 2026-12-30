@@ -16,29 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
-
-def publish_results(path: Path, results: dict, *, overwrite: bool = False) -> None:
-    """Publish complete JSON without replacing an earlier result unless requested."""
-    if not results:
-        raise ValueError("No results to publish")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
-            staged = Path(file.name)
-            json.dump(results, file, indent=2, default=str, allow_nan=False)
-        if overwrite:
-            staged.replace(path)
-        else:
-            os.link(staged, path)
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
+from scripts.eval.lm_eval_results import AccuracyItems, ITEM_FILE, merge_accuracy, publish_results
 
 
 def main() -> int:
@@ -57,6 +38,7 @@ def main() -> int:
         return 1
 
     merged: dict[str, dict] = {}
+    sources = []
     for f in shard_files:
         try:
             with open(f) as fh:
@@ -72,6 +54,7 @@ def main() -> int:
                 print(f"ERROR: task '{task}' appears in multiple shards", file=sys.stderr)
                 return 1
             merged[task] = res
+        sources.append((f.with_name(ITEM_FILE), shard))
         print(f"  {f}: {sorted(shard.keys())}")
 
     if args.expected_tasks is not None:
@@ -80,7 +63,19 @@ def main() -> int:
             print(f"ERROR: missing tasks {sorted(expected - merged.keys())}, "
                   f"unexpected tasks {sorted(merged.keys() - expected)}", file=sys.stderr)
             return 1
-    publish_results(args.output, merged, overwrite=args.overwrite)
+    try:
+        record = merge_accuracy(sources, merged)
+        if record and args.output.name == ITEM_FILE:
+            raise ValueError("Choose a separate output name for merged task totals")
+        if args.output.exists() and not args.overwrite:
+            raise FileExistsError(f"Results already exist at {args.output}")
+        AccuracyItems.check_output(args.output.parent, overwrite=args.overwrite and record is not None)
+        if record:
+            AccuracyItems.write(args.output.parent, record, overwrite=args.overwrite)
+        publish_results(args.output, merged, overwrite=args.overwrite)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(f"Merged {len(shard_files)} shards, {len(merged)} tasks "
           f"-> {args.output}")
     return 0
