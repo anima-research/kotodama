@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 import warnings
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -784,13 +784,34 @@ def _check_training_launch(args: argparse.Namespace) -> None:
     raise RuntimeError("Training ranks did not agree on launch options: " + ", ".join(changed))
 
 
+def ddp_compile_context(args: argparse.Namespace, world_size: int) -> AbstractContextManager[Any]:
+    """Keep MXFP8 and its input gradients in the same graph as the AttnRes route.
+
+    Dynamo's DDP partitioner can move a routing backward into the forward with a zero upstream
+    gradient. This can freeze intermediate queries while the final query still trains. The scope
+    must include lazy compilation on the first forward as well as DDP construction.
+    """
+    if (not getattr(args, "fsdp2", False) and world_size > getattr(args, "tp_size", 1)
+            and args.compile and getattr(args, "fp8", False) and getattr(args, "fp8_recipe", None) == "mxfp8"
+            and args.attn_res):
+        from torch._dynamo import config as dynamo_config
+
+        logger.info("Disabling Dynamo DDP graph partitioning to preserve MXFP8 AttnRes routing gradients")
+        return dynamo_config.patch(optimize_ddp=False)
+    return nullcontext()
+
+
 def train(args: argparse.Namespace) -> None:
-    # -- Distributed setup -----------------------------------------------------
     validate_fsdp2_args(args)
-    use_fsdp2 = bool(getattr(args, "fsdp2", False))
     rank, world_size, local_rank = setup_distributed()
     _check_training_launch(args)
     setup_logging(rank)
+    with ddp_compile_context(args, world_size):
+        _train_on_device(args, rank, world_size, local_rank)
+
+
+def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local_rank: int) -> None:
+    use_fsdp2 = bool(getattr(args, "fsdp2", False))
     device = torch.device(f"cuda:{local_rank}")
     is_main = rank == 0
 

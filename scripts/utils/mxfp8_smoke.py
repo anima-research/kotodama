@@ -11,10 +11,15 @@ the right numerical ballpark on B200.
 Run in a throwaway venv (never modify the shared one):
   KOTODAMA_VENV=<venv with torchao cu128 build> tools/run_py.sh \
       scripts/utils/mxfp8_smoke.py
+
+For a routing gradient check under compiled DDP, run with two visible GPUs in the same environment:
+  tools/run_py.sh -m torch.distributed.run --standalone --nproc_per_node=2 scripts/utils/mxfp8_smoke.py
 """
 
 from __future__ import annotations
 
+import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -40,10 +45,68 @@ def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-30)).item()
 
 
+def check_router_gradients(model: torch.nn.Module, names: list[str]) -> None:
+    """Check the active internal reads individually. A nonzero final read alone can mask a broken backward."""
+    parameters = dict(model.named_parameters())
+    if not names:
+        raise ValueError("Expected trainable routing parameters")
+    bad = []
+    for name in names:
+        grad = parameters[name].grad
+        if grad is None or not torch.isfinite(grad).all() or not torch.count_nonzero(grad):
+            bad.append(name)
+    if bad:
+        raise RuntimeError(f"Missing, nonfinite or zero MXFP8 routing gradients: {bad}")
+
+
+def _ddp_arm(rank: int, world: int, local_rank: int, steps: int) -> None:
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    from kotodama import presets
+    from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
+    from kotodama.training import train
+
+    # Keep a real layer width so that the projections exceed the DDP bucket cap.
+    shape = presets.shape("1b-tsumugi")
+    shape.update(num_layers=6, loop_start=1, loop_len=2, loop_times=2, vocab_size=8192,
+                 attn_res=True, attn_res_boundaries=[0, 1, 3, 5], attn_res_energy_steps=steps,
+                 attn_res_energy_impl="fused_block", attn_impl="sdpa", use_liger=False)
+    torch.manual_seed(17)
+    model = KotodamaModel(KotodamaModelConfig(**shape)).to(device="cuda", dtype=torch.bfloat16)
+    if not convert_to_mxfp8_training(model):
+        raise RuntimeError("The distributed smoke requires MXFP8 projections")
+    queries = train.frozen_routing_queries(model)
+    sigmas = train.frozen_energy_sigmas(model)
+    if not queries or (steps and not sigmas):
+        raise RuntimeError("Expected zero-initialized queries and enabled energy coefficients")
+    options = argparse.Namespace(compile=True, attn_res=True, fp8=True, fp8_recipe="mxfp8", tp_size=1, fsdp2=False)
+    with train.ddp_compile_context(options, world):
+        model.compile_regions(scope="layer")
+        ddp = DDP(model, device_ids=[local_rank], **train.ddp_options(options, find_unused=False))
+        g = torch.Generator(device="cuda").manual_seed(290 + rank)
+        ids = torch.randint(1, shape["vocab_size"], (2, 512), device="cuda", generator=g)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = ddp(input_ids=ids, labels=ids)["loss"]
+        loss.backward()
+        check_router_gradients(model, queries + sigmas)
+    if rank == 0:
+        print(f"[PASS] DDP MXFP8, {steps} energy steps, {len(queries)} queries and {len(sigmas)} coefficients")
+
+
 def main() -> int:
     if not MXFP8_AVAILABLE:
         print("FAIL: torchao mx_formats not importable in this venv")
         return 1
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        from kotodama.training import train
+
+        rank, world, local = train.setup_distributed()
+        try:
+            for steps in (0, 2):
+                _ddp_arm(rank, world, local, steps)
+        finally:
+            train.cleanup_distributed()
+        return 0
     torch.cuda.init()
     print(f"device: {torch.cuda.get_device_name(0)}")
     all_ok = True
