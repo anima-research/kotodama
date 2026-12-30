@@ -55,3 +55,31 @@ def test_zero_token_budget_skips_the_model():
     assert torch.equal(generate(model, prompt, max_new_tokens=0), prompt)
     assert torch.equal(generate(model, prompt, max_seq_len=2), prompt)
     assert model.seen == []
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_pure_law_survives_prefill_and_decode(cache):
+    from kotodama.serve.laws import law
+
+    args = law("pure")
+    obs = generate_text(_Fixed(cache), _Tokens(), "p", top_p=args["top_p"], temperature=args["temperature"])
+    ref = generate_text(_Fixed(cache), _Tokens(), "p", top_p=None, temperature=args["temperature"])
+    assert obs == ref and obs["continuation"] == "xy" and obs["stopped_by"] == "eos"
+
+
+@pytest.mark.parametrize("opts", [{"temperature": float("nan")}, {"temperature": float("inf")},
+                                   {"top_p": float("nan")}, {"top_p": -0.01}, {"top_p": 1.01}])
+def test_invalid_sampling_rejected_before_the_first_token(opts):
+    model = _Fixed()
+    with pytest.raises(ValueError, match=next(iter(opts))):
+        generate_text(model, _Tokens(), "p", **opts)
+    assert not model.seen
+
+
+def test_nucleus_keeps_the_crossing_token_and_can_be_disabled():
+    from kotodama.eval.generate import _apply_top_p
+
+    logits = torch.tensor([[0.2, 0.7, 0.1]]).log()
+    assert torch.equal(_apply_top_p(logits, 0.0), logits)
+    assert torch.equal(_apply_top_p(logits, 1.0), logits)
+    assert torch.isfinite(_apply_top_p(logits, 0.8)).tolist() == [[True, True, False]]
+    assert torch.isfinite(_apply_top_p(logits, 0.1)).tolist() == [[False, True, False]]

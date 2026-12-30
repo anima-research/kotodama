@@ -6,6 +6,7 @@ One generation loop shared by the eval scripts.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import torch
@@ -40,7 +41,7 @@ def generate(
         input_ids: Prompt token IDs, shape (1, prompt_len).
         max_new_tokens: Maximum number of tokens to generate.
         temperature: Sampling temperature. Must be > 0.
-        top_p: Nucleus sampling threshold. None disables top-p.
+        top_p: Nucleus sampling threshold. None, 0 and 1 keep the full distribution.
         eos_tokens: Token IDs that signal end of generation.
             Defaults to [0, 1, 2] (SmolLM2 EOS tokens).
         max_seq_len: Maximum sequence length.
@@ -49,10 +50,12 @@ def generate(
         Full sequence tensor (prompt + generated), shape (1, total_len).
 
     Raises:
-        ValueError: If temperature <= 0 or input is not batch size 1.
+        ValueError: On invalid temperature or top_p, or an empty prompt or batch size other than one.
     """
-    if temperature <= 0:
-        raise ValueError(f"Temperature must be > 0, got {temperature}")
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"temperature must be finite and positive, got {temperature}")
+    if top_p is not None and not 0.0 <= top_p <= 1.0:
+        raise ValueError(f"top_p must be between 0 and 1, got {top_p}")
     if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
         raise ValueError(f"generate() expects a nonempty prompt of batch size 1, got {tuple(input_ids.shape)}")
     if max_new_tokens <= 0 or input_ids.shape[1] >= max_seq_len:
@@ -175,12 +178,15 @@ def _apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
 
     Sets logits below the cumulative probability threshold to -inf.
     """
+    if top_p in (0.0, 1.0):
+        return logits
     sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
-    cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+    probabilities = F.softmax(sorted_logits, dim=-1)
+    cumulative_probs = torch.cumsum(probabilities, dim=-1)
 
     # Remove tokens with cumulative probability above the threshold
     # Shift right so the token that crosses the threshold is kept
-    sorted_indices_to_remove = cumulative_probs - F.softmax(sorted_logits, dim=-1) >= top_p
+    sorted_indices_to_remove = cumulative_probs - probabilities >= top_p
     sorted_logits[sorted_indices_to_remove] = float("-inf")
 
     # Scatter back to original indices
