@@ -1510,6 +1510,8 @@ def train(args: argparse.Namespace) -> None:
     lineage = start_trajectory(ckpt_state, recipe=recipe,
                                reset=new_order or getattr(args, "reset_rng_on_resume", False))
     resume_rng = ckpt_state.get("rank_rng") if ckpt_state is not None else None
+    _energy_tel = (EnergyTelemetry(raw_model, checkpoint=ckpt_state)
+                   if getattr(raw_model.config, "attn_res_energy_steps", 0) > 0 else None)
     del ckpt_state
 
     # The token flag can be superseded by a step count. Keep the resolved schedule distinct from this launch.
@@ -1624,6 +1626,8 @@ def train(args: argparse.Namespace) -> None:
         # All ranks contribute, including those that do not write the model or its shards.
         extra: dict[str, Any] = {"rank_rng": capture_rank_rng(device), "training_lineage": lineage,
                                  "averaging_recipe": recipe}
+        if _energy_tel is not None:
+            extra.update(_energy_tel.checkpoint_fields())
         if monitor is not None and monitor._probe_batch is not None:
             extra["probe_batch"] = monitor._probe_batch.cpu()
         return extra
@@ -1686,8 +1690,6 @@ def train(args: argparse.Namespace) -> None:
     _guard_steps = int(getattr(args, "rank_data_guard_steps", 20) or 0)
     _fsdp2_defer = bool(getattr(args, "fsdp2_defer_grad_sync", False))
     _hsdp = use_fsdp2 and int(getattr(args, "fsdp2_replicas", 1)) > 1
-    # Energy routing telemetry (every log step): sigma's size, step size and update ratio, and U's drift from its init.
-    _energy_tel = EnergyTelemetry(raw_model) if getattr(raw_model.config, "attn_res_energy_steps", 0) > 0 else None
     _debug_hash_steps = int(os.environ.get("KOTODAMA_DEBUG_BATCH_HASH", "0") or 0)
     _balance_stats: dict[str, float] = {}  # the last step's deal (--balance_windows), logged with the step
 
@@ -2483,11 +2485,16 @@ class EnergyTelemetry:
     sigma starts at exactly 0 and is the gate of the whole mechanism, so its trajectory is logged from step 0:
     ``energy/sigma_abs_mean`` / ``_max`` over every trainable site, ``energy/sigma_step_abs_mean`` (mean |change| per
     step since the last log), ``energy/sigma_update_ratio`` (that step over the mean |sigma|; 0 while sigma is 0),
-    ``energy/u_drift`` (||U - U_init|| / ||U_init||) and the per-site family ``energy/sigma_abs/layer_{i}/{attn,mlp}``
+    ``energy/u_drift`` from the launch and ``energy/u_drift_traj`` from the first known initialization.
+    Both divide the distance by the reference norm (or one if it is zero). A full resume keeps the original
+    projection across data forks and cooldowns. A weight-only start defines a new reference. A full checkpoint
+    without that reference leaves trajectory drift absent. The per-site keys are ``energy/sigma_abs/layer_{i}/{attn,mlp}``
     (+ ``energy/sigma_abs/final``). One host sync per call. Reads full values, so on a sharded model every rank calls it
     (a collective), as with ``_norm_gain_metrics``."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    _ORIGIN = "energy_u_origin"
+
+    def __init__(self, model: torch.nn.Module, *, checkpoint: dict[str, Any] | None = None) -> None:
         self.sites = [(n, p) for n, p in model.named_parameters() if n.endswith("res_energy_sigma") and p.requires_grad]
         self.keys: list[str] = []
         for n, _p in self.sites:
@@ -2498,6 +2505,35 @@ class EnergyTelemetry:
         U = _full_f32(model.attn_res_energy_U)
         self.u0 = U.clone()
         self.u0_norm = float(U.norm()) or 1.0
+        self._origin_host = self._initial_projection(checkpoint)
+        self._origin: torch.Tensor | None = None
+        self._origin_norm = 1.0
+        if self._origin_host is not None:
+            self._origin = self.u0 if checkpoint is None else self._origin_host.to(U.device)
+            self._origin_norm = float(self._origin.norm()) or 1.0
+        elif not dist.is_initialized() or dist.get_rank() == 0:
+            logger.warning("Full checkpoint lacks the initial energy projection. Omitting energy/u_drift_traj.")
+
+    def _initial_projection(self, checkpoint: dict[str, Any] | None) -> torch.Tensor | None:
+        """Agree on a detached CPU snapshot once at startup, before the first distributed update."""
+        saved = self.u0 if checkpoint is None else checkpoint.get(self._ORIGIN)
+        host = None
+        if checkpoint is not None and self._ORIGIN not in checkpoint:
+            status = "missing"
+        elif (not isinstance(saved, torch.Tensor) or is_dtensor(saved) or saved.layout != torch.strided
+              or saved.is_meta or saved.dtype != torch.float32 or saved.shape != self.u0.shape):
+            status = "invalid"
+        else:
+            host = saved.detach().to("cpu", copy=True).contiguous()
+            status = hashlib.sha256(host.numpy().tobytes()).hexdigest() if torch.isfinite(host).all() else "invalid"
+        # Every rank participates even on a local metadata error. Only a short digest is exchanged.
+        if len(set(_reports(status))) != 1 or status == "invalid":
+            raise ValueError("Invalid or inconsistent initial energy projection across ranks")
+        return host
+
+    def checkpoint_fields(self) -> dict[str, torch.Tensor]:
+        """Only full saves carry the original unsharded projection."""
+        return {} if self._origin_host is None else {self._ORIGIN: self._origin_host.clone()}
 
     @torch.no_grad()
     def __call__(self, model: torch.nn.Module, steps_since: int) -> dict[str, float]:
@@ -2506,13 +2542,20 @@ class EnergyTelemetry:
         per_site = torch.stack([f.abs().mean() for f in full])
         step_abs = (cur - self.prev).abs().mean() / steps_since
         abs_mean = cur.abs().mean()
-        u_drift = (_full_f32(model.attn_res_energy_U) - self.u0).norm() / self.u0_norm
-        vals = torch.stack([abs_mean, cur.abs().max(), step_abs, u_drift]).tolist()
+        projection = _full_f32(model.attn_res_energy_U)
+        u_drift = (projection - self.u0).norm() / self.u0_norm
+        readings = [abs_mean, cur.abs().max(), step_abs, u_drift]
+        if self._origin is not None:
+            readings.append(u_drift if self._origin is self.u0 else
+                            (projection - self._origin).norm() / self._origin_norm)
+        vals = torch.stack(readings).tolist()
         self.prev = cur.clone()
         out = {"energy/sigma_abs_mean": vals[0], "energy/sigma_abs_max": vals[1],
                "energy/sigma_step_abs_mean": vals[2],
                "energy/sigma_update_ratio": vals[2] / vals[0] if vals[0] > 0 else 0.0,
                "energy/u_drift": vals[3]}
+        if self._origin is not None:
+            out["energy/u_drift_traj"] = vals[4]
         out.update(zip(self.keys, per_site.tolist()))
         return out
 

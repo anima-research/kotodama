@@ -206,6 +206,81 @@ def test_energy_telemetry(ids):
     assert out1["energy/sigma_step_abs_mean"] > 0 and out1["energy/sigma_update_ratio"] > 0 and out1["energy/u_drift"] > 0
 
 
+def test_projection_drift_distinguishes_launch_from_initial_weights(tmp_path):
+    from kotodama import ckpt
+    from kotodama.training.train import EnergyTelemetry
+
+    model = _model(**ENERGY)
+    origin = model.attn_res_energy_U.detach().clone()
+    monitor = EnergyTelemetry(model)
+    with torch.no_grad():
+        model.attn_res_energy_U.add_(0.1)
+    prior = monitor(model, 1)
+    assert prior["energy/u_drift_traj"] == prior["energy/u_drift"] > 0
+    saved = tmp_path / "saved.pt"
+    torch.save({"step": 12, "model": model.state_dict(), **monitor.checkpoint_fields()}, saved)
+    state = torch.load(saved, weights_only=True)
+    copy = _model(seed=9, **ENERGY)
+    copy.load_state_dict(state["model"])
+    resumed = EnergyTelemetry(copy, checkpoint=state)
+    restored = resumed(copy, 1)
+    assert restored["energy/u_drift"] == 0
+    assert restored["energy/u_drift_traj"] == prior["energy/u_drift_traj"]
+    with torch.no_grad():
+        copy.attn_res_energy_U.add_(0.2)
+    truth = (copy.attn_res_energy_U - origin).norm() / origin.norm()
+    assert resumed(copy, 2)["energy/u_drift_traj"] == pytest.approx(truth.item())
+    # A full-state child inherits the original projection. A weight-only start has its own.
+    again = EnergyTelemetry(copy, checkpoint=resumed.checkpoint_fields())
+    assert again(copy, 1)["energy/u_drift_traj"] == pytest.approx(truth.item())
+    stripped = ckpt.load(ckpt.strip(saved, tmp_path / "weights.pt"))
+    assert monitor.checkpoint_fields().keys().isdisjoint(stripped)
+    assert EnergyTelemetry(copy)(copy, 1)["energy/u_drift_traj"] == 0
+
+
+def test_projection_origin_missing_does_not_restart_the_history(caplog):
+    from kotodama.training.train import EnergyTelemetry
+
+    model = _model(**ENERGY)
+    monitor = EnergyTelemetry(model, checkpoint={"step": 12})
+    assert monitor.checkpoint_fields() == {}
+    assert "energy/u_drift_traj" not in monitor(model, 1)
+    assert "energy/u_drift_traj" in caplog.text
+    assert "energy/u_drift" in monitor(model, 1)
+
+
+def test_projection_origin_is_isolated_and_checked_across_ranks(monkeypatch):
+    from kotodama.training import train
+
+    model = _model(**ENERGY)
+    first = train.EnergyTelemetry(model)
+    snapshot = first.checkpoint_fields()
+    reference, = snapshot.values()
+    assert reference.device.type == "cpu" and reference.dtype == torch.float32
+    reference.fill_(3.)
+    assert not torch.equal(reference, next(iter(first.checkpoint_fields().values())))
+    other = train.EnergyTelemetry(model, checkpoint=snapshot)
+    reference.zero_()
+    assert next(iter(other.checkpoint_fields().values())).eq(3.).all()
+    monkeypatch.setattr(train, "_reports", lambda x: [x, "different"])
+    with pytest.raises(ValueError, match="energy projection"):
+        train.EnergyTelemetry(model, checkpoint=first.checkpoint_fields())
+
+
+@pytest.mark.parametrize("damage", ["shape", "empty", "precision", "nonfinite", "not_tensor"])
+def test_projection_origin_refuses_bad_metadata(damage):
+    from kotodama.training.train import EnergyTelemetry
+
+    model = _model(**ENERGY)
+    fields = EnergyTelemetry(model).checkpoint_fields()
+    name, = fields
+    origin = fields[name]
+    bad = {"shape": origin.flatten(), "empty": None, "precision": origin.bfloat16(),
+           "nonfinite": torch.full_like(origin, float("inf")), "not_tensor": [1]}[damage]
+    with pytest.raises(ValueError, match="energy projection"):
+        EnergyTelemetry(model, checkpoint={name: bad})
+
+
 class _StubTok:
     """Just what the induction batch needs: special ids and no eos (the tiny model's vocab is 199)."""
     all_special_ids = [0]
