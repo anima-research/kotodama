@@ -209,7 +209,11 @@ def tokenize_dir(in_dir: Path, out_dir: Path, tokenizer: str | BatchTokenizer = 
         inputs = {cp.name: verified[cp.name] for cp in chunks}
         expected = {"policy": policy, "chunks": inputs}
         old = prior.get(s, {})
-        matches = (old.get("inputs") == expected and out.is_file() and side.is_file()
+        cached = old.get("inputs")
+        if isinstance(cached, dict) and isinstance(cached.get("policy"), dict):
+            # A named encoder has no file identity. Both an absent key and null express that.
+            cached = {**cached, "policy": {"tokenizer_file_sha256": None, **cached["policy"]}}
+        matches = (cached == expected and out.is_file() and side.is_file()
                    and old.get("sidecar_sha256") == content(side) and old.get("stream_sha256") == content(out))
         if s not in selected:
             if not matches or backend is None:

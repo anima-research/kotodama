@@ -432,3 +432,33 @@ def test_content_guard_skips_verified_fast_inputs_but_refreshes_changed_chunks(t
     T.tokenize_dir(source, out, tok, workers=0)
     assert (out / "web.bin").read_bytes() != before
     assert np.fromfile(out / "web.bin", dtype=np.uint16).tolist() == [2, 3, 3, 0]
+
+
+def test_tokenization_cache_allows_absent_file_digest_for_named_tokenizer(tmp_path):
+    from kotodama.data.curation import manifest
+
+    inp, out = tmp_path / "in", tmp_path / "out"
+    for source in ("books", "code"):
+        write(inp, source, ["one two one"])
+    T.tokenize_dir(inp, out, small_fast_tokenizer(), workers=0)
+    path = out / manifest.TOKENIZED
+    record = json.loads(path.read_text())
+    for name, entry in record["sources"].items():
+        policy = entry["inputs"]["policy"]
+        assert policy.pop("tokenizer_file_sha256", None) is None
+        side = out / f"{name}.bin.json"
+        old = json.loads(side.read_text())
+        old.pop("tokenizer_file_sha256", None)
+        side.write_text(json.dumps(old))
+        entry["sidecar_sha256"] = manifest.content(side)
+    path.write_text(json.dumps(record))
+    before = path.read_bytes()
+    with patch.object(T, "tokenize_chunk", side_effect=AssertionError("cache miss")):
+        assert set(T.tokenize_dir(inp, out, small_fast_tokenizer(), sources=["code"], workers=0)) == {"code"}
+        assert set(T.tokenize_dir(inp, out, small_fast_tokenizer(), workers=0)) == {"books", "code"}
+    assert path.read_bytes() == before
+    A.plan_from_dir(out, 4, 42)
+    record["sources"]["books"]["inputs"]["policy"]["tokenizer_file_sha256"] = "1" * 64
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="subset"):
+        T.tokenize_dir(inp, out, small_fast_tokenizer(), sources=["code"], workers=0)
