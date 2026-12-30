@@ -27,7 +27,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-FILES = ("model.safetensors", "config.json", "aliases.json")
+from kotodama import ckpt
+
+FILES = tuple(f for f in ckpt.HF_FILES if f != ckpt.TOKENIZER_FILE)
+
+
+def _bundled(d: Path) -> bool:
+    return json.loads((d / "config.json").read_text()).get("tokenizer") == ckpt.TOKENIZER_FILE
 
 
 def log(msg: str) -> None:
@@ -47,6 +53,8 @@ def fetch(repo: str, branch: str, stage: Path) -> Path:
     for f in FILES:
         if not (d / f).is_file():
             hf_hub_download(repo, f, revision=branch, local_dir=str(d))
+    if _bundled(d) and not (d / ckpt.TOKENIZER_FILE).is_file():
+        hf_hub_download(repo, ckpt.TOKENIZER_FILE, revision=branch, local_dir=str(d))
     return d
 
 
@@ -55,6 +63,11 @@ def remove(d: Path, stage: Path) -> None:
     directly under ``stage`` is refused, so a wrong argument never deletes anything else."""
     if d.parent.resolve() != stage.resolve():
         raise RuntimeError(f"refusing to delete outside {stage}: {d}")
+    tokenizer = d / ckpt.TOKENIZER_FILE
+    if tokenizer.exists():
+        if not _bundled(d):
+            raise RuntimeError(f"Refusing to remove an unrelated tokenizer at {tokenizer}")
+        tokenizer.unlink()
     for f in FILES:
         (d / f).unlink(missing_ok=True)
     cache = d / ".cache"
@@ -81,8 +94,9 @@ def commands(d: Path, branch: str, cfg: dict[str, Any], out: Path, unch_dir: Pat
     section = ["--config-section", str(cfg["model_size"])]
     lm_geo, unch_geo = geometry_flags(cfg)
     cmds: list[list[str]] = []
-    if not skip_lmeval and not (out / "lm_eval" / branch).exists():
-        cmds.append([sys.executable, "-m", "scripts.eval.run_lm_eval", "--checkpoint", str(d), *section, *lm_geo,
+    if not skip_lmeval and not (out / "lm_eval" / branch / "results.json").is_file():
+        cmds.append([sys.executable, "-m", "scripts.eval.run_lm_eval", "--checkpoint", str(d), "--labels", branch,
+                     *section, *lm_geo,
                      "--batch-size", str(batch_size), "--output-dir", str(out / "lm_eval")])
     if not skip_unch and not (unch_dir / f"{branch}.json").exists():
         cmd = [sys.executable, "-m", "kotodama.eval.uncheatable", "--checkpoint", str(d), *section, *unch_geo,
