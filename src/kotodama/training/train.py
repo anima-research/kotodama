@@ -2995,11 +2995,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--data_path", type=str, default="")
     p.add_argument("--fork_data_at_step", type=int, default=None, metavar="S",
                    help="At full checkpoint step S (zero-based), start the requested file streams at their beginning. "
-                        "Keep training progress, optimizer and RNG. Further restarts continue the new cursor.")
+                        "Keep training progress, optimizer and RNG. Further restarts continue the new cursor. "
+                        "The recorded number of data-parallel ranks (dp_size) must stay the same.")
     p.add_argument("--resume_mix_policy", choices=("require_same", "restart"), default="require_same",
                    help="On full resume, require the recorded mix fraction and window. With restart, a changed or "
                         "unrecorded policy starts at the fork with fresh counters and both file cursors retained. "
-                        "A matching policy always continues its counters.")
+                        "A matching policy always continues its counters. Neither option remaps a recorded cursor "
+                        "to a different data-parallel size (dp_size).")
     p.add_argument("--mix_data_path", type=str, default=None,
                    help="Secondary token bin interleaved into --data_path "
                         "(e.g. the dyadic bin of configs/ladder-a4.yaml).")

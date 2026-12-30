@@ -76,6 +76,13 @@ def test_changed_data_order_is_refused_before_restoring_anything(paths, change):
     assert ds.state_dict()["position"] == 0
 
 
+def test_full_resume_names_the_required_data_parallel_size(paths):
+    state = _save(_stream(paths[0], world_size=2), 4)
+    for mode in ("require_same", "restart"):
+        with pytest.raises(ValueError, match="dp_size=2.*dp_size=1"):
+            _load(_stream(paths[0]), state, mode)
+
+
 def test_same_length_replacement_and_changed_digest_are_refused(paths):
     a, b = paths
     state = _save(_stream(a), 10)

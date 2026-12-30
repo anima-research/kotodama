@@ -139,6 +139,10 @@ def restore_position(dataset: Dataset, state: Record, record: Record | None, pol
     restart = False
     if not legacy:
         old = _record(state)
+        if record is not None and old["primary"].get("dp_size") != record["primary"]["dp_size"]:
+            raise ValueError(f"Cannot resume the primary partition from dp_size={old['primary'].get('dp_size')} "
+                             f"at dp_size={record['primary']['dp_size']}. The saved cursor needs the original "
+                             "number of data-parallel ranks.")
         if record is None or old["primary"] != record["primary"]:
             raise ValueError("Cannot resume with a different primary input, partition or data order")
         if mixed:
