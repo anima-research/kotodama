@@ -183,6 +183,7 @@ class TokenizedDataset(IterableDataset):
         seed: int = 42,
         doc_masking: bool = False,
         eos_id: int | None = 0,
+        substitute: tuple[str, str | Path] | None = None,
     ) -> None:
         super().__init__()
         self.path = Path(path)
@@ -196,7 +197,8 @@ class TokenizedDataset(IterableDataset):
         self.doc_masking = doc_masking
         if self.path.stat().st_size % BYTES_PER_TOKEN:
             raise ValueError(f"Data ends in a partial token: {self.path}")
-        self.eos_id, self.tokenizer_sha256 = stream_policy(self.path, eos_id)
+        self.policy = stream_policy(self.path, eos_id)
+        self.eos_id = self.policy.eos_id
 
         # Memory-map the data (read-only)
         self.data = np.memmap(self.path, dtype=np.uint16, mode="r")
@@ -215,6 +217,12 @@ class TokenizedDataset(IterableDataset):
         self.end_seq = seqs_per_rank * (rank + 1)
         self.num_sequences = self.end_seq - self.start_seq
 
+        # Source substitution: chunks of one source read from another stream, everything else (order included) as is
+        self._sub_mask: np.ndarray | None = None
+        self._sub_data: np.ndarray | None = None
+        if substitute is not None:
+            self._init_substitute(*substitute)
+
         # Track position for checkpointing
         self._position: int = 0  # index into shuffled order
         self._epoch: int = 0
@@ -227,6 +235,42 @@ class TokenizedDataset(IterableDataset):
             self.total_tokens / 1e6,
             doc_masking,
         )
+
+    def _init_substitute(self, source: str, replacement: str | Path) -> None:
+        """Read every ``source`` chunk of this stream from ``replacement`` instead (the same batch order otherwise).
+
+        The stream's provenance names each chunk's source; ``seq_len`` must equal its chunk size. Chunk ``c`` reads
+        replacement chunk ``(c * 2654435761 + 12345) % n``: a fixed hash, so every run and rank picks the same
+        replacement for the same chunk.
+        """
+        from kotodama.data.provenance import load_labels
+        labels = load_labels(self.path, self.seq_len)
+        if labels is None:
+            raise ValueError(f"substitute: {self.path} has no provenance beside it, so its sources are unknown")
+        names = list(labels.sources)
+        if source not in names:
+            raise ValueError(f"substitute: source {source!r} is not in {self.path}'s provenance ({names})")
+        rep_path = Path(replacement)
+        if not rep_path.exists():
+            raise FileNotFoundError(f"substitute: replacement stream not found: {rep_path}")
+        if rep_path.stat().st_size % BYTES_PER_TOKEN:
+            raise ValueError(f"Replacement data ends in a partial token: {rep_path}")
+        other = stream_policy(rep_path, self.eos_id)
+        self.policy.require_compatible(other)
+        self._sub_mask = labels.labels == names.index(source)
+        self._sub_data = np.memmap(rep_path, dtype=np.uint16, mode="r")
+        self._sub_n = len(self._sub_data) // self.seq_len
+        if self._sub_n < 1:
+            raise ValueError(f"substitute: {rep_path} holds less than one {self.seq_len}-token chunk")
+        logger.info("Rank %d: %s chunks (%d of %d) read from %s (%d replacement chunks)", self.rank, source,
+                    int(self._sub_mask.sum()), len(self._sub_mask), rep_path, self._sub_n)
+
+    def _read(self, seq_idx: int) -> np.ndarray:
+        if self._sub_mask is not None and self._sub_mask[seq_idx]:
+            k = (int(seq_idx) * 2654435761 + 12345) % self._sub_n
+            return self._sub_data[k * self.seq_len:(k + 1) * self.seq_len]
+        start = seq_idx * self.seq_len
+        return self.data[start:start + self.seq_len]
 
     # -- Checkpointing ---------------------------------------------------------
 
@@ -250,11 +294,7 @@ class TokenizedDataset(IterableDataset):
                 idx = 0
                 indices = self._shuffled_indices(self._epoch)
 
-            seq_idx = indices[idx]
-            start = seq_idx * self.seq_len
-            end = start + self.seq_len
-
-            raw = self.data[start:end]
+            raw = self._read(int(indices[idx]))
             tokens = torch.from_numpy(raw.astype(np.int64)).clone()
 
             self._position = idx + 1
@@ -319,9 +359,7 @@ class MixedTokenDataset(IterableDataset):
             raise ValueError("Primary and secondary streams must share an EOS id")
         if primary.doc_masking != secondary.doc_masking:
             raise ValueError("Primary and secondary streams need the same document masking policy")
-        if (primary.tokenizer_sha256 and secondary.tokenizer_sha256
-                and primary.tokenizer_sha256 != secondary.tokenizer_sha256):
-            raise ValueError("Primary and secondary streams have different tokenizer identities")
+        primary.policy.require_compatible(secondary.policy)
         self.eos_id = primary.eos_id
         self.primary, self.secondary, self.fraction = primary, secondary, fraction
         self.window = window

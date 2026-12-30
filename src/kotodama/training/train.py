@@ -686,6 +686,44 @@ def build_model_config(args: argparse.Namespace) -> KotodamaModelConfig:
     return KotodamaModelConfig(**model_kwargs)
 
 
+def validate_stream_tokenizers(args: argparse.Namespace, config: KotodamaModelConfig) -> None:
+    """Check all active streams against the model before allocation. Full byte verification belongs to stream inspect."""
+    from kotodama.data.provenance import stream_policy
+
+    inputs: list[tuple[str, str]] = []
+    if not getattr(args, "random_data", False) and getattr(args, "data_path", None):
+        inputs.append(("data_path", args.data_path))
+        if getattr(args, "mix_data_path", None) and float(getattr(args, "mix_fraction", 0.) or 0.) > 0:
+            inputs.append(("mix_data_path", args.mix_data_path))
+        if getattr(args, "substitute_source", None):
+            _, _, path = args.substitute_source.partition("=")
+            if path:
+                inputs.append(("substitute_source", path))
+    if getattr(args, "eval_data_path", None):
+        inputs.append(("eval_data_path", args.eval_data_path))
+    if not inputs:
+        return
+
+    name = presets.tokenizer_for(config)
+    digest = config.tokenizer_sha256
+    if name.endswith(".json") and digest is None:
+        raise ValueError("A local tokenizer needs a model file digest")
+    local = presets.load_tokenizer(name) if digest is not None or name != presets.TOKENIZER_NAME else None
+    allow = getattr(args, "allow_unpinned_streams", False)
+    for flag, path in inputs:
+        policy = stream_policy(Path(path))
+        try:
+            policy.check_tokenizer(name, digest, allow_unpinned=allow)
+            if policy.vocab_size is not None and policy.vocab_size != config.vocab_size:
+                raise ValueError("Stream vocabulary size differs from the model tokenizer")
+            if local is not None and policy.eos_id != local.eos_token_id:
+                raise ValueError("Stream EOS differs from its tokenizer")
+        except ValueError as exc:
+            raise ValueError(f"--{flag} ({path}): {exc}") from exc
+    if digest is not None:
+        presets.tokenizer_file(name, digest)
+
+
 def setup_distributed() -> tuple[int, int, int]:
     """Initialize NCCL process group.  Returns (rank, world_size, local_rank)."""
     dist.init_process_group("nccl")
@@ -760,6 +798,7 @@ def train(args: argparse.Namespace) -> None:
         )
 
     config = build_model_config(args)
+    validate_stream_tokenizers(args, config)
 
     # Seed the init: without this every run of the same config draws different
     # initial weights (data order is already seeded in the dataset). DDP then
@@ -1183,6 +1222,12 @@ def train(args: argparse.Namespace) -> None:
     else:
         if not args.data_path:
             raise ValueError("--data_path required when not using --random_data")
+        substitute = None
+        if getattr(args, "substitute_source", None):
+            name, sep, path = args.substitute_source.partition("=")
+            if not sep or not name or not path:
+                raise ValueError("--substitute_source takes NAME=PATH")
+            substitute = (name, path)
         dataset = TokenizedDataset(
             path=args.data_path,
             seq_len=seq_len,
@@ -1191,6 +1236,7 @@ def train(args: argparse.Namespace) -> None:
             seed=data_seed,
             doc_masking=doc_masking,
             eos_id=None,
+            substitute=substitute,
         )
         mix_fraction = float(getattr(args, "mix_fraction", 0.0) or 0.0)
         if getattr(args, "mix_data_path", None) and mix_fraction > 0.0:
@@ -2936,6 +2982,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tokenizer", type=str, default=None,
                    help="Hugging Face tokenizer ID or tokenizer.json file used for the data. Sets the model's "
                         "vocabulary size and is recorded in its checkpoints.")
+    p.add_argument("--allow_unpinned_streams", action="store_true",
+                   help="Allow a local tokenizer with legacy streams that have no file digest. Verify those inputs "
+                        "independently before use. An explicit tokenizer mismatch always fails.")
+    p.add_argument("--substitute_source", type=str, default=None,
+                   help="NAME=PATH reads a named source from another token stream while preserving batch order.")
     p.add_argument("--data_path", type=str, default="")
     p.add_argument("--mix_data_path", type=str, default=None,
                    help="Secondary token bin interleaved into --data_path "

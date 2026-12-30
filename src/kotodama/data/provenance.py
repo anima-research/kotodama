@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from kotodama.data.curation.manifest import require_complete, token_sources
+from kotodama.data.curation.manifest import content, require_complete, token_sources
 
 logger = logging.getLogger(__name__)
 
@@ -48,25 +49,64 @@ def provenance_path(stream: Path) -> Path:
     return stream.with_suffix(".provenance.json")
 
 
-def stream_policy(stream: Path, requested: int | None = None) -> tuple[int, str | None]:
-    """Read the boundary id and tokenizer identity without materializing per-chunk source labels.
+@dataclass(frozen=True)
+class StreamPolicy:
+    """Encoding metadata. The serialized backend and the raw tokenizer file have separate digests."""
 
-    A stream with no recorded policy uses the explicit id or the default of zero.
-    An explicit id conflicting with a recorded policy is an error.
-    """
+    eos_id: int
+    backend: str | None = None
+    file_sha256: str | None = None
+    tokenizer: str | None = None
+    vocab_size: int | None = None
+    stream_sha256: str | None = None
+    recorded_eos: bool = False
+
+    def require_compatible(self, other: "StreamPolicy") -> None:
+        """Reject contradictions between two streams independent of the model that consumes them."""
+        if ((self.backend and other.backend and self.backend != other.backend)
+                or (self.file_sha256 and other.file_sha256 and self.file_sha256 != other.file_sha256)
+                or (self.vocab_size and other.vocab_size and self.vocab_size != other.vocab_size)):
+            raise ProvenanceError("Streams have different tokenizer identities")
+
+    def check_tokenizer(self, name: str, digest: str | None, *, allow_unpinned: bool = False) -> None:
+        """Refuse a known mismatch, even when an unpinned legacy stream is explicitly allowed."""
+        if self.file_sha256 is not None:
+            if self.file_sha256 != digest:
+                raise ProvenanceError("The tokenizer file digest differs from the stream's recorded tokenizer")
+            return
+        if self.tokenizer and self.tokenizer != name:
+            raise ProvenanceError("The stream records a different tokenizer")
+        if digest is not None:
+            if not allow_unpinned:
+                raise ProvenanceError("A local tokenizer needs a pinned stream. Only use --allow_unpinned_streams "
+                                      "for an independently verified legacy input.")
+            logger.warning("Using an unpinned stream with a local tokenizer")
+
+
+def stream_policy(stream: Path, requested: int | None = None) -> StreamPolicy:
+    """Read encoding metadata and check sizes and sidecars without loading a chunk map or hashing the corpus."""
     require_complete(stream)
     prov = provenance_path(stream)
     side = stream.with_name(stream.name + ".json")
-    recorded: int | None = None
-    backend: str | None = None
+    backend = file_hash = vocab_size = None
+    data: dict[str, Any] = {}
     if prov.exists():
         data = json.loads(prov.read_text())
-        recorded = data.get("eos_id")
-        selections = (data.get("selection") or {}).values()
-        ids = {p.get("tokenizer_sha256") for p in selections if isinstance(p, dict) and p.get("tokenizer_sha256")}
-        if len(ids) > 1:
-            raise ProvenanceError(f"{stream} has conflicting tokenizer identities")
-        backend = next(iter(ids), None)
+        parts = data.get("selection") or {}
+        if not isinstance(parts, dict) or not all(isinstance(item, dict) for item in parts.values()):
+            raise ProvenanceError(f"{stream} has malformed source metadata")
+
+        def common(key: str) -> Any:
+            values = {item.get(key) for item in parts.values()}
+            if len(values) > 1:
+                raise ProvenanceError(f"{stream} has conflicting tokenizer metadata ({key})")
+            return next(iter(values), None)
+
+        backend = common("tokenizer_sha256")
+        file_hash = common("tokenizer_file_sha256")
+        vocab_size = common("vocab_size")
+        if file_hash and set(parts) != set(data.get("sources", [])):
+            raise ProvenanceError(f"{stream} has incomplete tokenizer coverage")
         if data.get("total_tokens") and data["total_tokens"] * BYTES_PER_TOKEN != stream.stat().st_size:
             raise ProvenanceError(f"{stream} has a different size from its provenance")
     else:
@@ -75,20 +115,31 @@ def stream_policy(stream: Path, requested: int | None = None) -> tuple[int, str 
             raise ProvenanceError(f"{stream} is outside the published token source list")
         if side.exists():
             data = json.loads(side.read_text())
-            recorded = data.get("eos_id")
+            file_hash = data.get("tokenizer_file_sha256")
+            vocab_size = data.get("vocab_size")
             if "tokens" in data and data["tokens"] * BYTES_PER_TOKEN != stream.stat().st_size:
                 raise ProvenanceError(f"{stream} has a different size from its tokenization sidecar")
         if sources is not None:
-            policy = sources[stream.stem]["inputs"]["policy"]
+            source = sources[stream.stem]
+            policy = source["inputs"]["policy"]
             backend = policy["backend"]
-            if policy["eos_id"] != recorded:
-                raise ProvenanceError(f"{stream} EOS policy differs from its tokenization manifest")
+            if (not side.is_file() or source["sidecar_sha256"] != content(side)
+                    or policy.get("tokenizer_file_sha256") != file_hash or policy["eos_id"] != data.get("eos_id")):
+                raise ProvenanceError(f"{stream} sidecar differs from its tokenization manifest")
+    recorded = data.get("eos_id")
     if requested is not None and recorded is not None and requested != recorded:
         raise ProvenanceError(f"Requested EOS {requested} disagrees with EOS {recorded} for {stream}")
     eos = requested if requested is not None else recorded if recorded is not None else 0
     if isinstance(eos, bool) or not isinstance(eos, (int, np.integer)) or not 0 <= eos < 1 << (8 * BYTES_PER_TOKEN):
         raise ProvenanceError(f"Invalid EOS id {eos!r} for {stream}")
-    return int(eos), backend
+    if file_hash is not None:
+        if (not re.fullmatch("[0-9a-f]{64}", str(file_hash))
+                or not re.fullmatch("[0-9a-f]{64}", str(data.get("stream_sha256")))
+                or recorded is None or type(vocab_size) is not int or not 0 <= eos < vocab_size <= 65536
+                or not (data.get("total_tokens") or "tokens" in data)):
+            raise ProvenanceError(f"{stream} has incomplete tokenizer or stream metadata")
+    return StreamPolicy(int(eos), backend, file_hash, data.get("tokenizer"), vocab_size,
+                        data.get("stream_sha256"), recorded is not None)
 
 
 def source_name(entry: str) -> str:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,7 +70,9 @@ def test_tokenize_round_trip_and_sidecar(tmp_path):
     assert [tok.decode(p[:-1].tolist()) for p in pieces] == [t for c in docs for t in c]
     side = json.loads((out / "s.bin.json").read_text())
     assert side == {"source": "s", "tokens": len(data), "docs": 3, "chunks": 2, "tokenizer": "char-test",
-                    "eos_id": 0, "vocab_size": 1001, "dtype": "uint16"} and res["s"].tokens == len(data)
+                    "eos_id": 0, "vocab_size": 1001, "dtype": "uint16", "tokenizer_file_sha256": None,
+                    "stream_sha256": hashlib.sha256(data.tobytes()).hexdigest()}
+    assert res["s"].tokens == len(data)
     assert not (out / ".parts").exists()
 
 

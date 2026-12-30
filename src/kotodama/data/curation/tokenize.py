@@ -45,7 +45,7 @@ from kotodama.data.curation.manifest import (
     token_sources,
 )
 from kotodama.data.provenance import provenance_path
-from kotodama.presets import TOKENIZER_NAME
+from kotodama.presets import TOKENIZER_NAME, load_tokenizer, tokenizer_file
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +62,6 @@ class BatchTokenizer(Protocol):
     def __len__(self) -> int: ...
 
 
-def load_tokenizer(name: str) -> BatchTokenizer:
-    from transformers import AutoTokenizer
-
-    return AutoTokenizer.from_pretrained(name)
-
-
 @dataclass
 class SourceTokens:
     """The sidecar ``<source>.bin.json``."""
@@ -80,6 +74,8 @@ class SourceTokens:
     eos_id: int
     vocab_size: int
     dtype: str = "uint16"
+    tokenizer_file_sha256: str | None = None
+    stream_sha256: str | None = None
 
 
 _TOK: BatchTokenizer | None = None
@@ -158,12 +154,16 @@ def tokenize_dir(in_dir: Path, out_dir: Path, tokenizer: str | BatchTokenizer = 
                  force: bool = False, eos_id: int | None = None) -> dict[str, SourceTokens]:
     """Tokenize every source (or ``sources``) of ``in_dir`` into ``out_dir``; returns each source's sidecar.
 
-    ``tokenizer`` is a name (loaded with ``transformers.AutoTokenizer``) or a
-    tokenizer object; ``workers=0`` tokenizes in this process. ``eos_id``
+    ``tokenizer`` is a Hugging Face id, a local tokenizer JSON path or a tokenizer object.
+    ``workers=0`` tokenizes in this process. ``eos_id``
     defaults to the tokenizer's. Raises ValueError for a tokenizer without an EOS
     id or with a vocabulary beyond uint16, and FileNotFoundError for a missing source.
     """
+    file_hash = (tokenizer_file(tokenizer)[1]
+                 if isinstance(tokenizer, str) and tokenizer.endswith(".json") else None)
     tok = load_tokenizer(tokenizer) if isinstance(tokenizer, str) else tokenizer
+    if file_hash is not None:
+        tokenizer_file(str(tokenizer), file_hash)
     tok_name = tokenizer if isinstance(tokenizer, str) else str(
         getattr(tokenizer, "name_or_path", None) or type(tokenizer).__name__)
     vocab = len(tok)
@@ -175,7 +175,7 @@ def tokenize_dir(in_dir: Path, out_dir: Path, tokenizer: str | BatchTokenizer = 
     if not 0 <= eos < vocab:
         raise ValueError(f"EOS id {eos} outside the tokenizer vocabulary")
     backend = _backend(tok)
-    policy = {"tokenizer": tok_name, "backend": backend, "vocab_size": vocab,
+    policy = {"tokenizer": tok_name, "backend": backend, "vocab_size": vocab, "tokenizer_file_sha256": file_hash,
               "eos_id": int(eos), "add_special_tokens": False, "split_special_tokens": True}
 
     by_source = discover_chunks(in_dir)
@@ -276,7 +276,8 @@ def _encode_sources(todo: dict[str, list[Path]], parts_dir: Path, out_dir: Path,
         if force or backend is not None or not out.exists() or content(out) != digest:
             tmp.replace(out)
         side = SourceTokens(source=s, tokens=n_tok, docs=n_docs, chunks=len(chunks), tokenizer=tok_name,
-                            eos_id=int(eos), vocab_size=vocab)
+                            eos_id=int(eos), vocab_size=vocab, stream_sha256=digest,
+                            tokenizer_file_sha256=entries[s]["inputs"]["policy"]["tokenizer_file_sha256"])
         sidecar = out_dir / f"{s}.bin.json"
         publish(sidecar, asdict(side))
         entries[s].update(stream_sha256=digest, sidecar_sha256=content(sidecar))

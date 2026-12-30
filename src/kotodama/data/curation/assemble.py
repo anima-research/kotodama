@@ -89,11 +89,14 @@ class Part:
     available: int
     selection: Selection = field(default_factory=Selection)
     stream_sha256: str | None = None
-    tokenizer_sha256: str | None = None
+    tokenizer_sha256: str | None = None  # serialized backend and library versions
+    tokenizer_file_sha256: str | None = None  # raw bytes for a local tokenizer
+    vocab_size: int | None = None
 
     def describe(self, seq_len: int) -> dict[str, Any]:
         return {"path": str(self.path), "available_chunks": self.available, "weight": self.selection.weight,
                 "stream_sha256": self.stream_sha256, "tokenizer_sha256": self.tokenizer_sha256,
+                "tokenizer_file_sha256": self.tokenizer_file_sha256, "vocab_size": self.vocab_size,
                 "cap_tokens": self.selection.cap_tokens, "chunks": int(len(self.chunks)),
                 "tokens": int(len(self.chunks)) * seq_len}
 
@@ -226,6 +229,7 @@ def plan_from_dir(in_dir: Path, seq_len: int, seed: int, sel: dict[str, Selectio
     parts: list[Part] = []
     tokenizers: set[str] = set()
     backend_ids: set[str | None] = set()
+    file_ids: set[str | None] = set()
     eos_ids: set[int] = set()
     for path, name in zip(bins, names):
         side = _sidecar(path)
@@ -233,14 +237,23 @@ def plan_from_dir(in_dir: Path, seq_len: int, seed: int, sel: dict[str, Selectio
         if size % BYTES_PER_TOKEN or ("tokens" in side and int(side["tokens"]) * BYTES_PER_TOKEN != size):
             raise ValueError(f"Token stream size disagrees with its format or sidecar: {path}")
         digest = backend = None
+        file_hash = side.get("tokenizer_file_sha256")
+        file_ids.add(file_hash)
         if manifest is not None:
             record = manifest[name]
             digest = content(path)
             if (record["stream_sha256"] != digest or not side
                     or record["sidecar_sha256"] != content(path.with_name(path.name + ".json"))):
                 raise ValueError(f"Token stream or sidecar differs from its manifest: {path}")
-            backend = record["inputs"]["policy"]["backend"]
+            policy = record["inputs"]["policy"]
+            if file_hash != policy.get("tokenizer_file_sha256"):
+                raise ValueError(f"Wrong tokenizer file identity in {path.name} sidecar")
+            backend = policy["backend"]
             backend_ids.add(backend)
+        if side.get("stream_sha256"):
+            digest = digest or content(path)
+            if side["stream_sha256"] != digest:
+                raise ValueError(f"Stream digest disagrees with {path.name} sidecar")
         if "tokenizer" in side:
             tokenizers.add(str(side["tokenizer"]))
         if "eos_id" in side:
@@ -248,9 +261,11 @@ def plan_from_dir(in_dir: Path, seq_len: int, seed: int, sel: dict[str, Selectio
         n = size // chunk_bytes
         s = sel.get(name, Selection())
         indices = select_chunks(np.arange(n, dtype=np.int64), s, seq_len, seed, name)
-        parts.append(Part(name, path, indices, n, s, digest, backend))
+        parts.append(Part(name, path, indices, n, s, digest, backend, file_hash, side.get("vocab_size")))
         if n == 0:
             logger.warning("%s is shorter than one %d-token chunk", name, seq_len)
+    if len(file_ids) > 1:
+        raise ValueError("The inputs have different or missing tokenizer file identities")
     if len(backend_ids) > 1:
         raise ValueError("The tokenized inputs use different tokenizer backends")
     if len(tokenizers) > 1 or len(eos_ids) > 1:

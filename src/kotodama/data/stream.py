@@ -35,8 +35,8 @@ from kotodama.data.curation.assemble import (
     Part, build, parse_assignments, print_plan, select_chunks, selections,
 )
 from kotodama.data.curation.manifest import content, require_complete
-from kotodama.data.provenance import BYTES_PER_TOKEN, ProvenanceError, load_labels, provenance_path
-from kotodama.presets import TOKENIZER_NAME
+from kotodama.data.provenance import BYTES_PER_TOKEN, ProvenanceError, load_labels, provenance_path, stream_policy
+from kotodama.presets import TOKENIZER_NAME, load_tokenizer, tokenizer_file
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +56,9 @@ def inspect_stream(path: Path, eos_id: int | None = None) -> dict[str, Any]:
     """The stream's statistics as a dict (see the module docstring); one pass over the file."""
     data = open_stream(path)
     labels = load_labels(path)
-    if eos_id is None and labels is not None and labels.provenance is not None:
-        eos_id = labels.provenance.eos_id
+    policy = stream_policy(path, eos_id)
+    if policy.recorded_eos:
+        eos_id = policy.eos_id
     n = len(data)
     checksum = hashlib.sha256()
     lo, hi, n_eos, last_eos, longest = 65535, 0, 0, -1, 0
@@ -73,13 +74,15 @@ def inspect_stream(path: Path, eos_id: int | None = None) -> dict[str, Any]:
                 n_eos += len(pos)
                 last_eos = int(pos[-1])
     digest = checksum.hexdigest()
-    if labels and labels.provenance:
-        labels.provenance.verify_digest(digest)
+    if policy.stream_sha256 and policy.stream_sha256 != digest:
+        raise ProvenanceError("The stream digest differs from its metadata")
     report: dict[str, Any] = {
         "stream_sha256": digest,
         "path": str(path), "tokens": n, "bytes": n * BYTES_PER_TOKEN,
         "token_id_range": [lo, hi] if n else None,
     }
+    if policy.file_sha256:
+        report["tokenizer_file_sha256"] = policy.file_sha256
     if eos_id is not None:
         report["eos_id"] = eos_id
         report["documents"] = n_eos
@@ -167,7 +170,10 @@ def remix(path: Path, out: Path, drop: list[str], weights: dict[str, float], cap
         prov.verify_digest(digest)
         for part in parts:
             part.stream_sha256 = digest
-            part.tokenizer_sha256 = prov.selection.get(part.name, {}).get("tokenizer_sha256")
+            previous = prov.selection.get(part.name, {})
+            part.tokenizer_sha256 = previous.get("tokenizer_sha256")
+            part.tokenizer_file_sha256 = previous.get("tokenizer_file_sha256")
+            part.vocab_size = previous.get("vocab_size")
     parent = {"stream": path.name, "seed": prov.seed if prov else None, "stream_sha256": digest,
               "provenance_sha256": content(provenance_path(path)) if prov else None}
     build([p for p in parts if len(p.chunks)], out, labels.seq_len, seed,
@@ -211,14 +217,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 args.json.write_text(text)
         elif args.cmd == "sample":
-            labels = load_labels(args.stream)
-            prov = labels.provenance if labels is not None else None
-            from transformers import AutoTokenizer
-
-            tok = AutoTokenizer.from_pretrained(args.tokenizer or (prov.tokenizer if prov and prov.tokenizer
-                                                                    else TOKENIZER_NAME))
-            eos = args.eos_id if args.eos_id is not None else (
-                prov.eos_id if prov and prov.eos_id is not None else tok.eos_token_id)
+            policy = stream_policy(args.stream, args.eos_id)
+            name = args.tokenizer or policy.tokenizer or TOKENIZER_NAME
+            digest = tokenizer_file(name)[1] if name.endswith(".json") else None
+            policy.check_tokenizer(name, digest, allow_unpinned=True)
+            tok = load_tokenizer(name)
+            if digest is not None:
+                tokenizer_file(name, digest)
+            eos = policy.eos_id if args.eos_id is not None or policy.recorded_eos else tok.eos_token_id
             for c, src, toks in sample_chunks(args.stream, args.n, args.source, args.seed, args.seq_len):
                 print(f"===== chunk {c}" + (f" ({src})" if src else "") + " =====")
                 for d, doc in enumerate(split_docs(toks[:args.max_tokens], eos)):
