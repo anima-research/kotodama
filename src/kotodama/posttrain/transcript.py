@@ -259,12 +259,17 @@ def encode_file(path: str | Path, tokenizer: Any, tokenizer_name: str, max_len: 
                 train_speakers: Optional[set[str]] = None, drop_overlong: bool = False,
                 cache: bool = True) -> list[Example]:
     """``encode(load_jsonl(path))``, cached beside the data as ``<path>.tok-<key>.npz``. The key covers the file
-    (size, mtime), the tokenizer name, max_len, the speakers, drop_overlong and the cache format; a miss encodes and
-    writes the cache atomically, so concurrent runs on one dataset tokenize it at most once each and later runs load it."""
+    contents, the encoder and its splitting rules, max_len, EOS, speakers and truncation policy.
+    A tokenizer without a serializable backend runs uncached."""
+    from kotodama.data.curation.manifest import content
+    from kotodama.data.curation.tokenize import backend_fingerprint
+
     path = Path(path)
-    st = path.stat()
+    backend = backend_fingerprint(tokenizer) if cache else None
+    if backend is None:
+        return encode(load_jsonl(path), tokenizer, max_len, eos_id, train_speakers, drop_overlong)
     spk = "all" if train_speakers is None else ",".join(sorted(train_speakers))
-    key = hashlib.sha256(json.dumps([CACHE_VERSION, st.st_size, int(st.st_mtime), tokenizer_name, max_len, eos_id,
+    key = hashlib.sha256(json.dumps([CACHE_VERSION, content(path), tokenizer_name, backend, max_len, eos_id,
                                      spk, drop_overlong]).encode()).hexdigest()[:12]
     cpath = path.with_name(f"{path.name}.tok-{key}.npz")
     if cache and cpath.exists():

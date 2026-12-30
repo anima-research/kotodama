@@ -38,8 +38,8 @@ import torch
 from kotodama.posttrain import chat_data as cd
 from kotodama.posttrain import common
 from kotodama.posttrain import lora
-from kotodama.presets import TOKENIZER_NAME
-from kotodama.serve.chatml import EOS_TOKEN_ID, IM_END_TOKEN_ID
+from kotodama.presets import tokenizer_for
+from kotodama.serve.chatml import EOS_TOKEN_ID, IM_END_TOKEN_ID, require_chat_ids
 
 logger = logging.getLogger("kotodama.posttrain.sft")
 
@@ -56,7 +56,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="transcript format: 'all' = loss on every turn; or a comma list of speakers whose turns train")
     g.add_argument("--train_jsonl", default=None)
     g.add_argument("--eval_jsonl", default=None)
-    g.add_argument("--tokenizer", default=TOKENIZER_NAME)
     g.add_argument("--max_seq_len", type=int, default=4096)
     g.add_argument("--micro_batch_size", type=int, default=4, help="packed rows per micro-batch")
     g.add_argument("--grad_accum", type=int, default=4)
@@ -83,10 +82,9 @@ def _examples(a: argparse.Namespace, path: str, tok: Any) -> list[cd.Example]:
     if a.format == "chatml":
         return cd.encode_conversations(cd.load_chat_jsonl(path), tok, a.max_seq_len, chunk=not a.no_chunk)
     from kotodama.posttrain import transcript as tx
-    from kotodama.serve.chatml import EOS_TOKEN_ID
 
     speakers = None if a.train_speakers.strip() == "all" else {s.strip() for s in a.train_speakers.split(",")}
-    return tx.encode_file(path, tok, a.tokenizer, a.max_seq_len, EOS_TOKEN_ID, speakers, drop_overlong=a.drop_overlong,
+    return tx.encode_file(path, tok, a.tokenizer, a.max_seq_len, tok.eos_token_id, speakers, drop_overlong=a.drop_overlong,
                           cache=a.token_cache)
 
 
@@ -113,13 +111,15 @@ def varlen_inputs(b: dict[str, Any], max_seq_len: int, compiled: bool) -> dict[s
             "max_seqlen": max_seqlen}
 
 
-def evaluate(model: torch.nn.Module, rows: list[cd.PackedRow], mb: int, device: str) -> dict[str, float]:
+def evaluate(model: torch.nn.Module, rows: list[cd.PackedRow], mb: int, device: str,
+             closers: dict[str, int] | None = None) -> dict[str, float]:
     """Token-weighted eval loss, and top-1 accuracy on the tokens that close a turn (<|im_end|>) or a document
     (end-of-text) — does the model stop where the data stops."""
     was = model.training
     model.eval()
     tot_loss = tot_tok = 0.0
-    closers = {"im_end": IM_END_TOKEN_ID, "eos": EOS_TOKEN_ID}
+    if closers is None:
+        closers = {"im_end": IM_END_TOKEN_ID, "eos": EOS_TOKEN_ID}
     hit = dict.fromkeys(closers, 0)
     cnt = dict.fromkeys(closers, 0)
     try:
@@ -154,14 +154,18 @@ def main(argv: list[str] | None = None) -> int:
     torch.manual_seed(a.seed)
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "args.json").write_text(json.dumps(vars(a), indent=1, default=str))
     if a.epochs > 1.0:
         logger.warning("epochs=%.2f > 1: more than one effective epoch overfits a model's style", a.epochs)
 
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(a.tokenizer)
-    pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
+    model = common.load_policy(a)
+    tok = common.policy_tokenizer(model)
+    a.tokenizer = tokenizer_for(model.config)
+    (out_dir / "args.json").write_text(json.dumps(vars(a), indent=1, default=str))
+    closers = {"eos": tok.eos_token_id}
+    if a.format == "chatml":
+        require_chat_ids(tok)
+        closers["im_end"] = IM_END_TOKEN_ID
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     train_rows = cd.build_rows(_examples(a, a.train_jsonl, tok), a.max_seq_len, pad_id)
     if not train_rows:
         raise SystemExit(f"no trainable examples in {a.train_jsonl}")
@@ -174,7 +178,6 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("rows %d (x%d tok) | micro %d x accum %d | %d steps", len(train_rows), a.max_seq_len,
                 a.micro_batch_size, a.grad_accum, total_steps)
 
-    model = common.load_policy(a)
     if a.lora_rank:
         alpha = a.lora_alpha if a.lora_alpha is not None else 2.0 * a.lora_rank
         layers = lora.resolve_layers(a.lora_layers, model.config)
@@ -198,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         return common.save_weights(ckpt_dir / f"{name}.pt", model, step, meta)
 
     if eval_rows:
-        ev = evaluate(model, eval_rows, a.micro_batch_size, a.device)
+        ev = evaluate(model, eval_rows, a.micro_batch_size, a.device, closers)
         logger.info("eval @0: %s", ev)
         tel.log(0, **ev)
 
@@ -234,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
                 save(f"step_{step:08d}.nonfinite")
                 raise SystemExit(f"non-finite loss at step {step}")
             if a.eval_every and eval_rows and step % a.eval_every == 0:
-                rec.update(evaluate(model, eval_rows, a.micro_batch_size, a.device))
+                rec.update(evaluate(model, eval_rows, a.micro_batch_size, a.device, closers))
                 logger.info("eval @%d: loss %.4f", step, rec["eval/loss"])
             tel.log(step, **rec)
             loss_acc.zero_()
@@ -250,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     final = save(f"step_{step:08d}")
     if eval_rows:
-        ev = evaluate(model, eval_rows, a.micro_batch_size, a.device)
+        ev = evaluate(model, eval_rows, a.micro_batch_size, a.device, closers)
         logger.info("final eval: %s", ev)
         tel.log(step, **ev)
     tel.close()

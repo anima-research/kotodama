@@ -39,10 +39,10 @@ from typing import Any, Optional
 
 import torch
 
+from kotodama import ckpt, presets
 from kotodama.posttrain import common, losses
 from kotodama.posttrain.chat_data import prompt_text
-from kotodama.presets import TOKENIZER_NAME
-from kotodama.serve.chatml import EOS_TOKEN_ID
+from kotodama.serve.chatml import require_chat_ids
 
 logger = logging.getLogger("kotodama.posttrain.pref")
 
@@ -63,7 +63,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g.add_argument("--kto_lambda_u", type=float, default=1.0)
     g.add_argument("--kto_kl", default="mismatched", choices=["mismatched", "batch", "zero"])
     g.add_argument("--ref_checkpoint", default=None, help="reference model (default: the init checkpoint)")
-    g.add_argument("--tokenizer", default=TOKENIZER_NAME)
     g.add_argument("--max_len", type=int, default=3584)
     g.add_argument("--batch", type=int, default=4, help="pairs (or KTO items) per micro-batch")
     g.add_argument("--grad_accum", type=int, default=4)
@@ -104,19 +103,23 @@ def encode_side(tok: Any, prompt: str, completion: str, chat: bool, eos: bool) -
     pid = tok.encode(prompt, add_special_tokens=False)
     cid = tok.encode(completion + ("<|im_end|>\n" if chat else ""), add_special_tokens=False)
     if eos and not chat:
-        cid = cid + [EOS_TOKEN_ID]
+        cid = cid + [tok.eos_token_id]
     return {"ids": pid + cid, "prompt_len": len(pid)}
 
 
 def encode_rows(rows: list[dict[str, Any]], tok: Any, objective: str, max_len: int) -> list[dict[str, Any]]:
     out = []
     skipped = 0
+    chat_verified = False
     for r in rows:
         try:
             prompt, chat = prompt_text(r)
         except KeyError:
             skipped += 1
             continue
+        if chat and not chat_verified:
+            require_chat_ids(tok)
+            chat_verified = True
         eos = bool(r.get("eos", False))
         rec: dict[str, Any] = {"weight": float(r.get("weight", 1.0)), "prompt": prompt, "chat": chat, "eos": eos}
         if objective == "kto":
@@ -328,12 +331,13 @@ def main(argv: list[str] | None = None) -> int:
     torch.manual_seed(a.seed)
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "args.json").write_text(json.dumps(vars(a), indent=1, default=str))
-
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(a.tokenizer)
-    pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
+    # With a separate reference, only one model occupies the device at a time.
+    separate = bool(a.ref_checkpoint and a.ref_checkpoint != a.checkpoint)
+    model = common.load_policy(a, a.ref_checkpoint if separate else None)
+    tok = common.policy_tokenizer(model)
+    encoder = presets.tokenizer_for(model.config)
+    (out_dir / "args.json").write_text(json.dumps({**vars(a), "tokenizer": encoder}, indent=1, default=str))
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     rows = []
     with open(a.data, encoding="utf-8") as f:
         for line in f:
@@ -358,17 +362,17 @@ def main(argv: list[str] | None = None) -> int:
 
     cache = RefCache(Path(a.ref_cache_dir or out_dir / "refcache"), a.ref_checkpoint or a.checkpoint, a.data,
                      a.max_len) if a.ref_cache else None
-    if a.ref_checkpoint and a.ref_checkpoint != a.checkpoint:
-        ref_model = common.load_policy(a, a.ref_checkpoint)
-        reference_pass(common.compiled(ref_model, a, dynamic_lengths=True), batches, pad_id, a, cache)
-        del ref_model
+    if separate:
+        identity = {"tokenizer": encoder, "vocab_size": model.config.vocab_size,
+                    "tokenizer_sha256": model.config.tokenizer_sha256}
+        reference_pass(common.compiled(model, a, dynamic_lengths=True), batches, pad_id, a, cache)
+        del model
         if str(a.device).startswith("cuda"):
             torch.cuda.empty_cache()
         model = common.load_policy(a)
-        fwd = common.compiled(model, a, dynamic_lengths=True)
-    else:
-        model = common.load_policy(a)
-        fwd = common.compiled(model, a, dynamic_lengths=True)
+        ckpt.match_tokenizer(identity, vars(model.config))
+    fwd = common.compiled(model, a, dynamic_lengths=True)
+    if not separate:
         reference_pass(fwd, batches, pad_id, a, cache)
 
     n_steps = a.max_steps or max(1, int(len(micros) * a.epochs / a.grad_accum))

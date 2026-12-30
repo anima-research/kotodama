@@ -81,7 +81,7 @@ class SourceTokens:
 _TOK: BatchTokenizer | None = None
 
 
-def _backend(tok: BatchTokenizer) -> str | None:
+def backend_fingerprint(tok: BatchTokenizer) -> str | None:
     """Pin vocabulary, merges, normalization and splitting rules for a serializable fast tokenizer."""
     backend = getattr(tok, "backend_tokenizer", None)
     if not callable(getattr(backend, "to_str", None)):
@@ -94,7 +94,7 @@ def _init_worker(tokenizer: str | BatchTokenizer, expected: str | None = None) -
     global _TOK
     os.environ["TOKENIZERS_PARALLELISM"] = "false"   # the process pool is the parallelism
     _TOK = load_tokenizer(tokenizer) if isinstance(tokenizer, str) else tokenizer
-    if expected is not None and _backend(_TOK) != expected:
+    if expected is not None and backend_fingerprint(_TOK) != expected:
         raise ValueError("The worker loaded a different tokenizer backend")
 
 
@@ -174,7 +174,7 @@ def tokenize_dir(in_dir: Path, out_dir: Path, tokenizer: str | BatchTokenizer = 
         raise ValueError("tokenizer has no EOS id; pass eos_id")
     if not 0 <= eos < vocab:
         raise ValueError(f"EOS id {eos} outside the tokenizer vocabulary")
-    backend = _backend(tok)
+    backend = backend_fingerprint(tok)
     policy = {"tokenizer": tok_name, "backend": backend, "vocab_size": vocab, "tokenizer_file_sha256": file_hash,
               "eos_id": int(eos), "add_special_tokens": False, "split_special_tokens": True}
 

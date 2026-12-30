@@ -54,6 +54,8 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--config", default=None, help="flat YAML of these flags (extends: supported)")
     g.add_argument("--checkpoint", required=False, help=".pt/.pt.zst path or a checkpoint registry name")
     g.add_argument("--model_size", default="1b-tsumugi", choices=presets.names())
+    g.add_argument("--tokenizer", default=None, help="Use the checkpoint tokenizer. An explicit name must match. "
+                                                    "A local tokenizer JSON can move with the same contents.")
     g.add_argument("--attn_res_boundaries", default=None,
                    help="comma list; default = presets.DEFAULT_BOUNDARIES[model_size]")
     g.add_argument("--no_attn_res", action="store_true", help="plain residual stack (non-AttnRes checkpoints)")
@@ -123,7 +125,8 @@ def load_policy(args: argparse.Namespace, checkpoint: Optional[str] = None) -> K
     model = load_model(
         checkpoint or args.checkpoint, config_section=args.model_size, attn_res_config=attn_cfg,
         device=args.device,
-        overrides={"rope_fp32": bool(args.rope_fp32), "attn_impl": args.attn_impl,
+        overrides={**({"tokenizer": args.tokenizer} if getattr(args, "tokenizer", None) else {}),
+                   "rope_fp32": bool(args.rope_fp32), "attn_impl": args.attn_impl,
                    "use_liger": bool(args.use_liger and on_cuda),
                    "activation_checkpointing": bool(args.activation_checkpointing)})
     if model.config.attn_res and model.config.attn_res_boundaries is None:
@@ -132,6 +135,16 @@ def load_policy(args: argparse.Namespace, checkpoint: Optional[str] = None) -> K
         logger.info("AttnRes runtime epsilon enabled for compiled routing")
     model.train()
     return model
+
+
+def policy_tokenizer(model: KotodamaModel) -> Any:
+    """Read the model's encoder and check that labels can use its vocabulary and EOS."""
+    cfg = model.config
+    tok = presets.load_tokenizer(presets.tokenizer_for(cfg))
+    if len(tok) != cfg.vocab_size or tok.eos_token_id is None or not 0 <= tok.eos_token_id < cfg.vocab_size:
+        raise ValueError("The policy tokenizer must match the model vocabulary and supply an EOS id")
+    presets.tokenizer_for(cfg)  # also verify the pinned bytes after the tokenizer library reads the file
+    return tok
 
 
 def compiled(model: KotodamaModel, args: argparse.Namespace, dynamic_lengths: bool = False) -> torch.nn.Module:
