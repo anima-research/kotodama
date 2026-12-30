@@ -7,10 +7,68 @@ configs from here, so a new model size is one entry below.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 TOKENIZER_NAME = "HuggingFaceTB/SmolLM2-135M"
+
+def tokenizer_file(name: str, expected: str | None = None) -> tuple[bytes, str]:
+    """Read a local tokenizer once and verify its recorded identity when available."""
+    if not Path(name).is_file():
+        raise FileNotFoundError(f"Missing local tokenizer file: {name}")
+    data = Path(name).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError("tokenizer file digest differs from the checkpoint")
+    return data, digest
+
+
+def tokenizer_for(config: Any = None) -> str:
+    """The tokenizer a model was trained with: its config's ``tokenizer`` (a Hugging Face id or a ``tokenizer.json``
+    path), else the default :data:`TOKENIZER_NAME`."""
+    name = getattr(config, "tokenizer", None) or TOKENIZER_NAME
+    expected = getattr(config, "tokenizer_sha256", None)
+    if expected is not None:
+        if not name.endswith(".json"):
+            raise ValueError("A tokenizer file digest needs a local JSON file")
+        tokenizer_file(name, expected)
+    return name
+
+
+def load_tokenizer(name: str | None = None) -> Any:
+    """A tokenizer by Hugging Face id or by ``tokenizer.json`` path (a trained BPE whose EOS is ``<|endoftext|>``)."""
+    name = name or TOKENIZER_NAME
+    if name.endswith(".json"):
+        from tokenizers import Tokenizer
+        from transformers import PreTrainedTokenizerFast
+
+        backend = Tokenizer.from_file(name)
+        eos = backend.token_to_id("<|endoftext|>")
+        if eos is None:
+            raise ValueError(f"{name}: no <|endoftext|> token")
+        # The document terminator also opens a fresh evaluation chunk. Reuse the existing ID.
+        controls = [tag.content for i, tag in backend.get_added_tokens_decoder().items()
+                    if tag.special and i != eos]
+        tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>",
+                                     bos_token="<|endoftext|>", additional_special_tokens=controls)
+        if tok.eos_token_id != eos or len(tok) != backend.get_vocab_size():
+            raise ValueError(f"{name}: loading the tokenizer changed its EOS id or vocabulary size")
+        return tok
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(name)
+
+
+def special_token_ids(tokenizer: Any) -> set[int]:
+    """Include special tokens registered in a backend even when the wrapper gives them no named role."""
+    ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
+    for index, token in getattr(tokenizer, "added_tokens_decoder", {}).items():
+        if getattr(token, "special", False):
+            ids.add(int(index))
+    return ids
+
 
 # Block AttnRes boundaries (first layer of each block).
 # DD-3B: re-derived from the 3B phase-1 geometry; the shipped 3B uses it.

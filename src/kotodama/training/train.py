@@ -656,6 +656,14 @@ def build_model_config(args: argparse.Namespace) -> KotodamaModelConfig:
     model_kwargs["rope_fp32"] = getattr(args, "rope_fp32", False)
     model_kwargs["rope_table_exact"] = getattr(args, "rope_table_exact", False)
     model_kwargs["attn_impl"] = getattr(args, "attn_impl", "auto")
+    if getattr(args, "tokenizer", None):
+        model_kwargs["tokenizer"] = args.tokenizer
+        if args.tokenizer.endswith(".json"):
+            _, digest = presets.tokenizer_file(args.tokenizer)
+            model_kwargs["tokenizer_sha256"] = digest
+        model_kwargs["vocab_size"] = len(presets.load_tokenizer(args.tokenizer))
+        if "tokenizer_sha256" in model_kwargs:
+            presets.tokenizer_file(args.tokenizer, model_kwargs["tokenizer_sha256"])
     for kind in ("ffn", "attn"):        # pluggable modules (KotodamaModelConfig.ffn_module / attn_module)
         spec = getattr(args, f"{kind}_module", None)
         if spec:
@@ -2925,6 +2933,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--decay_type", type=str, default="sqrt")
 
     # Data
+    p.add_argument("--tokenizer", type=str, default=None,
+                   help="Hugging Face tokenizer ID or tokenizer.json file used for the data. Sets the model's "
+                        "vocabulary size and is recorded in its checkpoints.")
     p.add_argument("--data_path", type=str, default="")
     p.add_argument("--mix_data_path", type=str, default=None,
                    help="Secondary token bin interleaved into --data_path "

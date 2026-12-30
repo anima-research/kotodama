@@ -120,7 +120,8 @@ def resolve(name_or_path: str | Path) -> Path:
 
 
 HF_PREFIX = "hf:"
-HF_FILES = ("model.safetensors", "aliases.json", "config.json")
+TOKENIZER_FILE = "tokenizer.json"
+HF_FILES = ("model.safetensors", "aliases.json", "config.json", TOKENIZER_FILE)
 ROUTING_EPS_FIELD = "attnres_eps_fp64_compat"
 RECORDED_NUMERICS_FIELDS = ("rope_fp32", "rope_table_exact", ROUTING_EPS_FIELD)
 
@@ -197,6 +198,43 @@ def match_routing(record: dict[str, Any], stated: dict[str, Any] | None) -> dict
     return route
 
 
+def recorded_tokenizer(values: dict[str, Any]) -> dict[str, Any]:
+    """A non-default vocabulary needs its name and size. File digests survive relocation."""
+    name, size = values.get("tokenizer"), values.get("vocab_size")
+    digest = values.get("tokenizer_sha256")
+    if name is None and digest is None:
+        return {}
+    if not isinstance(name, str) or not name or type(size) is not int or size < 1:
+        raise ValueError("Recorded tokenizer needs a name and positive vocabulary size")
+    result = {"tokenizer": name, "vocab_size": size}
+    if digest is not None:
+        if not (name.endswith(".json") and isinstance(digest, str) and len(digest) == 64
+                and all(c in "0123456789abcdef" for c in digest)):
+            raise ValueError("Invalid tokenizer file digest")
+        result["tokenizer_sha256"] = digest
+    return result
+
+
+def match_tokenizer(record: dict[str, Any], stated: dict[str, Any]) -> None:
+    """Compare explicit vocabulary settings. A local file may move, but its recorded bytes must agree."""
+    from kotodama import presets
+
+    saved = recorded_tokenizer(record)
+    source = saved.get("tokenizer", presets.TOKENIZER_NAME)
+    name = stated.get("tokenizer", source) or presets.TOKENIZER_NAME
+    digest = saved.get("tokenizer_sha256")
+    if stated.get("tokenizer_sha256", digest) != digest:
+        raise ValueError("Import needs a matching tokenizer file digest")
+    if digest is not None:
+        if not isinstance(name, str) or not name.endswith(".json"):
+            raise ValueError("A file-trained model needs its recorded tokenizer")
+        presets.tokenizer_file(name, digest)
+    elif source != name:
+        raise ValueError("Import needs a matching tokenizer")
+    if saved and stated.get("vocab_size", saved["vocab_size"]) != saved["vocab_size"]:
+        raise ValueError("Import needs a matching tokenizer vocabulary size")
+
+
 def checked_model_record(state: dict[str, Any]) -> dict[str, Any]:
     """Require a loader that understands every field of the checkpoint's model record.
 
@@ -212,6 +250,7 @@ def checked_model_record(state: dict[str, Any]) -> dict[str, Any]:
             names = ", ".join(sorted(map(str, unknown)))
             raise ValueError(f"Unsupported model_record fields: {names}. Load with a compatible Kotodama version.")
         recorded_numerics(rec)  # the numerical switches must be booleans
+        recorded_tokenizer(rec)
     return rec
 
 
@@ -256,6 +295,8 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
     cfg_path = p / "config.json"
     cfg: dict[str, Any] = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
     result = {"model": sd, "step": cfg.get("step"), "tokens_consumed": cfg.get("tokens_consumed"), "config": cfg}
+    from kotodama import presets
+
     # A config also contains release metadata. Only recognized forward fields enter the record.
     switches = {k: v for k, v in cfg.items() if k != ROUTING_EPS_FIELD or v is not None}
     rec: dict[str, Any] = dict(recorded_numerics(switches))
@@ -266,6 +307,20 @@ def load_hf_layout(path: str | Path) -> dict[str, Any]:
         if not routing:
             raise ValueError("Missing published AttnRes routing record")
         rec.update(routing)
+    if cfg.get("tokenizer") not in (None, presets.TOKENIZER_NAME) or cfg.get("tokenizer_sha256") is not None:
+        vocab = recorded_tokenizer(cfg)
+        name = vocab["tokenizer"]
+        embedding = sd.get("embed_tokens.weight")
+        if embedding is not None and embedding.shape[0] != vocab["vocab_size"]:
+            raise ValueError("Published embedding size differs from its tokenizer vocabulary")
+        if name == TOKENIZER_FILE:
+            if "tokenizer_sha256" not in vocab:
+                raise ValueError("Published tokenizer file needs a digest")
+            vocab["tokenizer"] = str((p / TOKENIZER_FILE).absolute())
+            _tokenizer_bytes(vocab["tokenizer"], vocab)
+        elif not _is_tokenizer_id(name):
+            raise ValueError("A published tokenizer should be a Hub ID or a bundled tokenizer.json")
+        rec.update(vocab)
     if rec:
         result["model_record"] = rec
     return result
@@ -410,6 +465,25 @@ def tied_keys(config: dict[str, Any]) -> dict[str, str]:
     return aliases
 
 
+def _is_tokenizer_id(name: str) -> bool:
+    """A Hub identifier, as distinct from a machine-specific file name."""
+    import re
+
+    return bool(re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?", name)) and not name.endswith(".json")
+
+
+def _tokenizer_bytes(name: str, config: dict[str, Any]) -> tuple[bytes, str]:
+    from tokenizers import Tokenizer
+
+    from kotodama import presets
+
+    data, digest = presets.tokenizer_file(name, config.get("tokenizer_sha256"))
+    n = Tokenizer.from_str(data.decode("utf-8")).get_vocab_size()
+    if config.get("vocab_size") != n:
+        raise ValueError(f"tokenizer vocabulary size {n} differs from the model's {config.get('vocab_size')}")
+    return data, digest
+
+
 def save_hf_layout(state: dict[str, torch.Tensor], out_dir: str | Path, config: dict[str, Any], *,
                    dtype: torch.dtype | None = torch.bfloat16) -> dict[str, str]:
     """Write ``state`` as published weights in ``out_dir`` (module docstring); returns the aliases.
@@ -438,7 +512,23 @@ def save_hf_layout(state: dict[str, torch.Tensor], out_dir: str | Path, config: 
         return (t.to(dtype) if dtype is not None and t.is_floating_point() else t).contiguous()
 
     unique = {k: cast(v) for k, v in state.items() if k not in aliases}
+    vocabulary = recorded_tokenizer(config)
+    tokenizer_data = None
+    if vocabulary:
+        name = vocabulary["tokenizer"]
+        embedding = state.get("embed_tokens.weight")
+        if embedding is not None and embedding.shape[0] != vocabulary["vocab_size"]:
+            raise ValueError("Embedding size differs from the declared tokenizer vocabulary")
+        if name.endswith(".json"):
+            if not config.get("tokenizer_sha256"):
+                logger.warning("Recording the supplied tokenizer file at export because no training digest is available")
+            tokenizer_data, digest = _tokenizer_bytes(name, config)
+            config = {**config, "tokenizer": TOKENIZER_FILE, "tokenizer_sha256": digest}
+        elif not _is_tokenizer_id(name):
+            raise ValueError("Pass a tokenizer.json file or a Hugging Face tokenizer ID for export")
     out.mkdir(parents=True, exist_ok=True)
+    if tokenizer_data is not None:
+        (out / TOKENIZER_FILE).write_bytes(tokenizer_data)
     save_file(unique, str(out / "model.safetensors"))
     (out / "aliases.json").write_text(json.dumps(dict(sorted(aliases.items())), indent=0))
     (out / "config.json").write_text(json.dumps(config, indent=1, default=list))
@@ -479,6 +569,7 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
     else:
         raise ValueError("the checkpoint carries no config: pass --model_size <preset>")
     model_cfg.update(recorded_numerics(rec))
+    model_cfg.update(recorded_tokenizer(rec))
     if rope_fp32:
         model_cfg["rope_fp32"] = True
     out: dict[str, Any] = asdict(KotodamaModelConfig(**model_cfg))
@@ -486,7 +577,12 @@ def export_config(ckpt: dict[str, Any], model_size: str | None, *, rope_fp32: bo
         del out[ROUTING_EPS_FIELD]
     if recorded_routing(rec):
         out["routing_record_version"] = 1
-    out.update(model_size=size, tokenizer=presets.TOKENIZER_NAME, step=ckpt.get("step"),
+    embedding = state.get("embed_tokens.weight")
+    if embedding is not None and embedding.shape[0] != out["vocab_size"]:
+        raise ValueError(f"Model has {embedding.shape[0]} embedding rows but the vocabulary has {out['vocab_size']}")
+    if out["tokenizer_sha256"] is None:
+        del out["tokenizer_sha256"]
+    out.update(model_size=size, tokenizer=out.get("tokenizer") or presets.TOKENIZER_NAME, step=ckpt.get("step"),
                tokens_consumed=ckpt.get("tokens_consumed"))
     if name:
         out["name"] = name

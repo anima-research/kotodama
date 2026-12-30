@@ -114,6 +114,12 @@ def test_legacy_route_priority_and_dd3b_export_keep_the_preset(tmp_path):
     assert not torch.equal(m(IDS)["logits"], fallback(IDS)["logits"])
     explicit = load_model(path, config_section=NAME, device="cpu", attn_res_config=ROUTES)
     assert torch.equal(m(IDS)["logits"], explicit(IDS)["logits"])
+    with pytest.raises(ValueError, match="vocabulary"):
+        ckpt.export_config(state, "3b")
+    # Preserve the legacy routing markers and supply the embedding shape that the preset expects.
+    preset = presets.shape("3b")
+    embedding = torch.empty(preset["vocab_size"], preset["hidden_size"], device="meta")
+    state["model"]["embed_tokens.weight"] = embedding
     assert ckpt.export_config(state, "3b")["attn_res_boundaries"] == list(presets.DD3B)
 
 

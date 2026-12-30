@@ -169,6 +169,10 @@ def load_model(
         meta["tokens_consumed"] = state.get("tokens_consumed") if wrapped else None
 
     rec = ckpt.checked_model_record(state)
+    if rec.get("tokenizer"):
+        if config_path and cfg.get("tokenizer"):
+            ckpt.match_tokenizer(rec, cfg)
+        ckpt.match_tokenizer(rec, overrides or {})
     route = ckpt.match_routing(rec, cfg)
     ckpt.match_routing(rec, overrides)
     cfg.update(attn_res_geometry(attn_res_config, cleaned, published,

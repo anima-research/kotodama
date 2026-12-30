@@ -232,6 +232,18 @@ def restore_rank_rng(record: Any, device: torch.device, *, reset: bool = False) 
         torch.cuda.set_rng_state(states["cuda"], device)
 
 
+def _vocabulary(config: Any) -> dict[str, Any]:
+    """Capture the bytes of an explicit local tokenizer even for directly constructed models."""
+    from kotodama import presets
+    from kotodama.ckpt import recorded_tokenizer
+
+    result = recorded_tokenizer(vars(config))
+    name = result.get("tokenizer")
+    if name and name.endswith(".json") and "tokenizer_sha256" not in result:
+        _, result["tokenizer_sha256"] = presets.tokenizer_file(name)
+    return result
+
+
 def model_record(config: Any) -> dict[str, Any]:
     """Settings a preset cannot supply include routing geometry, the active pluggable modules and numerical
     switches (``RECORDED_NUMERICS_FIELDS``). The epsilon bit describes compiled Triton AttnRes routing.
@@ -240,6 +252,8 @@ def model_record(config: Any) -> dict[str, Any]:
     if config is None:
         return {}
     out = {f: getattr(config, f) for f in EXTERNAL_MODULE_FIELDS if getattr(config, f, None) is not None}
+    if getattr(config, "tokenizer", None):
+        out.update(_vocabulary(config))
     if getattr(config, "attn_res", False):
         from kotodama.model.llama import routing_eps_compat
 
@@ -263,9 +277,13 @@ def _add_model_record(payload: dict[str, Any], raw_model: torch.nn.Module) -> di
 
 def check_weight_routing(raw_model: torch.nn.Module, state: dict[str, Any]) -> dict[str, Any]:
     """Weight imports keep the saved routing function even when training uses a fresh optimizer."""
+    from kotodama.ckpt import match_tokenizer
+
     record = checked_model_record(state)
+    config = getattr(raw_model, "config", None)
+    current = _vocabulary(config) if getattr(config, "tokenizer", None) else {}
+    match_tokenizer(record, {"tokenizer": None, "tokenizer_sha256": None, **current})
     if recorded_routing(record):
-        config = getattr(raw_model, "config", None)
         if config is None:
             raise ValueError("AttnRes model_record requires a model config")
         from kotodama.model.llama import routing_eps_compat
@@ -287,7 +305,7 @@ def _check_resume_record(raw_model: torch.nn.Module, saved: dict[str, Any], *, s
             if mismatch:
                 error = (f"Full resume needs matching numerical settings for {', '.join(mismatch)}. "
                          f"Checkpoint {recorded}, model {current}")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         error = str(exc)
     # A sharded load is collective. One mismatch must stop every rank before any enters the load.
     if sharded:

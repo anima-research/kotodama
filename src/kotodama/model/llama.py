@@ -352,6 +352,10 @@ class KotodamaModelConfig:
     # Compiled Triton routing uses a runtime epsilon when enabled. None inherits the operators' process default.
     attnres_eps_fp64_compat: bool | None = None
 
+    # The vocabulary is part of the checkpoint. Local files carry an identity independent of their location.
+    tokenizer: str | None = None
+    tokenizer_sha256: str | None = None
+
     def __post_init__(self) -> None:
         if self.attnres_eps_fp64_compat is not None and type(self.attnres_eps_fp64_compat) is not bool:
             raise ValueError("attnres_eps_fp64_compat must be a boolean or None")
