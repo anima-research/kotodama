@@ -17,6 +17,7 @@ from lm_eval.api.model import TemplateLM
 from kotodama import presets
 from kotodama.eval.generate import generate as kotodama_generate
 from kotodama.eval.model_loader import load_model
+from kotodama.serve.chatml import evaluation_stop_ids
 
 logger = logging.getLogger(__name__)
 
@@ -264,11 +265,9 @@ class KotodamaEvalLM(TemplateLM):
             )
 
             output_ids = kotodama_generate(
-                    self.model,
-                    input_tensor,
-                    max_new_tokens=max_gen,
-                    temperature=temperature,
-                )
+                self.model, input_tensor, max_new_tokens=max_gen, temperature=temperature,
+                eos_tokens=evaluation_stop_ids(self.tokenizer), max_seq_len=self._max_length,
+            )
 
             continuation_ids = output_ids[0, len(ctx_ids) :].tolist()
             text = self.tok_decode(continuation_ids)

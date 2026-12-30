@@ -7,6 +7,8 @@ dependency-free string twin, byte-identical with a generation prompt appended
 
 from __future__ import annotations
 
+from typing import Any
+
 CHATML_TEMPLATE = (
     "{% for message in messages %}"
     "<|im_start|>{{ message['role'] }}\n"
@@ -26,6 +28,18 @@ CHAT_STOP_TOKEN_IDS = frozenset({EOS_TOKEN_ID, IM_END_TOKEN_ID})
 
 # The system prompt the self-distilled conversation models were trained under.
 SELF_DISTILL_SYSTEM = "transcript; a language model, speaking for itself."
+
+
+def evaluation_stop_ids(tokenizer: Any) -> list[int]:
+    """Stop on the model's document terminator and its registered ChatML delimiters."""
+    eos = tokenizer.eos_token_id
+    if eos is None:
+        raise ValueError("Generation needs a tokenizer with an EOS id")
+    ids = {eos}
+    for key, token in getattr(tokenizer, "added_tokens_decoder", {}).items():
+        if getattr(token, "special", False) and token.content in ("<|im_start|>", "<|im_end|>"):
+            ids.add(int(key))
+    return sorted(ids)
 
 
 def require_chat_ids(tokenizer) -> None:

@@ -12,11 +12,12 @@ import torch
 import torch.nn.functional as F
 
 from kotodama.model.llama import KotodamaModel
+from kotodama.serve.chatml import EOS_TOKEN_ID, IM_END_TOKEN_ID, IM_START_TOKEN_ID, evaluation_stop_ids
 
 logger = logging.getLogger(__name__)
 
 # Default EOS tokens for SmolLM2 tokenizer
-DEFAULT_EOS_TOKENS = [0, 1, 2]
+DEFAULT_EOS_TOKENS = [EOS_TOKEN_ID, IM_START_TOKEN_ID, IM_END_TOKEN_ID]
 
 
 @torch.inference_mode()
@@ -52,8 +53,10 @@ def generate(
     """
     if temperature <= 0:
         raise ValueError(f"Temperature must be > 0, got {temperature}")
-    if input_ids.shape[0] != 1:
-        raise ValueError(f"generate() expects batch size 1, got {input_ids.shape[0]}")
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
+        raise ValueError(f"generate() expects a nonempty prompt of batch size 1, got {tuple(input_ids.shape)}")
+    if max_new_tokens <= 0 or input_ids.shape[1] >= max_seq_len:
+        return input_ids
 
     if eos_tokens is None:
         eos_tokens = DEFAULT_EOS_TOKENS
@@ -83,7 +86,10 @@ def generate(
         if len(generated_ids) >= max_seq_len:
             break
 
-        output = model(next_token, use_cache=True, past_kv=past_kv)
+        if past_kv is None:
+            output = model(torch.tensor([generated_ids], device=device), use_cache=True)
+        else:
+            output = model(next_token, use_cache=True, past_kv=past_kv)
         logits = output["logits"] if isinstance(output, dict) else output
         past_kv = output.get("past_kv") if isinstance(output, dict) else None
 
@@ -136,6 +142,9 @@ def generate_text(
     input_ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
     prompt_len = input_ids.shape[1]
 
+    if eos_tokens is None:
+        eos_tokens = evaluation_stop_ids(tokenizer)
+
     generated = generate(
         model,
         input_ids,
@@ -149,16 +158,9 @@ def generate_text(
     total_len = generated.shape[1]
     n_new = total_len - prompt_len
 
-    # Decode the full output and strip the prompt prefix
-    full_text = tokenizer.decode(generated[0], skip_special_tokens=True)
-    continuation = full_text[len(prompt):]
-
-    # Determine stop reason
-    if eos_tokens is None:
-        eos_tokens = DEFAULT_EOS_TOKENS
-    eos_set = set(eos_tokens)
-    last_token = generated[0, -1].item()
-    stopped_by = "eos" if last_token in eos_set else "max_tokens"
+    # A decoded prompt can normalize spaces or omit a control span. Slice token IDs first.
+    continuation = tokenizer.decode(generated[0, prompt_len:], skip_special_tokens=True)
+    stopped_by = "eos" if n_new and generated[0, -1].item() in eos_tokens else "max_tokens"
 
     return {
         "prompt": prompt,
