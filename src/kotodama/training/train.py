@@ -91,6 +91,7 @@ from kotodama.training.checkpoint import (
     start_trajectory,
 )
 from kotodama.training.inloop import InloopConfig, InloopEvaluator
+from kotodama.training.metric_delivery import MetricDelivery
 from kotodama.training.fsdp import is_dtensor, replicate_group, tensor_stats
 from kotodama.training.muon import HybridScheduler, build_hybrid_optimizer, decay_start_step
 
@@ -119,59 +120,41 @@ _hm_job_id = os.environ.get("KOTODAMA_SCHEDULER_JOB_ID")
 # Several trainings in one scheduler job (gate scripts run arms back to back): a per-run label prefixed to every key
 # gives each run its own series instead of every run's step 0..N drawn over one another.
 _hm_prefix = os.environ.get("KOTODAMA_SCHEDULER_METRIC_PREFIX", "").strip("/")
-# Metrics post from a background thread: a synchronous POST on rank 0 stalled every rank at the next all-reduce for as
-# long as the coordinator took to answer. Bounded queue; when full, new points are dropped (telemetry never stalls
-# training). One worker, so points arrive in order. Flushed (bounded wait) at exit.
+# Only the background sender talks to the scheduler. Concurrent producers share one job queue.
 _HM_QUEUE_MAX = 4096
-_hm_queue: Optional["queue.Queue[Optional[tuple[int, dict[str, float]]]]"] = None
+_hm_queue: MetricDelivery | None = None
+_hm_lock = threading.Lock()
 
 
-def _hm_worker(q: "queue.Queue[Optional[tuple[int, dict[str, float]]]]") -> None:
-    client = None
-    while True:
-        item = q.get()
-        try:
-            if item is None:
+def _hm_enqueue(step: int | None, fields: dict[str, Any]) -> None:
+    global _hm_queue
+    if not _hm_job_id or not fields or os.environ.get("RANK", "0") != "0":
+        return
+    with _hm_lock:
+        if _hm_queue is None or getattr(_hm_queue, "pid", os.getpid()) != os.getpid():
+            import atexit
+            try:
+                sender = MetricDelivery(_hm_job_id, _hm_prefix, _HM_QUEUE_MAX)
+            except (RuntimeError, OSError) as exc:
+                logger.warning("Scheduler thread unavailable, dropping post at %s (%s)", step, type(exc).__name__)
                 return
-            if client is None:
-                import httpx
-                client = httpx.Client(
-                    base_url=os.environ.get("KOTODAMA_SCHEDULER_URL", "http://127.0.0.1:7000"), timeout=5)
-            step, clean = item
-            client.post(f"/api/v1/jobs/{_hm_job_id}/metrics", json={"step": step, "metrics": clean})
-        except Exception:
-            pass  # Never crash the training loop
-        finally:
-            q.task_done()
+            _hm_queue = sender
+            atexit.register(sender.close)
+        _hm_queue.put_nowait((step, fields))
 
 
 def hm_flush(timeout: float = 30.0) -> None:
-    """Wait (at most ``timeout`` s) for queued metrics to be posted."""
-    if _hm_queue is None:
-        return
-    deadline = time.time() + timeout
-    while _hm_queue.unfinished_tasks and time.time() < deadline:
-        time.sleep(0.05)
+    """Wait up to the caller's deadline. Pending entries continue to retry in the background."""
+    if _hm_queue is not None and _hm_queue.pid == os.getpid() and not _hm_queue.flush(timeout):
+        logger.warning("Scheduler telemetry flush timed out with pending posts")
 
 
 def hm_log(step: int, **metrics: float) -> None:
-    """Queue metrics for the Scheduler (posted by a background thread). No-op if not running under Scheduler."""
-    global _hm_queue
+    """Queue a metric update on rank zero. Multiple calls at one step merge by key."""
     if not _hm_job_id:
         return
     clean = {(f"{_hm_prefix}/{k}" if _hm_prefix else k): v for k, v in metrics.items() if v is not None}
-    if not clean:
-        return
-    if _hm_queue is None:
-        import atexit
-
-        _hm_queue = queue.Queue(maxsize=_HM_QUEUE_MAX)
-        threading.Thread(target=_hm_worker, args=(_hm_queue,), daemon=True, name="hm_log").start()
-        atexit.register(hm_flush)
-    try:
-        _hm_queue.put_nowait((step, clean))
-    except queue.Full:
-        pass
+    _hm_enqueue(step, clean)
 
 
 _SECRETISH = re.compile(r"(key|secret|passw|auth|credential|_token$|^token$)", re.I)
@@ -420,14 +403,8 @@ def hm_config(config: dict[str, Any]) -> None:
         return
     clean = {k: v for k, v in config.items()
              if v is not None and isinstance(v, (bool, int, float, str))
-             and not _SECRETISH.search(k)}
-    try:
-        import httpx
-        with httpx.Client(base_url=os.environ.get("KOTODAMA_SCHEDULER_URL", "http://127.0.0.1:7000"),
-                          timeout=5) as c:
-            c.post(f"/api/v1/jobs/{_hm_job_id}/config", json={"config": clean})
-    except Exception:
-        pass  # Never crash the training loop
+             and not _SECRETISH.search(k) and not (isinstance(v, float) and not math.isfinite(v))}
+    _hm_enqueue(None, clean)
 
 
 def _upload_checkpoint_to_hf(

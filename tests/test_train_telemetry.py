@@ -73,14 +73,19 @@ def test_hm_config_drops_secretish_and_nonscalar(monkeypatch):
         def __init__(self, **kw): pass
         def __enter__(self): return self
         def __exit__(self, *a): return False
-        def post(self, url, json): sent.update(json["config"])
+        def close(self): pass
+        def post(self, url, json):
+            sent.update(json["config"])
+            return httpx.Response(200)
 
     import httpx
     monkeypatch.setattr(httpx, "Client", _C)
     monkeypatch.setattr(T, "_hm_job_id", "job")
+    monkeypatch.setattr(T, "_hm_queue", None)
     T.hm_config({"muon_lr": 0.02, "total_tokens": 30, "anchor_tokens": "10B,24B",
                  "wandb_api_key": "x", "hf_token": "x", "token": "x", "auth_header": "x",
                  "seq": [1, 2], "none": None, "flag": True})
+    T.hm_flush(timeout=5)
     assert sent == {"muon_lr": 0.02, "total_tokens": 30, "anchor_tokens": "10B,24B", "flag": True}
 
 

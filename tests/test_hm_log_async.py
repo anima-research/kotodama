@@ -19,9 +19,13 @@ class _FakeClient:
     def __init__(self, base_url: str, timeout: float) -> None:
         self.base_url = base_url
 
-    def post(self, path: str, json: dict) -> None:
+    def close(self) -> None:
+        pass
+
+    def post(self, path: str, json: dict):
         _FakeClient.gate.wait(5)
-        _FakeClient.posts.append((path, json))
+        _FakeClient.posts.extend((path, point) for point in json["points"])
+        return types.SimpleNamespace(status_code=200)
 
 
 def _fresh(monkeypatch, maxsize: int = 4096):
@@ -42,7 +46,7 @@ def test_async_in_order_and_flush(monkeypatch):
     _FakeClient.gate.set()
     train.hm_flush(timeout=5)
     assert [p[1]["step"] for p in _FakeClient.posts] == [0, 1, 2, 3, 4]
-    assert all(p[0] == "/api/v1/jobs/job123/metrics" and "skip" not in p[1]["metrics"] for p in _FakeClient.posts)
+    assert all(p[0] == "/api/v1/jobs/job123/metrics/batch" and "skip" not in p[1]["metrics"] for p in _FakeClient.posts)
 
 
 def test_full_queue_drops_instead_of_blocking(monkeypatch):
