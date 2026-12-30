@@ -1269,9 +1269,9 @@ def train(args: argparse.Namespace) -> None:
         return iter(loader)
 
     stream_record = data_resume.order_record(dataset)
-    data_resume.check_shared(stream_record)
-    data_iter = _make_data_iter()
-
+    fork_step = getattr(args, "fork_data_at_step", None)
+    mix_policy = getattr(args, "resume_mix_policy", "require_same")
+    data_resume.check_shared({"order": stream_record, "fork_step": fork_step, "mix_policy": mix_policy})
     # -- Eval data (optional held-out set) -------------------------------------
     eval_dataset = None
     eval_iter_fn = None
@@ -1341,6 +1341,9 @@ def train(args: argparse.Namespace) -> None:
     start_step = 0
     tokens_consumed = 0
     ckpt_state = ckpt_mgr.load_latest(model, muon_opt, adamw_opt, device)
+    if fork_step is not None and (ckpt_state is None or not ckpt_state.get("rank_rng")):
+        raise ValueError("--fork_data_at_step requires a full checkpoint with per-rank random state")
+    data_forks = data_resume.restore_training_data(dataset, ckpt_state, stream_record, mix_policy, fork_step)
     if _has_existing_ckpts and ckpt_state is None:
         raise RuntimeError("NCA initialization was skipped for full resume but no checkpoint could be loaded")
     if ckpt_state is not None and config.attn_res and config.attn_res_gain == "folded":
@@ -1363,12 +1366,10 @@ def train(args: argparse.Namespace) -> None:
                 )
             cleanup_distributed()
             return
-        # Restore data loader position
-        if "data" in ckpt_state and hasattr(dataset, "load_state_dict"):
-            data_resume.restore_position(dataset, ckpt_state["data"], stream_record, args.resume_mix_policy)
-            data_iter = _make_data_iter()
         # Restore scheduler position
         scheduler.step(start_step)
+
+    data_iter = _make_data_iter()
 
     # -- Formation-ladder cadence: weights-only saves + protected full anchors --
     weight_saves: Optional[TokenThresholds] = None
@@ -1588,7 +1589,7 @@ def train(args: argparse.Namespace) -> None:
         """Dataset state for checkpointing — from the prefetcher when active,
         so prefetched-but-unconsumed batches are not skipped on resume."""
         cursor = prefetcher.consumed_state if prefetcher is not None else dataset.state_dict()
-        return data_resume.training_state(cursor, stream_record)
+        return data_resume.training_state(cursor, stream_record, data_forks)
 
     def _checkpoint_extra() -> dict[str, Any]:
         # All ranks contribute, including those that do not write the model or its shards.
@@ -2990,6 +2991,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--substitute_source", type=str, default=None,
                    help="NAME=PATH reads a named source from another token stream while preserving batch order.")
     p.add_argument("--data_path", type=str, default="")
+    p.add_argument("--fork_data_at_step", type=int, default=None, metavar="S",
+                   help="At full checkpoint step S (zero-based), start the requested file streams at their beginning. "
+                        "Keep training progress, optimizer and RNG. Further restarts continue the new cursor.")
     p.add_argument("--resume_mix_policy", choices=("require_same", "restart"), default="require_same",
                    help="On full resume, require the recorded mix fraction and window. With restart, a changed or "
                         "unrecorded policy starts at the fork with fresh counters and both file cursors retained. "
@@ -3582,6 +3586,12 @@ def parse_args() -> argparse.Namespace:
         args = p.parse_args()
         args._config_file = args.config
 
+    if args.fork_data_at_step is not None:
+        if args.fork_data_at_step < 0:
+            p.error("--fork_data_at_step needs a nonnegative checkpoint step")
+        if (args.resume_weights or args.resume_warm or args.resume_nca or args.resume_mix_policy != "require_same"
+                or args.random_data or args.reset_rng_on_resume):
+            p.error("--fork_data_at_step requires a full file-backed resume with the original random state")
     if args.geo_sharpness_split != "none" and not args.geo_monitor:
         p.error("--geo_sharpness_split requires --geo_monitor")
     if args.geo_sharpness_split != "none" and args.tp_size > 1:

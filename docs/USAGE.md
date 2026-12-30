@@ -198,6 +198,37 @@ Other run-shape flags:
 | `--mix_data_path`, `--mix_fraction`, `--mix_window START:END` | interleave a second token stream at an exact token fraction (token-debt scheduler, resumable), optionally only inside a global-token window |
 | `--data_seed` | data-order seed, independent of the init `--seed` (default: `--seed`) |
 
+### Branches that change the training data
+
+A full checkpoint records the input order and the last batch consumed on each data rank.
+Prefetched batches do not advance this saved position. An ordinary restart resumes that
+order and refuses a different stream, partition or shuffle seed. A checkpoint without
+an input record still loads with a warning.
+
+`--tokenizer` takes the Hugging Face ID or local JSON file used to encode the data.
+The training stream and the model must agree on the vocabulary. A local file can move
+if its digest stays the same. Export bundles the file with the weights.
+`--allow_unpinned_streams` accepts an independently verified legacy stream that lacks
+a file digest. It cannot override a recorded mismatch. The startup check samples large
+files. Full verification uses `python -m kotodama.data.stream inspect`.
+
+Two changes have different effects on the reading position.
+
+| Change | Effect at a full checkpoint |
+|---|---|
+| `--resume_mix_policy restart` | An explicit change to the fraction or window resets the mix counters while keeping both file positions. An unchanged recorded policy keeps the counters. |
+| `--fork_data_at_step S` | Starts the requested streams from the beginning, with fresh mix counters. Requires a full checkpoint with a data record and per-rank random state. |
+
+For a fresh-data or replay comparison, each child starts in a separate directory
+with a copy of the same full anchor. If the anchor is `step_00000953.pt`, both children
+use `--fork_data_at_step 953` and their own `--data_path`. Step 954 is their first update.
+The step and token counts, optimizer state and random state continue from the anchor.
+The learning-rate schedule uses the cumulative step and the child's schedule settings.
+
+A child checkpoint records the parent position and the new input order. Restarting
+the child with the same flag continues from its saved position. Repeating the flag
+cannot silently restart the child or switch inputs a second time.
+
 ### In-loop evals
 
 `train.py --inloop_evals <suites>` scores small suites on the live weights
