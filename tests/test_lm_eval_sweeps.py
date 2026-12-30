@@ -48,7 +48,7 @@ def test_same_stem_needs_distinct_labels(tmp_path, monkeypatch):
         assert data[label] == json.loads((tmp_path / label / "results.json").read_text())
 
 
-@pytest.mark.parametrize("labels", ["both,both", "a,../b", "a,b,c", "a,", "a,.", "a,.."])
+@pytest.mark.parametrize("labels", ["both,both", "a,../b", "a,b,c", "a,", "a,.", "a,..", "comparison.json,single"])
 def test_unsafe_or_ambiguous_directories_refused(tmp_path, monkeypatch, labels):
     with pytest.raises(ValueError, match="labels"):
         _run(tmp_path, monkeypatch, "a.pt,b.pt", "--labels", labels)

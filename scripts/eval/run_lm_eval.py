@@ -133,12 +133,13 @@ def run_eval(args: argparse.Namespace) -> None:
     defer = overwrite and len(checkpoints) > 1
     output_dir.mkdir(parents=True, exist_ok=True)
     outputs = [output_dir / label / "results.json" for label in labels]
+    comparison_file = output_dir / "comparison.json"
     if len(checkpoints) > 1:
-        outputs.append(output_dir / "comparison.json")
+        if comparison_file.name in labels:
+            raise ValueError(f"Pass --labels without {comparison_file.name}, the sweep output.")
+        outputs.append(comparison_file)
     if len({p.resolve() for p in outputs}) != len(outputs):
         raise ValueError("Output labels refer to the same location")
-    if len(checkpoints) > 1 and "comparison.json" in labels:
-        raise ValueError("The label comparison.json is reserved for sweep results")
     if not overwrite:
         for path in outputs:
             if path.exists():
@@ -247,7 +248,6 @@ def run_eval(args: argparse.Namespace) -> None:
                     print(f"    {ckpt_name}: {', '.join(parts)}")
 
         # Save comparison
-        comparison_file = output_dir / "comparison.json"
         publish_results(comparison_file, all_results, overwrite=overwrite)
         logger.info("Comparison saved to %s", comparison_file)
 
