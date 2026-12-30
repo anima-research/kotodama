@@ -198,3 +198,16 @@ def test_launcher_runs_the_module() -> None:
 
 def test_hear_mask_is_float() -> None:
     assert stt.hear_mask("1:0", 2).dtype == torch.float32
+
+
+@pytest.mark.parametrize("place", ["config", "model_record"])
+def test_episode_training_checks_both_input_and_saved_vocabulary(place):
+    from kotodama import presets
+
+    stt.check_episode_tokenizer({}, {})
+    stt.check_episode_tokenizer({"tokenizer": presets.TOKENIZER_NAME}, {"config": {"tokenizer": None}})
+    custom = {"tokenizer": "example/other", "vocab_size": 49152}
+    with pytest.raises(ValueError, match="episode.*tokenizer"):
+        stt.check_episode_tokenizer(custom)
+    with pytest.raises(ValueError, match="episode.*tokenizer"):
+        stt.check_episode_tokenizer({}, {place: custom})

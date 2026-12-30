@@ -176,7 +176,6 @@ def _load(args: argparse.Namespace, key: str, shape: str, preset):
     """(model, tokenizer, lane, checkpoint meta): the checkpoint in float32 under the capture
     lane's arithmetic (deterministic algorithms, TF32 off)."""
     import torch
-    from transformers import AutoTokenizer
 
     from kotodama.eval.model_loader import load_model
     from kotodama.model.capture import assert_lane_pinned
@@ -194,7 +193,7 @@ def _load(args: argparse.Namespace, key: str, shape: str, preset):
     num_layers = int(model.config.num_layers)
     if num_layers != preset.num_layers:
         raise SystemExit(f"{key}'s registry row has {preset.num_layers} layers; the model has {num_layers}")
-    return model, AutoTokenizer.from_pretrained(presets.TOKENIZER_NAME), lane, meta
+    return model, presets.load_tokenizer(presets.tokenizer_for(model.config)), lane, meta
 
 
 def _replay_states(model, ids: list[int], num_layers: int, device: str):

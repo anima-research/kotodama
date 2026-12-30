@@ -141,3 +141,24 @@ def test_calibrate_dry_run_against_installed_anamnesis(tmp_path, capsys) -> None
 
     cal.main(["--checkpoint", "c.pt", "--out_dir", str(tmp_path), "--dry_run"])
     assert "kotodama-tsumugi-1b" in capsys.readouterr().out
+
+
+def test_calibration_selects_the_loaded_tokenizer(monkeypatch):
+    from types import SimpleNamespace
+
+    from kotodama.eval import anamnesis_calibrate as cal, model_loader
+    from kotodama.model import capture
+
+    config = SimpleNamespace(num_layers=28, tokenizer="example/alternative")
+    model = SimpleNamespace(config=config)
+    model.float = model.eval = lambda: model
+    monkeypatch.setattr(model_loader, "load_model", lambda *a, **kw: model)
+    monkeypatch.setattr(capture, "assert_lane_pinned", lambda: "lane")
+    monkeypatch.setattr(presets, "load_tokenizer", lambda name: name)
+    monkeypatch.setattr(torch, "use_deterministic_algorithms", lambda *a: None)
+    tf32 = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    try:
+        _, tok, _, _ = cal._load(SimpleNamespace(checkpoint="test", device="cpu"), "3b", "3b", config)
+        assert tok == config.tokenizer
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32

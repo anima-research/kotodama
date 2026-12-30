@@ -60,7 +60,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 import kotodama
-from kotodama import ckpt as kckpt
+from kotodama import ckpt as kckpt, presets
 from kotodama.data.dataset import TokenizedDataset, collate_packed
 from kotodama.eval.strands_probes import (HFX_SOURCE_KEYS, hfx_loop_source_sums, hfx_loop_sums, hfx_loop_sums_by_q,
                                           hfx_scene_info, hfx_source_reads, score_rows)
@@ -386,6 +386,16 @@ def replace_partners(eps: list[Episode], replace_p: float, k: int, rng: np.rando
     return out_, n
 
 
+def check_episode_tokenizer(config: dict[str, Any], state: dict[str, Any] | None = None) -> None:
+    """Strand episodes and their plain-stream partners use the preset language vocabulary."""
+    sources = [config]
+    if state is not None:
+        sources.extend([state.get("config") or {}, kckpt.checked_model_record(state)])
+    for source in sources:
+        if source.get("tokenizer") not in (None, presets.TOKENIZER_NAME) or source.get("tokenizer_sha256") is not None:
+            raise ValueError(f"Strand episode inputs require the {presets.TOKENIZER_NAME} tokenizer")
+
+
 def trunk_args(config: Path) -> argparse.Namespace:
     """``train.py``'s flags as the trunk config sets them (the model shape and the optimizer settings)."""
     saved = sys.argv
@@ -431,6 +441,7 @@ def main() -> None:
     # ── model ──
     targs = trunk_args(config_path)
     cfg = ktrain.build_model_config(targs)
+    check_episode_tokenizer(vars(cfg))
     cfg = apply_config_overrides(cfg, strand_config_overrides(a))
     if a.feedback and a.band_feedback:
         raise ValueError("--feedback and --band_feedback are two forms of one arm; pick one")
@@ -468,6 +479,7 @@ def main() -> None:
     if grow:
         from kotodama.model import strands as kst
         st0 = kckpt.load(a.init)
+        check_episode_tokenizer(vars(cfg), st0)
         partners = [[int(x)] for x in a.grow_partners.split(",")]
         gcfg, grown_state = kst.grow_strands(st0["config"], st0["model"], partners, n_new=1)
         if gcfg["strand_k"] != a.k or list(gcfg["strand_link_layers"]) != list(cfg.strand_link_layers):
@@ -496,6 +508,7 @@ def main() -> None:
             model.strand_merge.present = list(range(a.k - 1))
     elif not scratch:
         state = kckpt.load(a.init)
+        check_episode_tokenizer(vars(cfg), state)
         if a.fresh_deltas:
             dropped = [k_ for k_ in state["model"] if ".strand_delta." in k_]
             for k_ in dropped:
@@ -740,6 +753,7 @@ def main() -> None:
     resume_step, resume_tok = 0, (0.0, 0.0)
     if a.resume:
         rs = torch.load(a.resume, map_location="cpu", weights_only=False)
+        check_episode_tokenizer(vars(cfg), rs)
         model.load_state_dict(rs["model"], strict=True)
         for nm_, opt_ in (("muon_optimizer", muon_opt), ("adamw_optimizer", adamw_opt),
                           ("strand_optimizer", strand_opt), ("delta_optimizer", delta_opt)):
@@ -793,9 +807,7 @@ def main() -> None:
     hfx_cache: dict[str, int] = {}
     hfx_scenes: dict = {}
     if a.inloop_hfx and not a.linear:
-        from transformers import AutoTokenizer
-        from kotodama import presets
-        hfx_tok = AutoTokenizer.from_pretrained(presets.TOKENIZER_NAME)
+        hfx_tok = presets.load_tokenizer(presets.tokenizer_for(cfg))
         all_rows = [json.loads(x) for x in Path(a.inloop_hfx).read_text().splitlines() if x.strip()]
         if not all_rows:
             raise ValueError(f"--inloop_hfx {a.inloop_hfx}: no rows")
