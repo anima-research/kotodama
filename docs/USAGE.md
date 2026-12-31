@@ -294,6 +294,15 @@ pooled. The command checks the model settings, tokenizer and routing.
 Snapshots without a training history cannot establish continuity. They remain
 usable for ordinary evaluation.
 
+`scripts/eval/score_rolling_means.py --run_dir <checkpoint_dir> --every 10B --k 5 --name <run> --prompts_dir <dir> --out <dir>`
+scores the binding suite on such means along a run. At each milestone (every
+`--every` tokens) it averages the `--k` latest snapshots at or before it, scores
+the mean with `kotodama.eval.binding run`, and deletes the mean. A milestone whose
+window crosses a phase or a training-history break is skipped with its reason.
+Scored milestones are recorded in `<out>/rolling-means.json`, so the script can
+run again as new snapshots land, as a one-GPU job beside the training run.
+`--dry_run` prints the plan.
+
 ### Training length and shuffled chunks
 
 A training row has to fit inside a contiguous chunk. An 8,192-token chunk can
