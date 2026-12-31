@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 import warnings
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -257,6 +257,37 @@ class GcTimer:
         out = {f"gc/gen{g}_{k}": float(v[g]) for g in range(3) for k, v in (("count", self.count), ("ms", self.ms))}
         self.count, self.ms = [0, 0, 0], [0.0, 0.0, 0.0]
         return out
+
+
+class SideTimer:
+    """Wall time spent on work between training steps (evals, probes, saves) inside one log window.
+
+    Each ``with timer():`` block is bracketed by device synchronization when ``sync`` is set, so queued training
+    kernels count as training and the block's own kernels count as side work. :meth:`rates` divides by the training
+    time alone for ``tokens_per_sec`` and by the whole window for ``tokens_per_sec_wall``, then resets."""
+
+    def __init__(self, sync: Optional[Callable[[], None]] = None) -> None:
+        self._sync = sync
+        self.seconds = 0.0
+
+    @contextmanager
+    def __call__(self) -> Iterator[None]:
+        if self._sync is not None:
+            self._sync()
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            if self._sync is not None:
+                self._sync()
+            self.seconds += time.perf_counter() - t0
+
+    def rates(self, tokens: int, steps: int, elapsed: float) -> dict[str, float]:
+        side = min(self.seconds, elapsed)
+        self.seconds = 0.0
+        train = max(elapsed - side, 1e-6)
+        return {"tokens_per_sec": tokens / train, "tokens_per_sec_wall": tokens / max(elapsed, 1e-6),
+                "iters_per_sec": steps / train, "step_time_s": train / max(steps, 1), "side_s": side}
 
 
 def unwrap_ddp(model: torch.nn.Module) -> torch.nn.Module:
@@ -1716,6 +1747,8 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
 
     _gc_timer = GcTimer()
     gc.callbacks.append(_gc_timer)
+    # Evals, probes and saves are timed apart so perf/tokens_per_sec reads training alone.
+    _side = SideTimer(sync=torch.cuda.synchronize if device.type == "cuda" else None)
     _manual_gc = int(getattr(args, "manual_gc_interval", 0) or 0)
     _post_step_modules = post_step_modules(raw_model)
     if _manual_gc > 0:
@@ -1890,7 +1923,8 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
                         (_sdir / f"step_{step:08d}.json").write_text(json.dumps(
                             {**_micro_rec, "median": spike_det.last_median, "factor": spike_det.factor,
                              "tokens_consumed": tokens_consumed}))
-                    save_weights_only(_sdir, step, model, tokens_consumed, rank=rank)
+                    with _side():
+                        save_weights_only(_sdir, step, model, tokens_consumed, rank=rank)
 
         # Per-layer gradient analysis (before optimizer step clears grads)
         # Readers of sharded parameters are collective: under FSDP2 every rank computes, rank 0 logs.
@@ -1911,13 +1945,14 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
 
         # EoS sharpness (needs live gradients, must be before zero_grad)
         if monitor is not None and monitor.should_monitor(step):
-            if geo_replica is not None:
-                geo_replica.refresh(with_grads=True)
-            try:
-                eos_metrics = monitor.compute_sharpness(step)
-            finally:
+            with _side():
                 if geo_replica is not None:
-                    geo_replica.drop_grads()
+                    geo_replica.refresh(with_grads=True)
+                try:
+                    eos_metrics = monitor.compute_sharpness(step)
+                finally:
+                    if geo_replica is not None:
+                        geo_replica.drop_grads()
             if eos_metrics and is_main:
                 if wb is not None:
                     wb.log_geo(step, eos_metrics)
@@ -1992,8 +2027,11 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
             # Accumulation can change inside a log window, and the first window after a resume can be short.
             interval_tokens = tokens_consumed - interval_start_tokens
             window_metrics = {"train/log_window_steps": log_steps, "train/log_window_tokens": interval_tokens}
-            tokens_per_sec = interval_tokens / max(elapsed, 1e-6)
-            iters_per_sec = log_steps / max(elapsed, 1e-6)
+            _rates = _side.rates(interval_tokens, log_steps, elapsed)
+            tokens_per_sec, iters_per_sec = _rates["tokens_per_sec"], _rates["iters_per_sec"]
+            step_time_s = _rates["step_time_s"]
+            window_metrics.update({"perf/tokens_per_sec_wall": _rates["tokens_per_sec_wall"],
+                                   "perf/side_s": _rates["side_s"]})
             lrs = scheduler.get_last_lr()
             gpu_mem = torch.cuda.max_memory_allocated(device) / 1e9
             gpu_reserved = torch.cuda.memory_reserved(device) / 1e9  # what the caching allocator holds right now
@@ -2004,7 +2042,7 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
 
             logger.info(
                 "step=%d/%d | loss=%.4f | loss_rank0=%.4f | z_loss=%.6f | grad_norm=%.3f | "
-                "muon_lr=%.6f | adamw_lr=%.6f | tok/s=%.0f | it/s=%.2f | "
+                "muon_lr=%.6f | adamw_lr=%.6f | tok/s=%.0f (wall %.0f) | it/s=%.2f | "
                 "mfu=%.1f%% | data_wait=%.3fs | tokens=%.3fB | gpu_mem=%.1fGB | reserved=%.1fGB | gc2=%d/%.0fms",
                 step,
                 total_steps,
@@ -2015,6 +2053,7 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
                 lrs["muon_lr"],
                 lrs["adamw_lr"],
                 tokens_per_sec,
+                _rates["tokens_per_sec_wall"],
                 iters_per_sec,
                 mfu * 100.0,
                 data_wait_per_step,
@@ -2026,8 +2065,8 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
             )
             if _time_opt:
                 logger.info("  opt_step=%.4fs (%.2f%% of the mean step %.3fs)", _opt_step_s,
-                            100.0 * _opt_step_s / max(elapsed / max(log_steps, 1), 1e-9),
-                            elapsed / max(log_steps, 1))
+                            100.0 * _opt_step_s / max(step_time_s, 1e-9),
+                            step_time_s)
 
             if wb is not None:
                 wb.log_step(
@@ -2041,7 +2080,7 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
                     iters_per_sec=iters_per_sec,
                     tokens_consumed=tokens_consumed,
                     gpu_mem_gb=gpu_mem,
-                    step_time_s=elapsed / max(log_steps, 1),
+                    step_time_s=step_time_s,
                 )
                 wb.log_custom(step, {
                     **window_metrics,
@@ -2069,7 +2108,7 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
                        "tokens_seen": float(tokens_consumed),
                        "perf/tokens_per_sec": tokens_per_sec,
                        "perf/iters_per_sec": iters_per_sec,
-                       "perf/step_time_s": elapsed / max(log_steps, 1),
+                       "perf/step_time_s": step_time_s,
                        "perf/data_wait_s_per_step": data_wait_per_step,
                        "perf/gpu_mem_gb": gpu_mem,
                        "perf/gpu_reserved_gb": gpu_reserved,
@@ -2096,9 +2135,10 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
 
         # -- Geometric monitoring (rank 0; every rank when sharded) ------------
         if monitor is not None and monitor.should_monitor(step):
-            if geo_replica is not None:
-                geo_replica.refresh()
-            geo_metrics = monitor.compute_all(step)
+            with _side():
+                if geo_replica is not None:
+                    geo_replica.refresh()
+                geo_metrics = monitor.compute_all(step)
             if geo_metrics and is_main:
                 if wb is not None:
                     wb.log_geo(step, geo_metrics)
@@ -2153,27 +2193,30 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
                                  "across DDP ranks (replicas must be bitwise identical)",
                                  step, _spread)
             data_state = _current_data_state()
-            ckpt_mgr.save(
-                step=step,
-                model=model,
-                muon_opt=muon_opt,
-                adamw_opt=adamw_opt,
-                scheduler=scheduler,
-                tokens_consumed=tokens_consumed,
-                data_state=data_state,
-                extra=_checkpoint_extra(),
-            )
+            with _side():
+                ckpt_mgr.save(
+                    step=step,
+                    model=model,
+                    muon_opt=muon_opt,
+                    adamw_opt=adamw_opt,
+                    scheduler=scheduler,
+                    tokens_consumed=tokens_consumed,
+                    data_state=data_state,
+                    extra=_checkpoint_extra(),
+                )
             last_periodic_step = step
 
         if weight_saves is not None and weight_saves.due(tokens_consumed):
-            save_weights_only(Path(args.checkpoint_dir) / "weights", step, model,
-                              tokens_consumed, rank=rank, lineage=lineage, phase=scheduler.phase(step))
+            with _side():
+                save_weights_only(Path(args.checkpoint_dir) / "weights", step, model,
+                                  tokens_consumed, rank=rank, lineage=lineage, phase=scheduler.phase(step))
         if anchor_saves is not None and anchor_mgr is not None and anchor_saves.due(tokens_consumed):
-            anchor_mgr.save(
-                step=step, model=model, muon_opt=muon_opt, adamw_opt=adamw_opt,
-                scheduler=scheduler, tokens_consumed=tokens_consumed,
-                data_state=_current_data_state(), extra=_checkpoint_extra(),
-            )
+            with _side():
+                anchor_mgr.save(
+                    step=step, model=model, muon_opt=muon_opt, adamw_opt=adamw_opt,
+                    scheduler=scheduler, tokens_consumed=tokens_consumed,
+                    data_state=_current_data_state(), extra=_checkpoint_extra(),
+                )
 
         # -- Stop request, agreed by every rank ----------------------------------
         # A SIGTERM reaches each rank (and each node) at its own moment. Every stop decision below reads this one
@@ -2183,14 +2226,14 @@ def _train_on_device(args: argparse.Namespace, rank: int, world_size: int, local
 
         # -- In-loop evals (weights == checkpoint step_<step>) -------------------
         if inloop is not None and inloop.due(step):
-            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            with _side(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                 _il = inloop.run(step, model, tokens_consumed, stop_requested=stopping)
             if _il and wb is not None:
                 wb.log_custom(step, _il)
 
         # -- Eval on held-out data ---------------------------------------------
         if eval_every > 0 and step > 0 and step % eval_every == 0:
-            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            with _side(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                 run_eval(step)
 
         # Commit wandb step (after all log calls including eval)
