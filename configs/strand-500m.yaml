@@ -24,7 +24,7 @@ decay_start_pct: 1.0
 mix_fraction: 0.0067
 seed: 17
 data_seed: 42
-inloop_evals: riders,induction
+inloop_evals: induction
 
 save_schedule: "250M:1B,500M:end"
 anchor_tokens: ""
