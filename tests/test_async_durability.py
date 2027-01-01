@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import AsyncCheckpointManager, CheckpointManager
 from kotodama.training.muon import HybridScheduler
@@ -168,14 +167,11 @@ def test_rotation_counts_existing_compressed_steps_and_keeps_anchors(tmp_path):
 
 def _disk_failure_worker(rank: int, root: Path) -> None:
     dist.init_process_group("gloo", init_method=f"file://{root / 'rdv'}", rank=rank, world_size=2)
-    try:
-        mgr = _manager(root, rank=rank)
-        with patch("shutil.copy2", side_effect=OSError(errno.ENOSPC, "disk full")):
-            mgr.save(1, *_parts())
-            with pytest.raises(RuntimeError, match="disk full"):
-                mgr.shutdown()
-    finally:
-        dist.destroy_process_group()
+    mgr = _manager(root, rank=rank)
+    with patch("shutil.copy2", side_effect=OSError(errno.ENOSPC, "disk full")):
+        mgr.save(1, *_parts())
+        with pytest.raises(RuntimeError, match="disk full"):
+            mgr.shutdown()
 
 
 def test_both_ranks_learn_of_background_failure(tmp_path):

@@ -25,3 +25,15 @@ def pytest_configure(config):
 def gloo_init_method(tmp_path: Path) -> str:
     """Give each test a fresh local rendezvous. Selecting a free TCP port before spawning leaves it unreserved."""
     return (tmp_path / "gloo-store").as_uri()
+
+
+@pytest.fixture(autouse=True)
+def _rank_budget(request):
+    if not hasattr(request.module, "spawn_ranks"):
+        yield
+        return
+
+    from rank_spawn import rank_deadline
+
+    with rank_deadline(request.node.nodeid):
+        yield

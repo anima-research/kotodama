@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.serve.logprobs import score_logprob_items
 from kotodama.training.inloop import (SETBIND_CONDITION, InloopConfig, InloopEvaluator, parse_suites,
@@ -232,22 +231,19 @@ def test_setbind_in_the_schedule(tok, tmp_path, items_file):
 
 def _worker(rank: int, world: int, gloo_init_method: str, out_dir: str, items: str) -> None:
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=world)
-    try:
-        from transformers import AutoTokenizer
+    from transformers import AutoTokenizer
 
-        from kotodama.presets import TOKENIZER_NAME
-        ev = InloopEvaluator(InloopConfig(suites=["setbind"], setbind_items=items, max_batch=16,
-                                          max_batch_tokens=4096),
-                             out_dir=out_dir, rank=rank, world_size=world, device=torch.device("cpu"),
-                             max_seq_len=1024, vocab_size=VOCAB,
-                             tokenizer=AutoTokenizer.from_pretrained(TOKENIZER_NAME))
-        m = ev.run(0, _tiny(5))
-        if rank == 0:
-            Path(out_dir, "metrics.json").write_text(json.dumps(m))
-        else:
-            assert m is None
-    finally:
-        dist.destroy_process_group()
+    from kotodama.presets import TOKENIZER_NAME
+    ev = InloopEvaluator(InloopConfig(suites=["setbind"], setbind_items=items, max_batch=16,
+                                      max_batch_tokens=4096),
+                         out_dir=out_dir, rank=rank, world_size=world, device=torch.device("cpu"),
+                         max_seq_len=1024, vocab_size=VOCAB,
+                         tokenizer=AutoTokenizer.from_pretrained(TOKENIZER_NAME))
+    m = ev.run(0, _tiny(5))
+    if rank == 0:
+        Path(out_dir, "metrics.json").write_text(json.dumps(m))
+    else:
+        assert m is None
 
 
 @needs_bench

@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.data.dataset import MixedTokenDataset, TokenizedDataset
 from kotodama.training.train import check_rank_batches_distinct, data_parallel_rank
@@ -43,42 +42,39 @@ def _streams(directory: Path, rank: int) -> MixedTokenDataset:
 def _continue(rank: int, directory: Path, init_method: str) -> None:
     dist.init_process_group("gloo", init_method=init_method, world_size=2, rank=rank,
                             timeout=timedelta(seconds=60))
-    try:
-        local = data_parallel_rank(dist.get_rank(), None)
-        live = _streams(directory, local)
-        stream = iter(live)
-        prefix = torch.stack(list(islice(stream, 11)))
-        assert int((prefix[:, 0] >= 1000).sum()) == 3
+    local = data_parallel_rank(dist.get_rank(), None)
+    live = _streams(directory, local)
+    stream = iter(live)
+    prefix = torch.stack(list(islice(stream, 11)))
+    assert int((prefix[:, 0] >= 1000).sum()) == 3
 
-        # Only rank zero's state reaches the shared checkpoint. Its position is exactly at the primary epoch edge.
-        state = live.state_dict()
-        assert state["primary"] == {"epoch": 0, "position": 8}
-        assert state["secondary"] == {"epoch": 0, "position": 3}
-        shared = [state if rank == 0 else None]
-        dist.broadcast_object_list(shared, src=0)
-        assert shared[0] == state
+    # Only rank zero's state reaches the shared checkpoint. Its position is exactly at the primary epoch edge.
+    state = live.state_dict()
+    assert state["primary"] == {"epoch": 0, "position": 8}
+    assert state["secondary"] == {"epoch": 0, "position": 3}
+    shared = [state if rank == 0 else None]
+    dist.broadcast_object_list(shared, src=0)
+    assert shared[0] == state
 
-        expected = torch.stack(list(islice(stream, 24)))
-        continued = _streams(directory, local)
-        continued.load_state_dict(shared[0])
-        got = torch.stack(list(islice(iter(continued), 24)))
-        assert torch.equal(got, expected)
-        assert continued.state_dict() == live.state_dict()
-        assert int((got[:, 0] >= 1000).sum()) == 6
+    expected = torch.stack(list(islice(stream, 24)))
+    continued = _streams(directory, local)
+    continued.load_state_dict(shared[0])
+    got = torch.stack(list(islice(iter(continued), 24)))
+    assert torch.equal(got, expected)
+    assert continued.state_dict() == live.state_dict()
+    assert int((got[:, 0] >= 1000).sum()) == 6
 
-        device = torch.device("cpu")
-        for step, batch in enumerate(got.split(4)):
-            seen = check_rank_batches_distinct(batch, None, device, step=step, micro=0)
-            assert len(set(seen)) == 2
+    device = torch.device("cpu")
+    for step, batch in enumerate(got.split(4)):
+        seen = check_rank_batches_distinct(batch, None, device, step=step, micro=0)
+        assert len(set(seen)) == 2
 
-        # Both workers restoring the right cursor into the same rank's partition must fail on both workers.
-        wrong = _streams(directory, 0)
-        wrong.load_state_dict(shared[0])
-        duplicate = torch.stack(list(islice(iter(wrong), 4)))
-        with pytest.raises(RuntimeError, match=r"\[\[0, 1\]\]"):
-            check_rank_batches_distinct(duplicate, None, device, step=0, micro=0)
-    finally:
-        dist.destroy_process_group()
+    # Both workers restoring the right cursor into the same rank's partition must fail on both workers.
+    wrong = _streams(directory, 0)
+    wrong.load_state_dict(shared[0])
+    duplicate = torch.stack(list(islice(iter(wrong), 4)))
+    with pytest.raises(RuntimeError, match=r"\[\[0, 1\]\]"):
+        check_rank_batches_distinct(duplicate, None, device, step=0, micro=0)
 
 
 def test_two_ranks_share_a_mixed_cursor_but_never_a_partition(tmp_path, gloo_init_method):

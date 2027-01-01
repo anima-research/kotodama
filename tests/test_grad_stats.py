@@ -10,9 +10,9 @@ from contextlib import nullcontext
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.training.grad_stats import MicroGradStats, SpikeDetector, grad_sq_norm, jumps, summarize
+from rank_spawn import spawn_ranks
 
 
 def test_jumps_and_sq_norm() -> None:
@@ -83,14 +83,7 @@ def test_single_process_records_accumulated_norms() -> None:
     assert set(s) == {"gradstats/micro_jump_max_over_median", "gradstats/rank_norm_max_over_median"}
 
 
-def _worker(rank: int, gloo_init_method: str, out: "mp.Queue") -> None:
-    try:
-        _worker_body(rank, gloo_init_method, out)
-    except Exception as e:  # surface the failure instead of a queue timeout
-        out.put((rank, f"{type(e).__name__}: {e}", None, None))
-
-
-def _worker_body(rank: int, gloo_init_method: str, out: "mp.Queue") -> None:
+def _worker(rank: int, gloo_init_method: str) -> None:
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=2)
     from torch.nn.parallel import DistributedDataParallel as DDP
 
@@ -120,24 +113,13 @@ def _worker_body(rank: int, gloo_init_method: str, out: "mp.Queue") -> None:
         dist.all_reduce(g)
         g /= 2
     same_avg = all(torch.allclose(a, b, atol=1e-6) for a, b in zip(avg, ref_g))
-    out.put((rank, rec, local_sq, same_avg))
-    dist.destroy_process_group()
+    recs = [None, None]
+    dist.all_gather_object(recs, rec)
+    assert recs[0] == recs[1]  # all-gathered record is identical on both ranks
+    assert same_avg, "comm hook changed DDP's averaged gradient"
+    assert rec["sq"][rank][-1] == pytest.approx(local_sq, rel=1e-5)
+    assert rec["sq"][rank][-1] != pytest.approx(rec["sq"][1 - rank][-1], rel=1e-3)  # really local
 
 
 def test_ddp_comm_hook_reads_local_norm_before_allreduce(gloo_init_method) -> None:
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    procs = [ctx.Process(target=_worker, args=(r, gloo_init_method, q)) for r in range(2)]
-    for p in procs:
-        p.start()
-    res = sorted(q.get(timeout=120) for _ in procs)
-    for p in procs:
-        p.join(timeout=60)
-    errors = [r[1] for r in res if isinstance(r[1], str)]
-    assert not errors, errors
-    recs = [r[1] for r in res]
-    assert recs[0] == recs[1]  # all-gathered record is identical on both ranks
-    for rank, _rec, local_sq, same_avg in res:
-        assert same_avg, "comm hook changed DDP's averaged gradient"
-        assert recs[0]["sq"][rank][-1] == pytest.approx(local_sq, rel=1e-5)
-        assert recs[0]["sq"][rank][-1] != pytest.approx(recs[0]["sq"][1 - rank][-1], rel=1e-3)  # really local
+    spawn_ranks(_worker, args=(gloo_init_method,), nprocs=2)

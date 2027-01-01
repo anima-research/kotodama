@@ -6,7 +6,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.training import train
@@ -33,11 +32,8 @@ def _batches(rank: int) -> list[torch.Tensor]:
 
 def _worker(rank: int, gloo_init_method: str, out_dir: str) -> None:
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=WORLD)
-    try:
-        res = train.held_out_loss(_model(), iter(_batches(rank)), N_BATCHES, torch.device("cpu"))
-        torch.save(res, Path(out_dir) / f"eval{rank}.pt")
-    finally:
-        dist.destroy_process_group()
+    res = train.held_out_loss(_model(), iter(_batches(rank)), N_BATCHES, torch.device("cpu"))
+    torch.save(res, Path(out_dir) / f"eval{rank}.pt")
 
 
 def test_every_rank_reports_the_global_eval_loss(tmp_path, gloo_init_method):

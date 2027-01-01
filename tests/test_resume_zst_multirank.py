@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import AsyncCheckpointManager, CheckpointManager
 from rank_spawn import spawn_ranks  # noqa: E402
@@ -40,23 +39,20 @@ def _write_compressed_ckpt(d: Path) -> torch.nn.Module:
 
 def _worker(rank: int, ckpt_dir: str, shm_dir: str, gloo_init_method: str, out_dir: str, manager: str) -> None:
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=WORLD)
-    try:
-        import kotodama.training.checkpoint as ck
-        real_run, calls = ck.subprocess.run, []
-        ck.subprocess.run = lambda cmd, *a, **k: (calls.append("decomp" if "-d" in cmd else cmd[0]), real_run(cmd, *a, **k))[1]
-        m = _model()
-        muon = torch.optim.SGD(m.parameters(), lr=0.1)
-        adamw = torch.optim.AdamW(m.parameters(), lr=0.1)
-        mgr = (AsyncCheckpointManager(ckpt_dir, rank=rank, keep_last_n=1, shm_dir=shm_dir) if manager == "async"
-               else CheckpointManager(ckpt_dir, rank=rank, keep_last_n=1))
-        state = mgr.load_latest(m, muon, adamw, torch.device("cpu"))
-        assert state is not None and state["step"] == 599
-        torch.save(m.state_dict(), Path(out_dir) / f"rank{rank}.pt")
-        (Path(out_dir) / f"zstd_calls{rank}").write_text(str(calls.count("decomp")))
-        if hasattr(mgr, "shutdown"):
-            mgr.shutdown()
-    finally:
-        dist.destroy_process_group()
+    import kotodama.training.checkpoint as ck
+    real_run, calls = ck.subprocess.run, []
+    ck.subprocess.run = lambda cmd, *a, **k: (calls.append("decomp" if "-d" in cmd else cmd[0]), real_run(cmd, *a, **k))[1]
+    m = _model()
+    muon = torch.optim.SGD(m.parameters(), lr=0.1)
+    adamw = torch.optim.AdamW(m.parameters(), lr=0.1)
+    mgr = (AsyncCheckpointManager(ckpt_dir, rank=rank, keep_last_n=1, shm_dir=shm_dir) if manager == "async"
+           else CheckpointManager(ckpt_dir, rank=rank, keep_last_n=1))
+    state = mgr.load_latest(m, muon, adamw, torch.device("cpu"))
+    assert state is not None and state["step"] == 599
+    torch.save(m.state_dict(), Path(out_dir) / f"rank{rank}.pt")
+    (Path(out_dir) / f"zstd_calls{rank}").write_text(str(calls.count("decomp")))
+    if hasattr(mgr, "shutdown"):
+        mgr.shutdown()
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")
@@ -95,15 +91,12 @@ def _slow_rank_worker(rank: int, path: str, gloo_init_method: str, out_dir: str)
     import time
 
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=WORLD)
-    try:
-        import kotodama.training.checkpoint as ck
-        if rank == 1:
-            real_load = ck.torch.load
-            ck.torch.load = lambda *a, **k: (time.sleep(0.5), real_load(*a, **k))[1]
-        state = ck.load_checkpoint_file(Path(path), torch.device("cpu"), rank)
-        torch.save(state["model"], Path(out_dir) / f"slow{rank}.pt")
-    finally:
-        dist.destroy_process_group()
+    import kotodama.training.checkpoint as ck
+    if rank == 1:
+        real_load = ck.torch.load
+        ck.torch.load = lambda *a, **k: (time.sleep(0.5), real_load(*a, **k))[1]
+    state = ck.load_checkpoint_file(Path(path), torch.device("cpu"), rank)
+    torch.save(state["model"], Path(out_dir) / f"slow{rank}.pt")
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd binary not installed")

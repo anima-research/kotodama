@@ -9,7 +9,6 @@ import math
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import CheckpointManager, require_finite_params, save_weights_only
 from kotodama.training.muon import HybridScheduler, build_hybrid_optimizer
@@ -55,7 +54,6 @@ def _loss_worker(rank: int, world: int, init_file: str) -> None:
     loss = math.nan if rank == 1 else 2.5  # only rank 1 sees it; every rank must stop
     with pytest.raises(RuntimeError, match="non-finite loss at step 4"):
         check_finite_loss(loss, step=4, device=torch.device("cpu"), checkpoint_dir="ckpt")
-    dist.destroy_process_group()
 
 
 def test_non_finite_loss_on_one_rank_stops_every_rank(tmp_path):
@@ -69,7 +67,6 @@ def _stop_worker(rank: int, world: int, init_file: str) -> None:
     assert any_rank_stopping(False, torch.device("cpu")) is False  # nobody signalled: every rank trains on
     # Only the last rank has seen the signal so far; every rank must agree to stop at this step.
     assert any_rank_stopping(rank == world - 1, torch.device("cpu")) is True
-    dist.destroy_process_group()
 
 
 def test_stop_request_on_one_rank_stops_every_rank(tmp_path):
@@ -99,7 +96,6 @@ def _mean_worker(rank: int, world: int, init_file: str) -> None:
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
     loss, z = step_losses(float(rank + 1), 0.1 * (rank + 1), step=3, device=torch.device("cpu"), checkpoint_dir="c")
     assert loss == pytest.approx(2.0) and z == pytest.approx(0.2)  # ranks hold 1, 2, 3: the batch mean is 2
-    dist.destroy_process_group()
 
 
 def test_step_loss_is_the_mean_over_every_rank(tmp_path):

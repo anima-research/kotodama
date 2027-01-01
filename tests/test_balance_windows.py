@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.data.dataset import PackedSample, collate_packed, compute_doc_boundaries
 from kotodama.training.balance import (assign_equal_count_lpt, plan_step, rebalance_step, step_wait_ratio,
@@ -104,7 +103,6 @@ def _rebalance_worker(rank: int, world: int, init_file: str, out_dir: str) -> No
         assert x["max_seqlen"] == want["max_seqlen"]
         rows.append(r)
     torch.save(torch.cat(rows), f"{out_dir}/rank{rank}.pt")
-    dist.destroy_process_group()
 
 
 def test_rebalanced_step_holds_exactly_the_pooled_windows(tmp_path):

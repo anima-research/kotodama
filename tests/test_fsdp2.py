@@ -24,7 +24,6 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
 from kotodama.training.fsdp import apply_fsdp2, full_model_state_dict, params_to_fp32, shard_rows
@@ -142,7 +141,6 @@ def _ns_worker(rank: int, world: int, init_file: str) -> None:
         rows = shard_rows(n, world)
         start = sum(rows[:rank])
         assert torch.equal(got[i], want[i][start:start + rows[rank]]), (world, rank, NS_SHAPES[i])
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("world", [2, 3, 4])
@@ -234,7 +232,6 @@ def _parity_worker(rank: int, world: int, init_file: str, query_norm: bool = Fal
     full = full_model_state_dict(model)
     if rank == 0:
         assert set(full) == set(ref.state_dict())
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("query_norm", [False, True], ids=["plain-queries", "unit-norm-queries"])
@@ -262,7 +259,6 @@ def _defer_worker(rank: int, world: int, init_file: str) -> None:
     for (name, p), q in zip(every.named_parameters(), deferred.parameters()):
         if p.grad is not None:
             assert _rel(_full(q.grad), _full(p.grad)) < 1e-5, name
-    dist.destroy_process_group()
 
 
 def test_deferred_grad_sync_matches_per_micro_sync(tmp_path):
@@ -294,7 +290,6 @@ def _grouped_worker(rank: int, world: int, init_file: str) -> None:
     for name, p in model.named_parameters():
         if ref_params[name].grad is not None:
             assert _rel(_full(p.grad), ref_params[name].grad) < 1e-5, name
-    dist.destroy_process_group()
 
 
 def test_layer_groups_match_unsharded(tmp_path):
@@ -319,7 +314,6 @@ def _compile_worker(rank: int, world: int, init_file: str) -> None:
     for (name, p), q in zip(plain.named_parameters(), compiled.parameters()):
         if p.grad is not None:
             assert torch.equal(_full(p.grad), _full(q.grad)), name
-    dist.destroy_process_group()
 
 
 def test_compiled_units_match_eager_units(tmp_path):
@@ -360,7 +354,6 @@ def _sublayer_compile_worker(rank: int, world: int, init_file: str, layers_per_g
                 assert torch.equal(_full(p.grad), _full(q.grad)), (step, name)
         for m in (plain, compiled):
             m.zero_grad(set_to_none=True)
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("layers_per_group,ac", [(0, False), (2, False), (2, True)],
@@ -401,7 +394,6 @@ def _layer_compile_worker(rank: int, world: int, init_file: str, layers_per_grou
             m.zero_grad(set_to_none=True)
     # one graph per (committed-block count, boundary), not one per layer: <= 2 x n_blocks frames in all
     assert 1 <= counters["stats"]["unique_graphs"] <= 2 * len(_cfg().attn_res_boundaries), dict(counters["stats"])
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("layers_per_group,ac,reshard", [(1, False, True), (2, False, False), (2, True, True)],
@@ -452,7 +444,6 @@ def _energy_layer_worker(rank: int, world: int, init_file: str) -> None:
     assert u and all(grads[1][n].abs().sum() > 0 for n in u), u  # a region that dropped energy leaves U gradless
     for n in grads[0]:
         assert _rel(grads[1][n], grads[0][n]) < 1e-4, n
-    dist.destroy_process_group()
 
 
 def test_fsdp2_layer_regions_route_with_energy(tmp_path):
@@ -501,7 +492,6 @@ def _collective_count_worker(rank: int, world: int, init_file: str, reshard: boo
         dist.all_gather_into_tensor, dist.reduce_scatter_tensor = real_ag, real_rs
     # every scope gathers and reduce-scatters each group once per pass, as the unit path's module hooks do
     assert counts["sublayer"] == counts["unit"] and counts["layer"] == counts["unit"], counts
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("reshard,ac", [(True, False), (False, False), (True, True)],
@@ -523,7 +513,6 @@ def _layer_needs_groups_worker(rank: int, world: int, init_file: str) -> None:
     model = _sharded(_reference(), init_device_mesh("cpu", (world,)))  # one unit per attn / ffn module
     with pytest.raises(ValueError, match="separate FSDP units"):
         compile_fsdp_layers(model, backend="eager")
-    dist.destroy_process_group()
 
 
 # ── in-loop evals: uneven forward counts in lockstep ─────────────────────────
@@ -544,7 +533,6 @@ def _lockstep_worker(rank: int, world: int, init_file: str) -> None:
             assert torch.allclose(step(ids), ref(ids)["logits"], atol=1e-5, rtol=1e-4)
         step.drain()
     assert step.real_calls == rank + 1 and step.real_calls + step.pad_calls == world
-    dist.destroy_process_group()
 
 
 def test_lockstep_pads_uneven_forward_counts(tmp_path):
@@ -585,7 +573,6 @@ def _hsdp_worker(rank: int, world: int, init_file: str) -> None:
         dist.all_gather(gathered, t.contiguous(), group=group)
         assert all(torch.equal(g, gathered[0]) for g in gathered)
     assert param_checksum_spread(model) == 0.0
-    dist.destroy_process_group()
 
 
 def _hsdp_once_per_step_worker(rank: int, world: int, init_file: str) -> None:
@@ -605,7 +592,6 @@ def _hsdp_once_per_step_worker(rank: int, world: int, init_file: str) -> None:
     for (name, p), q in zip(every.named_parameters(), once.parameters()):
         if p.grad is not None:
             assert _rel(_full(q.grad), _full(p.grad)) < 1e-5, name
-    dist.destroy_process_group()
 
 
 def test_hsdp_all_reduce_once_per_step_matches_every_micro(tmp_path):
@@ -648,7 +634,6 @@ def _grad_norm_worker(rank: int, world: int, init_file: str) -> None:
     after = local_grads()
     assert all(torch.equal(a, b) for a, b in zip(before, after))
     assert not any(g.isnan().any() for g in after)
-    dist.destroy_process_group()
 
 
 def test_clip_zero_measures_the_sharded_grad_norm_only(tmp_path):
@@ -724,7 +709,6 @@ def _ckpt_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_dir: 
             if phase == "resume-same-world":  # resume reproduces the uninterrupted run exactly
                 for k, v in want["final"].items():
                     assert torch.equal(final[k], v), ("resume", k)
-    dist.destroy_process_group()
 
 
 def test_sharded_checkpoint_resumes_bitwise(tmp_path):
@@ -767,7 +751,6 @@ def _resave_worker(rank: int, world: int, init_file: str, ckpt_dir: str) -> None
     if rank == 0:
         for k, v in newest.items():
             assert torch.equal(loaded[k], v), k
-    dist.destroy_process_group()
 
 
 def test_sharded_checkpoint_saves_a_step_again(tmp_path):
@@ -805,7 +788,6 @@ def _adamw_only_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out
         if rank == 0:
             for k, v in torch.load(Path(out_dir) / "final.pt").items():
                 assert torch.equal(final[k], v), k
-    dist.destroy_process_group()
 
 
 def test_sharded_checkpoint_adamw_only(tmp_path):
@@ -856,7 +838,6 @@ def _stateless_worker(rank: int, world: int, init_file: str, ckpt_dir: str, out_
         if rank == 0:
             for k, v in want["final"].items():
                 assert torch.equal(final[k], v), k
-    dist.destroy_process_group()
 
 
 def test_sharded_checkpoint_resumes_parameters_without_optimizer_state(tmp_path):
@@ -908,7 +889,6 @@ def _node_local_worker(rank: int, world: int, init_file: str, base: str, out_dir
             if rank == 0:
                 for k, v in want["final"].items():
                     assert torch.equal(final[k], v), ("resume", k)
-    dist.destroy_process_group()
 
 
 def test_node_local_checkpoints(tmp_path):
@@ -976,7 +956,6 @@ def _replica0_worker(rank: int, world: int, init_file: str, base: str, out_dir: 
                 assert torch.equal(loaded[k], v), ("load", k)
             for k, v in want["final"].items():  # the resumed run reproduces the uninterrupted one exactly
                 assert torch.equal(final[k], v), ("resume", k)
-    dist.destroy_process_group()
 
 
 def test_replica0_checkpoints(tmp_path):
@@ -1018,7 +997,6 @@ def _anchor_layout_worker(rank: int, world: int, init_file: str, base: str, layo
     run_dir = Path(base) / (f"node{node}" if layout == "node-local" else "shared")
     anchors = sharded_checkpoint_manager(args, mesh, rank, run_dir / "anchors", keep_last_n=0)
     anchors.save(step=0, model=model, muon_opt=muon, adamw_opt=adamw, scheduler=sched)
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("layout", ["node-local", "replica0"])
@@ -1072,7 +1050,6 @@ def _monitor_replica_worker(rank: int, world: int, init_file: str, query_norm: b
     # the sharded model's masters are untouched by the replica's perturbations
     for (name, p), q in zip(ref.named_parameters(), model.parameters()):
         assert torch.equal(p.detach(), _full(q.detach())), name
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("query_norm", [False, True], ids=["plain-queries", "unit-queries"])
@@ -1133,7 +1110,6 @@ def _guard_worker(rank: int, world: int, init_file: str, duplicate: bool) -> Non
     else:
         digests = check_rank_batches_distinct(ids, None, torch.device("cpu"), step=5, micro=1)
         assert len(set(digests)) == world
-    dist.destroy_process_group()
 
 
 def _guard_failed_collective_worker(rank: int, world: int, init_file: str) -> None:
@@ -1152,7 +1128,6 @@ def _guard_failed_collective_worker(rank: int, world: int, init_file: str) -> No
             train.check_rank_batches_distinct(_batch(0, rank), None, torch.device("cpu"), step=0, micro=0)
     finally:
         train.dist.all_gather = real
-    dist.destroy_process_group()
 
 
 def test_rank_data_guard_names_a_failed_collective(tmp_path):

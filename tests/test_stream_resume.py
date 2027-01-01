@@ -218,14 +218,11 @@ def _rank_check(rank: int, path: Path, store: Path):
 
     dist.init_process_group("gloo", init_method=store.as_uri(), world_size=2, rank=rank,
                             timeout=datetime.timedelta(seconds=30))
-    try:
-        ds = _stream(path, rank=rank, world_size=2)
-        resume.check_shared(resume.order_record(ds))
-        bad = _stream(path, rank=rank, world_size=2, seed=rank)
-        with pytest.raises(RuntimeError, match="ranks did not agree"):
-            resume.check_shared(resume.order_record(bad))
-    finally:
-        dist.destroy_process_group()
+    ds = _stream(path, rank=rank, world_size=2)
+    resume.check_shared(resume.order_record(ds))
+    bad = _stream(path, rank=rank, world_size=2, seed=rank)
+    with pytest.raises(RuntimeError, match="ranks did not agree"):
+        resume.check_shared(resume.order_record(bad))
 
 
 def test_peers_agree_on_the_data_before_using_one_cursor(paths, tmp_path):

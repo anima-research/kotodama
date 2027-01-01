@@ -7,7 +7,6 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from torch import nn
 
 from kotodama.model.llama import KotodamaModel, KotodamaModelConfig
@@ -143,17 +142,14 @@ def test_interrupted_split_restores_exactly_even_when_the_error_propagates():
 
 def _sharded_worker(rank, store):
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2)
-    try:
-        model = _Quadratic(-1)
-        mon = GeometricMonitor(model, MonitorConfig(sharded=True, sharpness_split="projections"))
-        mon.set_probe_batch(torch.ones(1, 4, dtype=torch.long))  # rank one participates with zero local rows
-        observed = mon.compute_sharpness(1)
-        assert model.calls == (0 if rank else 7)
-        for k, v in _measure(_Quadratic(-1), "projections").items():
-            if k != "eos/time_s":
-                assert observed[k] == v
-    finally:
-        dist.destroy_process_group()
+    model = _Quadratic(-1)
+    mon = GeometricMonitor(model, MonitorConfig(sharded=True, sharpness_split="projections"))
+    mon.set_probe_batch(torch.ones(1, 4, dtype=torch.long))  # rank one participates with zero local rows
+    observed = mon.compute_sharpness(1)
+    assert model.calls == (0 if rank else 7)
+    for k, v in _measure(_Quadratic(-1), "projections").items():
+        if k != "eos/time_s":
+            assert observed[k] == v
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")

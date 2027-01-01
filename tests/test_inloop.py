@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.serve.logprobs import (LogprobLimitError, plan_batches, score_logprob_batch,
                                      score_logprob_items)
@@ -456,25 +455,22 @@ def test_evaluator_nca_gates(tmp_path):
 
 def _worker(rank: int, world: int, gloo_init_method: str, out_dir: str) -> None:
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=world)
-    try:
-        from transformers import AutoTokenizer
+    from transformers import AutoTokenizer
 
-        from kotodama.presets import TOKENIZER_NAME
-        tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
-        ev = InloopEvaluator(_cfg(), out_dir=out_dir, rank=rank, world_size=world,
-                             device=torch.device("cpu"), max_seq_len=1024,
-                             vocab_size=VOCAB, tokenizer=tok)
-        ev.plan(total_steps=10, decay_start=9, final_step=9)
-        m = ev.run(0, _tiny())
-        # a rank that saw SIGTERM makes EVERY rank skip the point (no deadlock)
-        skipped = ev.run(9, _tiny(), stop_requested=(rank == 1))
-        if rank == 0:
-            Path(out_dir, "metrics.json").write_text(json.dumps(
-                {"m": m, "skipped": skipped is None}))
-        else:
-            assert m is None
-    finally:
-        dist.destroy_process_group()
+    from kotodama.presets import TOKENIZER_NAME
+    tok = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+    ev = InloopEvaluator(_cfg(), out_dir=out_dir, rank=rank, world_size=world,
+                         device=torch.device("cpu"), max_seq_len=1024,
+                         vocab_size=VOCAB, tokenizer=tok)
+    ev.plan(total_steps=10, decay_start=9, final_step=9)
+    m = ev.run(0, _tiny())
+    # a rank that saw SIGTERM makes EVERY rank skip the point (no deadlock)
+    skipped = ev.run(9, _tiny(), stop_requested=(rank == 1))
+    if rank == 0:
+        Path(out_dir, "metrics.json").write_text(json.dumps(
+            {"m": m, "skipped": skipped is None}))
+    else:
+        assert m is None
 
 
 @needs_bench

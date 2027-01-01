@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from kotodama.training.checkpoint import ShardedCheckpointManager, capture_rank_rng, restore_rank_rng
 from kotodama.training.muon import HybridScheduler, MasterAdamW
@@ -67,36 +66,33 @@ def test_incompatible_rng_cannot_change_the_process(bad):
 def _replicas(rank: int, root: Path, init_method: str) -> None:
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2,
                             timeout=timedelta(seconds=60))
-    try:
-        groups = [dist.new_group([i]) for i in (0, 1)]
-        model = torch.nn.Linear(4, 2)
-        opt = MasterAdamW(model.parameters(), lr=1e-3)
-        no_op = _NoOpOptimizer()
-        schedule = HybridScheduler(no_op, opt, warmup_steps=1, total_steps=10)
-        model(torch.ones(3, 4)).sum().backward()
-        opt.step()
-        torch.manual_seed(73 + rank)
-        record = capture_rank_rng(CPU)
-        expected = torch.rand(64)
-        assert record["ranks"][0]["cpu"] != record["ranks"][1]["cpu"]
-        manager = ShardedCheckpointManager(root / "shared", rank=rank, group=groups[rank], writer=(rank == 0))
-        manager.save(1, model, no_op, opt, schedule, tokens_consumed=48, extra={"rank_rng": record})
-        meta = manager.load_latest(model, no_op, opt, CPU)
-        restore_rank_rng(meta["rank_rng"], CPU)
-        assert torch.equal(expected, torch.rand(64))
+    groups = [dist.new_group([i]) for i in (0, 1)]
+    model = torch.nn.Linear(4, 2)
+    opt = MasterAdamW(model.parameters(), lr=1e-3)
+    no_op = _NoOpOptimizer()
+    schedule = HybridScheduler(no_op, opt, warmup_steps=1, total_steps=10)
+    model(torch.ones(3, 4)).sum().backward()
+    opt.step()
+    torch.manual_seed(73 + rank)
+    record = capture_rank_rng(CPU)
+    expected = torch.rand(64)
+    assert record["ranks"][0]["cpu"] != record["ranks"][1]["cpu"]
+    manager = ShardedCheckpointManager(root / "shared", rank=rank, group=groups[rank], writer=(rank == 0))
+    manager.save(1, model, no_op, opt, schedule, tokens_consumed=48, extra={"rank_rng": record})
+    meta = manager.load_latest(model, no_op, opt, CPU)
+    restore_rank_rng(meta["rank_rng"], CPU)
+    assert torch.equal(expected, torch.rand(64))
 
-        # One replica's bad record must not let the good peer take its next step.
-        damaged = copy.deepcopy(meta["rank_rng"])
-        if rank == 1:
-            damaged["ranks"][1]["cpu"] = b""
-        before = torch.get_rng_state()
-        with pytest.raises(ValueError, match="rank 1"):
-            restore_rank_rng(damaged, CPU)
-        assert torch.equal(before, torch.get_rng_state())
-        with pytest.raises(ValueError, match="disagree"):
-            restore_rank_rng(None if rank == 0 else record, CPU)
-    finally:
-        dist.destroy_process_group()
+    # One replica's bad record must not let the good peer take its next step.
+    damaged = copy.deepcopy(meta["rank_rng"])
+    if rank == 1:
+        damaged["ranks"][1]["cpu"] = b""
+    before = torch.get_rng_state()
+    with pytest.raises(ValueError, match="rank 1"):
+        restore_rank_rng(damaged, CPU)
+    assert torch.equal(before, torch.get_rng_state())
+    with pytest.raises(ValueError, match="disagree"):
+        restore_rank_rng(None if rank == 0 else record, CPU)
 
 
 def test_sharded_checkpoint_includes_nonwriting_replica(tmp_path, gloo_init_method):

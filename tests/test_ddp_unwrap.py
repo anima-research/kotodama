@@ -4,12 +4,10 @@ so it issues no collective that the other ranks never join (CPU, gloo)."""
 from __future__ import annotations
 
 import datetime
-import os
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from kotodama.training.train import check_rank_batches_distinct, unwrap_ddp
@@ -22,22 +20,12 @@ def test_unwrap_ddp_returns_the_inner_module_and_leaves_a_plain_model(tmp_path):
     spawn_ranks(_single_worker, args=(str(tmp_path / "pg-single"),), nprocs=1)
 
 
-def _exit_passing_rank() -> None:
-    """End a rank that passed without the interpreter's teardown. Freeing a DDP wrapper there can drop the last
-    reference to a gloo process group, whose destructor joins gloo's worker thread while holding the GIL, as that
-    thread waits for the GIL to free a finished collective: the rank never exits. So: drain the queue, destroy the
-    group, and leave."""
-    dist.barrier()
-    dist.destroy_process_group()
-    os._exit(0)
-
-
 def _single_worker(rank: int, init_file: str) -> None:
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=0, world_size=1)
     inner = torch.nn.Linear(4, 4)
     model = DDP(inner)
     assert unwrap_ddp(model) is inner
-    _exit_passing_rank()
+    dist.barrier()
 
 
 def _probe_then_guard_worker(rank: int, world: int, init_file: str) -> None:
@@ -57,7 +45,7 @@ def _probe_then_guard_worker(rank: int, world: int, init_file: str) -> None:
     ids = torch.full((2, 16), rank, dtype=torch.long)
     digests = check_rank_batches_distinct(ids, None, torch.device("cpu"), step=1, micro=0)
     assert len(digests) == world and len(set(digests)) == world
-    _exit_passing_rank()
+    dist.barrier()
 
 
 def test_a_rank0_probe_through_unwrap_ddp_lets_the_next_collective_complete(tmp_path: Path):

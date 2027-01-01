@@ -3,13 +3,13 @@
 Two real gloo processes on CPU; rank 1 perturbs one weight on purpose."""
 from __future__ import annotations
 
-
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+
+from rank_spawn import spawn_ranks
 
 
-def _worker(rank: int, gloo_init_method: str, desync: bool, out: "mp.Queue") -> None:
+def _worker(rank: int, gloo_init_method: str, desync: bool) -> None:
     dist.init_process_group("gloo", init_method=gloo_init_method, rank=rank, world_size=2)
     from kotodama.training.train import param_checksum_spread
 
@@ -18,25 +18,16 @@ def _worker(rank: int, gloo_init_method: str, desync: bool, out: "mp.Queue") -> 
     if desync and rank == 1:
         with torch.no_grad():
             model.weight[0, 0] += 1e-3
-    out.put((rank, param_checksum_spread(model)))
-    dist.destroy_process_group()
-
-
-def _run(gloo_init_method: str, desync: bool) -> list[float]:
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    procs = [ctx.Process(target=_worker, args=(r, gloo_init_method, desync, q)) for r in range(2)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(60)
-    return [q.get(timeout=5)[1] for _ in range(2)]
+    spread = param_checksum_spread(model)
+    if desync:
+        assert spread > 0
+    else:
+        assert spread == 0.0
 
 
 def test_identical_replicas_have_zero_spread(gloo_init_method):
-    assert _run(gloo_init_method, desync=False) == [0.0, 0.0]
+    spawn_ranks(_worker, args=(gloo_init_method, False), nprocs=2)
 
 
 def test_desynced_replica_is_detected(gloo_init_method):
-    spreads = _run(gloo_init_method, desync=True)
-    assert all(s > 0 for s in spreads)
+    spawn_ranks(_worker, args=(gloo_init_method, True), nprocs=2)
